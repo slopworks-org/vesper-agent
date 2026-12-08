@@ -4,34 +4,65 @@ import { startLocalBot, TelegramTestDriver } from "./telegram-driver.ts";
 
 interface CliArgs {
   external: boolean;
+  chatId?: number | undefined;
   prompts: string[];
+}
+
+function parseChatId(raw: string): number {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --chat value "${raw}": expected an integer.`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value === 0) {
+    throw new Error(
+      `Invalid --chat value "${raw}": expected a non-zero integer.`,
+    );
+  }
+  return value;
 }
 
 function parseArgs(argv: string[]): CliArgs {
   let external = false;
+  let chatId: number | undefined;
   const prompts: string[] = [];
 
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
     if (arg === "--external") {
       external = true;
+    } else if (arg === "--chat") {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error("Missing value after --chat.");
+      }
+      chatId = parseChatId(next);
+      i += 1;
+    } else if (arg.startsWith("--chat=")) {
+      chatId = parseChatId(arg.slice("--chat=".length));
     } else {
       prompts.push(arg);
     }
   }
 
-  return { external, prompts };
+  return { external, chatId, prompts };
 }
 
 async function main(): Promise<void> {
-  const { external, prompts } = parseArgs(process.argv.slice(2));
+  const {
+    external,
+    chatId: argChatId,
+    prompts,
+  } = parseArgs(process.argv.slice(2));
   if (prompts.length === 0) {
     console.error(
-      'Usage: bun run e2e:chat [--external] "<message 1>" ["<message 2>" ...]',
+      'Usage: bun run e2e:chat [--external] [--chat <group_id>] "<message 1>" ["<message 2>" ...]',
     );
     process.exit(1);
   }
 
   const config = loadE2eConfig();
+
   let botUsername: string;
   let stopBot: (() => Promise<void>) | null = null;
 
@@ -52,11 +83,17 @@ async function main(): Promise<void> {
 
   try {
     const self = await driver.connect(botUsername);
-    console.log(`Connected as ${self.name} -> @${botUsername}`);
+    const group = await driver.ensureTestGroup(
+      argChatId ?? config.telegramTestChatId,
+    );
+    const targetChatId = group.chatId;
+    console.log(
+      `Connected as ${self.name} -> @${botUsername} (chat "${group.title}" [${targetChatId}]${group.created ? ", created" : ""})`,
+    );
 
     for (const prompt of prompts) {
       console.log(`\n>>> ${prompt}`);
-      const reply = await driver.sendAndWait(prompt);
+      const reply = await driver.sendAndWait(prompt, { chatId: targetChatId });
       console.log(
         `<<< (${reply.elapsedMs}ms, typing: ${reply.sawTyping ? "yes" : "no"}, messages: ${reply.messages.length})`,
       );

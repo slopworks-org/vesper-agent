@@ -16,6 +16,7 @@ export interface E2eConfig {
   telegramTestApiId: number;
   telegramTestApiHash: string;
   telegramTestSession: string;
+  telegramTestChatId?: number | undefined;
 }
 
 export function getPersistentConfigDir(): string {
@@ -115,6 +116,23 @@ export function loadE2eConfig(
     );
   }
 
+  let telegramTestChatId: number | undefined;
+  const rawChatId = env.TELEGRAM_TEST_CHAT_ID?.trim();
+  if (rawChatId) {
+    if (!/^-?\d+$/.test(rawChatId)) {
+      throw new Error(
+        "Invalid TELEGRAM_TEST_CHAT_ID: expected a non-zero integer.",
+      );
+    }
+    const parsedChatId = Number(rawChatId);
+    if (!Number.isSafeInteger(parsedChatId) || parsedChatId === 0) {
+      throw new Error(
+        "Invalid TELEGRAM_TEST_CHAT_ID: expected a non-zero safe integer.",
+      );
+    }
+    telegramTestChatId = parsedChatId;
+  }
+
   return {
     telegramBotToken: requireVar(env, "TELEGRAM_BOT_TOKEN"),
     openRouterApiKey: requireVar(env, "OPENROUTER_API_KEY"),
@@ -122,6 +140,7 @@ export function loadE2eConfig(
     telegramTestApiId,
     telegramTestApiHash: requireVar(env, "TELEGRAM_TEST_API_HASH"),
     telegramTestSession: requireVar(env, "TELEGRAM_TEST_SESSION"),
+    telegramTestChatId,
   };
 }
 

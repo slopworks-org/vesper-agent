@@ -1,6 +1,21 @@
 # vesper-agent
 
-Telegram bot built with [grammY](https://grammy.dev/), [`@openrouter/agent`](https://github.com/OpenRouterTeam/typescript-agent), and [Bun](https://bun.sh/).
+Group-chat-only Telegram bot built with [grammY](https://grammy.dev/), [`@openrouter/agent`](https://github.com/OpenRouterTeam/typescript-agent), and [Bun](https://bun.sh/).
+
+## Group-Chat Behavior & Privacy Mode
+
+`vesper-agent` only operates in Telegram **groups and supergroups** (direct messages and channel posts are ignored):
+
+- Every group message (`text` and `caption`) and edit (`edited_message`) is appended to an append-only SQLite thread store (`chat_threads` + `chat_events`).
+- Passive messages are stored silently without calling the model.
+- The bot replies only when mentioned (`@bot_username`, `text_mention`, or `/cmd@bot_username`) or directly replied to in the group/topic.
+- **Automatic Group & Privacy Configuration:** On startup, the bot checks `getMe()` and declaratively calls Telegram's `setMySettings` to set `can_join_groups: true` and `can_read_all_group_messages: true` (disabling Privacy Mode). Per Telegram's rules, groups that already contained the bot before Privacy Mode was disabled still require removing and re-adding the bot (or granting it group admin rights) to receive unmentioned messages.
+
+## Prompt-Cache Architecture
+
+- Thread history is stored in SQLite (`WAL` mode) as immutable canonical `content` lines (`Name: text`, `Name (reply to ...): text`, `Name (edited): text`) so past prompt items stay byte-identical across turns and restarts.
+- Consecutive user events are coalesced into a single `user` message alternating with `assistant` replies.
+- Context growth uses batch epoch compaction rather than a sliding window: when total characters exceed the limit, `start_seq` advances in a single batch jump to the retained suffix, incrementing the epoch and rotating the `promptCacheKey` (`tg:<threadKey>:e<epoch>`), while keeping `sessionId` (`tg:<threadKey>`) sticky for provider prompt-cache hits.
 
 ## Setup
 
@@ -16,7 +31,10 @@ bun install
 cp .env.example .env
 ```
 
-Optionally set `OPENROUTER_MODEL` to override the default model (`deepseek/deepseek-v4.1-flash`).
+Optional environment variables:
+
+- `OPENROUTER_MODEL` — override the default model (`deepseek/deepseek-v4.1-flash`)
+- `DATABASE_PATH` — SQLite file path (default `./data/vesper.sqlite`)
 
 3. Start the bot:
 
@@ -30,8 +48,8 @@ bun run dev
 - `bun run dev` — run the bot in watch mode
 - `bun run check` — run typecheck, lint, format check, unused-code check, and unit tests
 - `bun run e2e:auth` — authorize a dedicated Telegram test user and save local E2E credentials to `~/.config/vesper-agent/e2e.env`
-- `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter
-- `bun run e2e:chat "<message>"` — send real message(s) to the local bot through Telegram and print its replies
+- `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter (if `TELEGRAM_TEST_CHAT_ID` is unset, automatically finds or creates a dedicated `Vesper E2E (@<bot_username>)` group with the bot and saves `TELEGRAM_TEST_CHAT_ID` to `~/.config/vesper-agent/e2e.env`)
+- `bun run e2e:chat [--external] [--chat <id>] "<message 1>" ...` — send real message(s) through Telegram to a group chat (auto-provisions/reuses the E2E group when `--chat` and `TELEGRAM_TEST_CHAT_ID` are unset) and print bot replies
 
 ## License
 

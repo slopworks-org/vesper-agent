@@ -19,6 +19,12 @@ logs
 .env.*
 !.env.example
 
+# database
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
 # caches
 .cache
 *.tsbuildinfo
