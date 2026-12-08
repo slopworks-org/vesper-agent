@@ -1,61 +1,98 @@
 import { describe, expect, test } from "bun:test";
-import { createAgent, type ModelClient } from "./agent.ts";
+import {
+  createAgent,
+  DEFAULT_MODEL,
+  type ModelCallRequest,
+  type ModelClient,
+} from "./agent.ts";
 
 describe("createAgent", () => {
-  test("calls OpenRouter model with prompt and returns trimmed text", async () => {
-    const requests: Array<{ model: string; input: string }> = [];
+  test("calls OpenRouter model with static instructions, cache parameters, and EasyInputMessage array", async () => {
+    const requests: ModelCallRequest[] = [];
     const client: ModelClient = {
       callModel(request) {
         requests.push(request);
         return {
           async getText() {
-            return "  42 is the answer.  \n";
+            return "  Привет! Всё отлично.  \n";
           },
         };
       },
     };
 
     const agent = createAgent(
-      { apiKey: "test-key", model: "deepseek/deepseek-v4.1-flash" },
+      { apiKey: "test-key", model: DEFAULT_MODEL },
       client,
     );
 
-    const answer = await agent.ask("What is the answer?");
+    const answer = await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      botUsername: "vesper_bot",
+      messages: [
+        { role: "user", content: "Андрей: Привет\nБорис: Прив, @vesper_bot" },
+      ],
+    });
 
-    expect(answer).toBe("42 is the answer.");
-    expect(requests).toEqual([
+    expect(answer).toBe("Привет! Всё отлично.");
+    expect(requests).toHaveLength(1);
+    const req = requests[0]!;
+    expect(req.model).toBe(DEFAULT_MODEL);
+    expect(req.sessionId).toBe("tg:-1001");
+    expect(req.promptCacheKey).toBe("tg:-1001:e1");
+    expect(req.cacheControl).toEqual({ type: "ephemeral" });
+    expect(req.instructions).toContain("@vesper_bot");
+    expect(req.instructions).toContain("Name: text");
+    expect(req.instructions).toContain("Never prefix your reply");
+    expect(req.input).toEqual([
       {
-        model: "deepseek/deepseek-v4.1-flash",
-        input: "What is the answer?",
+        type: "message",
+        role: "user",
+        content: "Андрей: Привет\nБорис: Прив, @vesper_bot",
       },
     ]);
   });
 
-  test("does not retain conversation state across calls", async () => {
-    const requests: Array<{ model: string; input: string }> = [];
+  test("keeps instructions deterministic across turns and maps multi-turn messages", async () => {
+    const requests: ModelCallRequest[] = [];
     const client: ModelClient = {
       callModel(request) {
         requests.push(request);
         return {
           async getText() {
-            return `Reply to: ${request.input}`;
+            return "42";
           },
         };
       },
     };
 
     const agent = createAgent(
-      { apiKey: "test-key", model: "deepseek/deepseek-v4.1-flash" },
+      { apiKey: "test-key", model: DEFAULT_MODEL },
       client,
     );
 
-    expect(await agent.ask("First question")).toBe("Reply to: First question");
-    expect(await agent.ask("Second question")).toBe(
-      "Reply to: Second question",
-    );
-    expect(requests).toEqual([
-      { model: "deepseek/deepseek-v4.1-flash", input: "First question" },
-      { model: "deepseek/deepseek-v4.1-flash", input: "Second question" },
+    await agent.reply({
+      sessionId: "tg:-1002",
+      cacheKey: "tg:-1002:e1",
+      messages: [{ role: "user", content: "Alice: First question" }],
+    });
+    await agent.reply({
+      sessionId: "tg:-1002",
+      cacheKey: "tg:-1002:e1",
+      messages: [
+        { role: "user", content: "Alice: First question" },
+        { role: "assistant", content: "42" },
+        { role: "user", content: "Bob: Second question" },
+      ],
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.instructions).toBe(requests[1]!.instructions);
+    expect(requests[0]!.instructions).not.toContain("@");
+    expect(requests[1]!.input).toEqual([
+      { type: "message", role: "user", content: "Alice: First question" },
+      { type: "message", role: "assistant", content: "42" },
+      { type: "message", role: "user", content: "Bob: Second question" },
     ]);
   });
 });

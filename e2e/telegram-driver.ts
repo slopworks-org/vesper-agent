@@ -1,6 +1,7 @@
 import {
   MemoryStorage,
   type Message,
+  MtPeerNotFoundError,
   TelegramClient,
   type UserTypingUpdate,
 } from "@mtcute/bun";
@@ -8,6 +9,7 @@ import type { Bot } from "grammy";
 import type { BotFullInfo } from "grammy/types";
 import { createAgent } from "../src/agent.ts";
 import { createBot } from "../src/bot.ts";
+import { ChatThreadStore } from "../src/thread-store.ts";
 import type { E2eConfig } from "./env.ts";
 
 interface ObservedEntity {
@@ -30,9 +32,22 @@ export interface BotReplyResult {
 }
 
 export interface SendAndWaitOptions {
-  timeoutMs?: number;
-  expectedCount?: number;
-  settleMs?: number;
+  chatId?: number | undefined;
+  replyToMessageId?: number | undefined;
+  timeoutMs?: number | undefined;
+  expectedCount?: number | undefined;
+  settleMs?: number | undefined;
+}
+
+export interface SendPassiveOptions {
+  chatId?: number | undefined;
+  replyToMessageId?: number | undefined;
+}
+
+export interface ExpectNoReplyOptions {
+  chatId?: number | undefined;
+  replyToMessageId?: number | undefined;
+  waitMs?: number | undefined;
 }
 
 export interface RunningLocalBot {
@@ -52,7 +67,8 @@ export async function startLocalBot(
     apiKey: config.openRouterApiKey,
     model: config.openRouterModel,
   });
-  const bot = createBot(config.telegramBotToken, agent);
+  const store = new ChatThreadStore(":memory:");
+  const bot = createBot(config.telegramBotToken, agent, store);
 
   let settled = false;
   let resolveStart!: (botInfo: BotFullInfo) => void;
@@ -79,9 +95,17 @@ export async function startLocalBot(
       }
     });
 
-  const botInfo = await startedPromise;
+  let botInfo: BotFullInfo;
+  try {
+    botInfo = await startedPromise;
+  } catch (error) {
+    store.close();
+    throw error;
+  }
+
   if (!botInfo.username) {
     await bot.stop();
+    store.close();
     throw new Error("Bot does not have a username.");
   }
 
@@ -90,8 +114,12 @@ export async function startLocalBot(
     botInfo,
     username: botInfo.username,
     async stop() {
-      await bot.stop();
-      await runPromise;
+      try {
+        await bot.stop();
+        await runPromise;
+      } finally {
+        store.close();
+      }
     },
   };
 }
@@ -113,6 +141,8 @@ export class TelegramTestDriver {
   private readonly tg: TelegramClient;
   private botPeerId: number | null = null;
   private botUsername: string | null = null;
+  private readonly session: string;
+  private readonly resolvedChatIds = new Set<number>();
 
   constructor(
     config: Pick<
@@ -129,8 +159,6 @@ export class TelegramTestDriver {
     this.session = config.telegramTestSession;
   }
 
-  private readonly session: string;
-
   async connect(
     botUsername: string,
   ): Promise<{ userId: number; name: string }> {
@@ -140,11 +168,138 @@ export class TelegramTestDriver {
 
     this.botUsername = normalized;
     this.botPeerId = peer.id;
+    this.resolvedChatIds.add(peer.id);
 
     return {
       userId: self.id,
       name: self.username ? `@${self.username}` : self.displayName,
     };
+  }
+
+  private async ensureChatPeer(chatId: number): Promise<void> {
+    if (this.resolvedChatIds.has(chatId)) {
+      return;
+    }
+
+    try {
+      await this.tg.resolvePeer(chatId);
+      this.resolvedChatIds.add(chatId);
+      return;
+    } catch (error) {
+      if (!(error instanceof MtPeerNotFoundError)) {
+        throw error;
+      }
+    }
+
+    // MemoryStorage starts empty, so supergroups (-100...) need a dialog scan to learn accessHash.
+    for await (const dialog of this.tg.iterDialogs({ archived: "keep" })) {
+      if (dialog.peer.id === chatId) {
+        await this.tg.resolvePeer(chatId);
+        this.resolvedChatIds.add(chatId);
+        return;
+      }
+    }
+
+    throw new Error(
+      `Chat ${chatId} was not found in the test user's dialogs (make sure the test user is a member of that group).`,
+    );
+  }
+
+  async sendPassive(
+    text: string,
+    options: SendPassiveOptions = {},
+  ): Promise<number> {
+    if (this.botPeerId === null) {
+      throw new Error("TelegramTestDriver is not connected.");
+    }
+
+    const targetChatId = options.chatId ?? this.botPeerId;
+    await this.ensureChatPeer(targetChatId);
+    const sent = await this.tg.sendText(
+      targetChatId,
+      text,
+      options.replyToMessageId !== undefined
+        ? { replyTo: options.replyToMessageId }
+        : undefined,
+    );
+    return sent.id;
+  }
+
+  async expectNoReply(
+    text: string,
+    options: ExpectNoReplyOptions = {},
+  ): Promise<void> {
+    if (this.botPeerId === null || this.botUsername === null) {
+      throw new Error("TelegramTestDriver is not connected.");
+    }
+
+    const botPeerId = this.botPeerId;
+    const targetChatId = options.chatId ?? botPeerId;
+    const waitMs = options.waitMs ?? 4_000;
+    let sentMessageId = 0;
+
+    await this.ensureChatPeer(targetChatId);
+
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.tg.onNewMessage.remove(handleMessage);
+        this.tg.onEditMessage.remove(handleMessage);
+      };
+
+      const handleMessage = (msg: Message) => {
+        if (done || msg.isOutgoing) {
+          return;
+        }
+        if (msg.chat.id !== targetChatId || msg.sender.id !== botPeerId) {
+          return;
+        }
+        if (sentMessageId > 0 && msg.id <= sentMessageId) {
+          return;
+        }
+        done = true;
+        cleanup();
+        reject(
+          new Error(
+            `Expected no reply from @${this.botUsername}, but received: ${msg.text}`,
+          ),
+        );
+      };
+
+      const timer = setTimeout(() => {
+        if (done) {
+          return;
+        }
+        done = true;
+        cleanup();
+        resolve();
+      }, waitMs);
+
+      this.tg.onNewMessage.add(handleMessage);
+      this.tg.onEditMessage.add(handleMessage);
+
+      this.tg
+        .sendText(
+          targetChatId,
+          text,
+          options.replyToMessageId !== undefined
+            ? { replyTo: options.replyToMessageId }
+            : undefined,
+        )
+        .then((sent) => {
+          sentMessageId = sent.id;
+        })
+        .catch((error: unknown) => {
+          if (done) {
+            return;
+          }
+          done = true;
+          cleanup();
+          reject(error);
+        });
+    });
   }
 
   async sendAndWait(
@@ -156,9 +311,12 @@ export class TelegramTestDriver {
     }
 
     const botPeerId = this.botPeerId;
+    const targetChatId = options.chatId ?? botPeerId;
     const timeoutMs = options.timeoutMs ?? 45_000;
     const expectedCount = options.expectedCount ?? 1;
     const settleMs = options.settleMs ?? 800;
+
+    await this.ensureChatPeer(targetChatId);
 
     const observedById = new Map<number, ObservedMessage>();
     const order: number[] = [];
@@ -210,7 +368,10 @@ export class TelegramTestDriver {
         if (msg.isOutgoing) {
           return false;
         }
-        if (msg.chat.id !== botPeerId) {
+        if (msg.chat.id !== targetChatId) {
+          return false;
+        }
+        if (msg.sender.id !== botPeerId) {
           return false;
         }
         if (sentMessageId > 0 && msg.id <= sentMessageId) {
@@ -242,7 +403,11 @@ export class TelegramTestDriver {
       };
 
       const handleTyping = (update: UserTypingUpdate) => {
-        if (update.chatId === botPeerId && update.status === "typing") {
+        if (
+          update.chatId === targetChatId &&
+          update.userId === botPeerId &&
+          update.status === "typing"
+        ) {
           sawTyping = true;
         }
       };
@@ -255,7 +420,7 @@ export class TelegramTestDriver {
         cleanup();
         reject(
           new Error(
-            `Timed out after ${timeoutMs}ms waiting for ${expectedCount} reply(s) from @${this.botUsername} (received ${order.length}).`,
+            `Timed out after ${timeoutMs}ms waiting for ${expectedCount} reply(s) from @${this.botUsername} in chat ${targetChatId} (received ${order.length}).`,
           ),
         );
       }, timeoutMs);
@@ -265,7 +430,13 @@ export class TelegramTestDriver {
       this.tg.onUserTyping.add(handleTyping);
 
       this.tg
-        .sendText(botPeerId, text)
+        .sendText(
+          targetChatId,
+          text,
+          options.replyToMessageId !== undefined
+            ? { replyTo: options.replyToMessageId }
+            : undefined,
+        )
         .then((sent) => {
           sentMessageId = sent.id;
         })
