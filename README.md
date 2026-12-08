@@ -1,6 +1,6 @@
 # vesper-agent
 
-Telegram bot built with [grammY](https://grammy.dev/) and [Bun](https://bun.sh/).
+Telegram bot built with [grammY](https://grammy.dev/), [`@openrouter/agent`](https://github.com/OpenRouterTeam/typescript-agent), and [Bun](https://bun.sh/).
 
 ## Setup
 
@@ -10,11 +10,13 @@ Telegram bot built with [grammY](https://grammy.dev/) and [Bun](https://bun.sh/)
 bun install
 ```
 
-2. Create a `.env` file from the example and set your token from [@BotFather](https://t.me/BotFather):
+2. Create a `.env` file from the example and set your Telegram token from [@BotFather](https://t.me/BotFather) and your [OpenRouter](https://openrouter.ai/) API key:
 
 ```bash
 cp .env.example .env
 ```
+
+Optionally set `OPENROUTER_MODEL` to override the default model (`deepseek/deepseek-v4.1-flash`).
 
 3. Start the bot:
 

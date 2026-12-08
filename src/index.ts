@@ -1,9 +1,14 @@
+import { createAgent } from "./agent.ts";
 import { createBot } from "./bot.ts";
 import { loadConfig } from "./config.ts";
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const bot = createBot(config.telegramBotToken);
+  const agent = createAgent({
+    apiKey: config.openRouterApiKey,
+    model: config.openRouterModel,
+  });
+  const bot = createBot(config.telegramBotToken, agent);
 
   const shutdown = (): void => {
     void bot.stop();
