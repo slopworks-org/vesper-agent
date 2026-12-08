@@ -19,5 +19,5 @@
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*", "knip.ts"]
+  "include": ["src/**/*", "e2e/**/*", "knip.ts"]
 }

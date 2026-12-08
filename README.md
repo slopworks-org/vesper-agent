@@ -28,7 +28,10 @@ bun run dev
 
 - `bun run start` — run the bot
 - `bun run dev` — run the bot in watch mode
-- `bun run check` — run typecheck, lint, format check, unused-code check, and tests
+- `bun run check` — run typecheck, lint, format check, unused-code check, and unit tests
+- `bun run e2e:auth` — authorize a dedicated Telegram test user and save local E2E credentials to `~/.config/vesper-agent/e2e.env`
+- `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter
+- `bun run e2e:chat "<message>"` — send real message(s) to the local bot through Telegram and print its replies
 
 ## License
 
