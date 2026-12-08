@@ -1,6 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { BotFullInfo, Update } from "grammy/types";
-import { createBot, HELLO_MESSAGE } from "./bot.ts";
+import type { Agent } from "./agent.ts";
+import {
+  createBot,
+  EMPTY_RESPONSE_MESSAGE,
+  ERROR_MESSAGE,
+  START_MESSAGE,
+} from "./bot.ts";
 
 const BOT_INFO: BotFullInfo = {
   id: 1,
@@ -39,9 +45,9 @@ function createTextUpdate(text: string, isCommand = false): Update {
   };
 }
 
-function setupTestBot() {
+function setupTestBot(agent: Agent) {
   const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
-  const bot = createBot("test-token", { botInfo: BOT_INFO });
+  const bot = createBot("test-token", agent, { botInfo: BOT_INFO });
 
   bot.api.config.use(async (_prev, method, payload) => {
     calls.push({ method, payload: payload as Record<string, unknown> });
@@ -52,29 +58,121 @@ function setupTestBot() {
 }
 
 describe("createBot", () => {
-  test("replies with hello world on /start", async () => {
-    const { bot, calls } = setupTestBot();
+  test("replies with welcome message on /start without calling agent", async () => {
+    const prompts: string[] = [];
+    const { bot, calls } = setupTestBot({
+      async ask(prompt) {
+        prompts.push(prompt);
+        return "unused";
+      },
+    });
 
     await bot.handleUpdate(createTextUpdate("/start", true));
 
+    expect(prompts).toEqual([]);
     expect(calls).toEqual([
       {
         method: "sendMessage",
-        payload: { chat_id: 42, text: HELLO_MESSAGE },
+        payload: { chat_id: 42, text: START_MESSAGE },
       },
     ]);
   });
 
-  test("replies with hello world on text messages", async () => {
-    const { bot, calls } = setupTestBot();
+  test("forwards text messages to agent and replies with answer", async () => {
+    const prompts: string[] = [];
+    const { bot, calls } = setupTestBot({
+      async ask(prompt) {
+        prompts.push(prompt);
+        return "Hello from DeepSeek";
+      },
+    });
+
+    await bot.handleUpdate(createTextUpdate("Who are you?"));
+
+    expect(prompts).toEqual(["Who are you?"]);
+    expect(calls).toEqual([
+      {
+        method: "sendChatAction",
+        payload: { chat_id: 42, action: "typing" },
+      },
+      {
+        method: "sendMessage",
+        payload: { chat_id: 42, text: "Hello from DeepSeek" },
+      },
+    ]);
+  });
+
+  test("replies with fallback message when agent returns empty text", async () => {
+    const { bot, calls } = setupTestBot({
+      async ask() {
+        return "";
+      },
+    });
 
     await bot.handleUpdate(createTextUpdate("hi"));
 
     expect(calls).toEqual([
       {
+        method: "sendChatAction",
+        payload: { chat_id: 42, action: "typing" },
+      },
+      {
         method: "sendMessage",
-        payload: { chat_id: 42, text: HELLO_MESSAGE },
+        payload: { chat_id: 42, text: EMPTY_RESPONSE_MESSAGE },
       },
     ]);
+  });
+
+  test("splits replies exceeding Telegram's 4096-character limit", async () => {
+    const longAnswer = "a".repeat(4096) + "b".repeat(10);
+    const { bot, calls } = setupTestBot({
+      async ask() {
+        return longAnswer;
+      },
+    });
+
+    await bot.handleUpdate(createTextUpdate("write something long"));
+
+    expect(calls).toEqual([
+      {
+        method: "sendChatAction",
+        payload: { chat_id: 42, action: "typing" },
+      },
+      {
+        method: "sendMessage",
+        payload: { chat_id: 42, text: "a".repeat(4096) },
+      },
+      {
+        method: "sendMessage",
+        payload: { chat_id: 42, text: "b".repeat(10) },
+      },
+    ]);
+  });
+
+  test("replies with error message when agent fails", async () => {
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { bot, calls } = setupTestBot({
+        async ask() {
+          throw new Error("OpenRouter timeout");
+        },
+      });
+
+      await bot.handleUpdate(createTextUpdate("hi"));
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual([
+        {
+          method: "sendChatAction",
+          payload: { chat_id: 42, action: "typing" },
+        },
+        {
+          method: "sendMessage",
+          payload: { chat_id: 42, text: ERROR_MESSAGE },
+        },
+      ]);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
