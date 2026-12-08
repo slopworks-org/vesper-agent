@@ -1,0 +1,10 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: lint
+      glob: "*.{ts,tsx,js,jsx,mts,cts}"
+      run: bunx oxlint {staged_files}
+
+    # Check only — never rewrite staged files in a commit hook.
+    - name: format
+      run: bun fmt --check --ignore-unknown {staged_files}
