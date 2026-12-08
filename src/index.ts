@@ -1,5 +1,5 @@
 import { createAgent } from "./agent.ts";
-import { createBot } from "./bot.ts";
+import { createBot, ensureGroupBotSettings } from "./bot.ts";
 import { loadConfig } from "./config.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
@@ -25,6 +25,13 @@ async function main(): Promise<void> {
   process.once("SIGTERM", shutdown);
 
   try {
+    const settings = await ensureGroupBotSettings(bot);
+    if (settings.updated) {
+      console.log(
+        "Configured bot group settings via setMySettings (can_join_groups=true, can_read_all_group_messages=true). Note: existing groups joined before Privacy Mode was disabled require removing and re-adding the bot or granting it admin rights.",
+      );
+    }
+
     await bot.start({
       onStart: (botInfo) => {
         const label = botInfo.username
@@ -34,7 +41,7 @@ async function main(): Promise<void> {
 
         if (!botInfo.can_read_all_group_messages) {
           console.warn(
-            "Warning: BotFather Privacy Mode is enabled (can_read_all_group_messages=false). Passive group messages will not be delivered unless Privacy Mode is disabled (/setprivacy -> Disable in @BotFather) or the bot is made a group admin.",
+            "Warning: BotFather Privacy Mode is enabled (can_read_all_group_messages=false). Passive group messages will not be delivered unless Privacy Mode is disabled or the bot is made a group admin (existing groups need remove + re-add after disabling).",
           );
         }
       },

@@ -1,7 +1,12 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
 import type { Agent, AgentReplyRequest } from "./agent.ts";
-import { createBot, EMPTY_RESPONSE_MESSAGE, ERROR_MESSAGE } from "./bot.ts";
+import {
+  createBot,
+  EMPTY_RESPONSE_MESSAGE,
+  ensureGroupBotSettings,
+  ERROR_MESSAGE,
+} from "./bot.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
 const BOT_INFO: BotFullInfo = {
@@ -730,6 +735,128 @@ describe("createBot", () => {
           { role: "user", content: "Bob: @vesper_agent_bot two" },
         ],
       ]);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+function createSettingsTestBot(initial: BotFullInfo) {
+  const store = new ChatThreadStore(":memory:");
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  let current = { ...initial };
+  const bot = createBot(
+    "test-token",
+    {
+      async reply() {
+        return "unused";
+      },
+    },
+    store,
+  );
+
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+
+    if (method === "getMe") {
+      return {
+        ok: true,
+        result: { ...current },
+      } as unknown as Awaited<ReturnType<typeof _prev>>;
+    }
+
+    if (method === "setMySettings") {
+      const p = payload as {
+        can_join_groups?: boolean;
+        can_read_all_group_messages?: boolean;
+      };
+      current = {
+        ...current,
+        ...(p.can_join_groups !== undefined
+          ? { can_join_groups: p.can_join_groups }
+          : {}),
+        ...(p.can_read_all_group_messages !== undefined
+          ? { can_read_all_group_messages: p.can_read_all_group_messages }
+          : {}),
+      };
+      return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+    }
+
+    return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+  });
+
+  return { bot, store, calls };
+}
+
+describe("ensureGroupBotSettings", () => {
+  test("calls setMySettings when can_join_groups is false", async () => {
+    const { bot, store, calls } = createSettingsTestBot({
+      ...BOT_INFO,
+      can_join_groups: false,
+      can_read_all_group_messages: true,
+    });
+
+    try {
+      const result = await ensureGroupBotSettings(bot);
+
+      expect(result.updated).toBe(true);
+      expect(result.botInfo.can_join_groups).toBe(true);
+      expect(result.botInfo.can_read_all_group_messages).toBe(true);
+      expect(calls).toEqual([
+        { method: "getMe", payload: {} },
+        {
+          method: "setMySettings",
+          payload: {
+            can_join_groups: true,
+            can_read_all_group_messages: true,
+          },
+        },
+        { method: "getMe", payload: {} },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("calls setMySettings when can_read_all_group_messages is false", async () => {
+    const { bot, store, calls } = createSettingsTestBot({
+      ...BOT_INFO,
+      can_join_groups: true,
+      can_read_all_group_messages: false,
+    });
+
+    try {
+      const result = await ensureGroupBotSettings(bot);
+
+      expect(result.updated).toBe(true);
+      expect(result.botInfo.can_join_groups).toBe(true);
+      expect(result.botInfo.can_read_all_group_messages).toBe(true);
+      expect(calls).toEqual([
+        { method: "getMe", payload: {} },
+        {
+          method: "setMySettings",
+          payload: {
+            can_join_groups: true,
+            can_read_all_group_messages: true,
+          },
+        },
+        { method: "getMe", payload: {} },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("does not call setMySettings when both group settings are already enabled", async () => {
+    const { bot, store, calls } = createSettingsTestBot(BOT_INFO);
+
+    try {
+      const result = await ensureGroupBotSettings(bot);
+
+      expect(result.updated).toBe(false);
+      expect(result.botInfo.can_join_groups).toBe(true);
+      expect(result.botInfo.can_read_all_group_messages).toBe(true);
+      expect(calls).toEqual([{ method: "getMe", payload: {} }]);
     } finally {
       store.close();
     }

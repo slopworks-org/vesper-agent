@@ -1,5 +1,5 @@
 import { Bot, type BotConfig, type Context } from "grammy";
-import type { Message, MessageEntity } from "grammy/types";
+import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
 import type { Agent } from "./agent.ts";
 import { type ChatThreadStore, getThreadKey } from "./thread-store.ts";
 
@@ -152,6 +152,24 @@ function createThreadLockRunner(): (
       }
     }
   };
+}
+
+export async function ensureGroupBotSettings(bot: Bot): Promise<{
+  botInfo: BotFullInfo;
+  updated: boolean;
+}> {
+  const initial = await bot.api.getMe();
+  if (initial.can_join_groups && initial.can_read_all_group_messages) {
+    return { botInfo: initial, updated: false };
+  }
+
+  await bot.api.setMySettings({
+    can_join_groups: true,
+    can_read_all_group_messages: true,
+  });
+
+  const botInfo = await bot.api.getMe();
+  return { botInfo, updated: true };
 }
 
 export function createBot(

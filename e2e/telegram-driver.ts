@@ -8,9 +8,9 @@ import {
 import type { Bot } from "grammy";
 import type { BotFullInfo } from "grammy/types";
 import { createAgent } from "../src/agent.ts";
-import { createBot } from "../src/bot.ts";
+import { createBot, ensureGroupBotSettings } from "../src/bot.ts";
 import { ChatThreadStore } from "../src/thread-store.ts";
-import type { E2eConfig } from "./env.ts";
+import { type E2eConfig, saveE2eEnv } from "./env.ts";
 
 interface ObservedEntity {
   kind: string;
@@ -53,6 +53,7 @@ export interface ExpectNoReplyOptions {
 export interface RunningLocalBot {
   bot: Bot;
   botInfo: BotFullInfo;
+  settingsUpdated: boolean;
   username: string;
   stop(): Promise<void>;
 }
@@ -69,6 +70,15 @@ export async function startLocalBot(
   });
   const store = new ChatThreadStore(":memory:");
   const bot = createBot(config.telegramBotToken, agent, store);
+
+  let settingsUpdated: boolean;
+  try {
+    const settings = await ensureGroupBotSettings(bot);
+    settingsUpdated = settings.updated;
+  } catch (error) {
+    store.close();
+    throw error;
+  }
 
   let settled = false;
   let resolveStart!: (botInfo: BotFullInfo) => void;
@@ -112,6 +122,7 @@ export async function startLocalBot(
   return {
     bot,
     botInfo,
+    settingsUpdated,
     username: botInfo.username,
     async stop() {
       try {
@@ -203,6 +214,91 @@ export class TelegramTestDriver {
     throw new Error(
       `Chat ${chatId} was not found in the test user's dialogs (make sure the test user is a member of that group).`,
     );
+  }
+
+  async ensureTestGroup(configuredChatId?: number): Promise<{
+    chatId: number;
+    title: string;
+    created: boolean;
+  }> {
+    if (this.botPeerId === null || this.botUsername === null) {
+      throw new Error("TelegramTestDriver is not connected.");
+    }
+
+    if (configuredChatId !== undefined) {
+      await this.ensureChatPeer(configuredChatId);
+      const chat = await this.tg.getChat(configuredChatId);
+      if (chat.migratedToId !== null) {
+        await this.ensureChatPeer(chat.migratedToId);
+        const migratedChat = await this.tg.getChat(chat.migratedToId);
+        return {
+          chatId: migratedChat.id,
+          title: migratedChat.title,
+          created: false,
+        };
+      }
+      return {
+        chatId: configuredChatId,
+        title: chat.title,
+        created: false,
+      };
+    }
+
+    const expectedTitle = `Vesper E2E (@${this.botUsername})`;
+    for await (const dialog of this.tg.iterDialogs({ archived: "keep" })) {
+      const peer = dialog.peer;
+      if (
+        peer.type === "chat" &&
+        peer.isGroup &&
+        peer.isMember &&
+        !peer.isBanned &&
+        !peer.isLikelyUnavailable &&
+        peer.migratedToId === null &&
+        peer.title === expectedTitle
+      ) {
+        await this.ensureChatPeer(peer.id);
+        const existingMember = await this.tg.getChatMember({
+          chatId: peer.id,
+          userId: this.botPeerId,
+        });
+        if (!existingMember?.isMember) {
+          const missing = await this.tg.addChatMembers(
+            peer.id,
+            this.botPeerId,
+            {},
+          );
+          if (missing.length > 0) {
+            throw new Error(
+              `Found existing test group "${expectedTitle}" (${peer.id}), but failed to add @${this.botUsername}.`,
+            );
+          }
+        }
+        saveE2eEnv({ TELEGRAM_TEST_CHAT_ID: String(peer.id) });
+        return {
+          chatId: peer.id,
+          title: peer.title,
+          created: false,
+        };
+      }
+    }
+
+    const { chat, missing } = await this.tg.createGroup({
+      title: expectedTitle,
+      users: [this.botPeerId],
+    });
+    if (missing.length > 0) {
+      throw new Error(
+        `Created test group "${expectedTitle}" (${chat.id}), but failed to add @${this.botUsername}. Ensure can_join_groups is enabled.`,
+      );
+    }
+
+    this.resolvedChatIds.add(chat.id);
+    saveE2eEnv({ TELEGRAM_TEST_CHAT_ID: String(chat.id) });
+    return {
+      chatId: chat.id,
+      title: chat.title,
+      created: true,
+    };
   }
 
   async sendPassive(

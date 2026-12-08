@@ -62,13 +62,6 @@ async function main(): Promise<void> {
   }
 
   const config = loadE2eConfig();
-  const targetChatId = argChatId ?? config.telegramTestChatId;
-  if (targetChatId === undefined) {
-    console.error(
-      "Missing group chat ID: pass --chat <group_id> or set TELEGRAM_TEST_CHAT_ID (the bot ignores DMs).",
-    );
-    process.exit(1);
-  }
 
   let botUsername: string;
   let stopBot: (() => Promise<void>) | null = null;
@@ -90,8 +83,12 @@ async function main(): Promise<void> {
 
   try {
     const self = await driver.connect(botUsername);
+    const group = await driver.ensureTestGroup(
+      argChatId ?? config.telegramTestChatId,
+    );
+    const targetChatId = group.chatId;
     console.log(
-      `Connected as ${self.name} -> @${botUsername} (chat ${targetChatId})`,
+      `Connected as ${self.name} -> @${botUsername} (chat "${group.title}" [${targetChatId}]${group.created ? ", created" : ""})`,
     );
 
     for (const prompt of prompts) {
