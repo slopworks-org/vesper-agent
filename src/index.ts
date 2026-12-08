@@ -1,1 +1,27 @@
-export const APP_NAME = "vesper-agent";
+import { createBot } from "./bot.ts";
+import { loadConfig } from "./config.ts";
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const bot = createBot(config.telegramBotToken);
+
+  const shutdown = (): void => {
+    void bot.stop();
+  };
+
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+
+  await bot.start({
+    onStart: (botInfo) => {
+      const label = botInfo.username
+        ? `@${botInfo.username}`
+        : botInfo.first_name;
+      console.log(`Bot ${label} is running`);
+    },
+  });
+}
+
+if (import.meta.main) {
+  await main();
+}
