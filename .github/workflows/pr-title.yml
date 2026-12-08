@@ -21,3 +21,4 @@ jobs:
         deps
         github
         repo
+        telegram
