@@ -1,6 +1,7 @@
 # vesper-agent
 
 Check command: `bun run check`.
+Live E2E tests (real Telegram + OpenRouter): `bun run test:e2e` (interactive check: `bun run e2e:chat "<message>"`). Credentials persist across worktrees in `~/.config/vesper-agent/e2e.env` (set up once with `bun run e2e:auth`).
 
 ### Definition of done
 
