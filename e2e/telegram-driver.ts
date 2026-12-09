@@ -9,7 +9,10 @@ import type { Bot } from "grammy";
 import type { BotFullInfo } from "grammy/types";
 import { createAgent } from "../src/agent.ts";
 import { createBot, ensureGroupBotSettings } from "../src/bot.ts";
-import { ChatThreadStore } from "../src/thread-store.ts";
+import {
+  ChatThreadStore,
+  type ChatThreadStoreOptions,
+} from "../src/thread-store.ts";
 import { type E2eConfig, saveE2eEnv } from "./env.ts";
 
 interface ObservedEntity {
@@ -53,6 +56,7 @@ export interface ExpectNoReplyOptions {
 export interface RunningLocalBot {
   bot: Bot;
   botInfo: BotFullInfo;
+  store: ChatThreadStore;
   settingsUpdated: boolean;
   username: string;
   stop(): Promise<void>;
@@ -63,12 +67,15 @@ export async function startLocalBot(
     E2eConfig,
     "telegramBotToken" | "openRouterApiKey" | "openRouterModel"
   >,
+  options?: {
+    storeOptions?: ChatThreadStoreOptions | undefined;
+  },
 ): Promise<RunningLocalBot> {
   const agent = createAgent({
     apiKey: config.openRouterApiKey,
     model: config.openRouterModel,
   });
-  const store = new ChatThreadStore(":memory:");
+  const store = new ChatThreadStore(":memory:", options?.storeOptions);
   const bot = createBot(config.telegramBotToken, agent, store);
 
   let settingsUpdated: boolean;
@@ -122,6 +129,7 @@ export async function startLocalBot(
   return {
     bot,
     botInfo,
+    store,
     settingsUpdated,
     username: botInfo.username,
     async stop() {

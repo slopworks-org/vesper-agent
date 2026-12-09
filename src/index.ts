@@ -8,8 +8,11 @@ async function main(): Promise<void> {
   const agent = createAgent({
     apiKey: config.openRouterApiKey,
     model: config.openRouterModel,
+    compactionModel: config.openRouterCompactionModel,
   });
-  const store = new ChatThreadStore(config.databasePath);
+  const store = new ChatThreadStore(config.databasePath, {
+    maxContextChars: config.maxContextChars,
+  });
   const bot = createBot(config.telegramBotToken, agent, store);
 
   let shuttingDown = false;

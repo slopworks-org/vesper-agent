@@ -1,13 +1,20 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
-import type { Agent, AgentReplyRequest } from "./agent.ts";
+import type {
+  Agent,
+  AgentReplyRequest,
+  AgentSummarizeRequest,
+} from "./agent.ts";
 import {
   createBot,
   EMPTY_RESPONSE_MESSAGE,
   ensureGroupBotSettings,
   ERROR_MESSAGE,
 } from "./bot.ts";
-import { ChatThreadStore } from "./thread-store.ts";
+import {
+  ChatThreadStore,
+  type ChatThreadStoreOptions,
+} from "./thread-store.ts";
 
 const BOT_INFO: BotFullInfo = {
   id: 1,
@@ -99,16 +106,25 @@ function createGroupTextUpdate(options: {
 }
 
 function setupTestBot(
-  agent: Agent,
+  agent: Pick<Agent, "reply"> & Partial<Pick<Agent, "summarize">>,
   options: {
     botInfo?: BotFullInfo;
     failChatAction?: boolean;
+    storeOptions?: ChatThreadStoreOptions;
   } = {},
 ) {
-  const store = new ChatThreadStore(":memory:");
+  const store = new ChatThreadStore(":memory:", options.storeOptions);
   const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
   const botInfo = options.botInfo ?? BOT_INFO;
-  const bot = createBot("test-token", agent, store, { botInfo });
+  const fullAgent: Agent = {
+    reply: agent.reply,
+    summarize:
+      agent.summarize ??
+      (async () => {
+        throw new Error("Unexpected summarize call");
+      }),
+  };
+  const bot = createBot("test-token", fullAgent, store, { botInfo });
   let nextSentId = 900;
 
   bot.api.config.use(async (_prev, method, payload) => {
@@ -739,6 +755,147 @@ describe("createBot", () => {
       store.close();
     }
   });
+
+  test("compacts before replying on triggered turn, rotates cacheKey to e2, and ignores passive overflow", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    const summarizeRequests: AgentSummarizeRequest[] = [];
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return "Got it!";
+        },
+        async summarize(req) {
+          summarizeRequests.push(req);
+          return "- Alice discussed topic A.";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 120,
+          maxSummaryChars: 160,
+        },
+      },
+    );
+
+    try {
+      // Passive messages exceeding maxContextChars must NOT trigger summarize or reply
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: `Topic A ${"X".repeat(220)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 2,
+          from: { id: 11, first_name: "Bob" },
+          text: `More details ${"Y".repeat(200)}`,
+        }),
+      );
+      await bot.handleUpdate({
+        update_id: 3,
+        edited_message: {
+          message_id: 2,
+          date: 1_700_000_000,
+          edit_date: 1_700_000_010,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          text: "Edited details",
+        },
+      });
+
+      expect(summarizeRequests).toEqual([]);
+      expect(replyRequests).toEqual([]);
+      expect(store.getPromptSnapshot("-1001").epoch).toBe(1);
+
+      // Triggered turn compacts first and passes rotated epoch + memory block to reply
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 4,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot what did Alice say?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(summarizeRequests).toHaveLength(1);
+      expect(summarizeRequests[0]?.mode).toBe("episode");
+      expect(replyRequests).toHaveLength(1);
+      expect(replyRequests[0]?.cacheKey).toBe("tg:-1001:e2");
+      expect(replyRequests[0]?.messages[0]?.content).toContain(
+        "[Conversation memory — earlier messages compacted for context]",
+      );
+      expect(replyRequests[0]?.messages[0]?.content).toContain(
+        "- Alice discussed topic A.",
+      );
+      expect(replyRequests[0]?.messages[0]?.content).toContain(
+        "Cara: @vesper_agent_bot what did Alice say?",
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  test("logs warning and still replies with uncompacted history if compaction fails", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const replyRequests: AgentReplyRequest[] = [];
+
+    try {
+      const { bot, store, calls } = setupTestBot(
+        {
+          async reply(req) {
+            replyRequests.push(req);
+            return "Fallback reply";
+          },
+          async summarize() {
+            throw new Error("Summarizer unavailable");
+          },
+        },
+        {
+          storeOptions: {
+            maxContextChars: 400,
+            retainContextChars: 100,
+            maxSummaryChars: 50,
+          },
+        },
+      );
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "A".repeat(380),
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 2,
+          from: { id: 11, first_name: "Bob" },
+          text: "@vesper_agent_bot help",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(replyRequests).toHaveLength(1);
+      expect(replyRequests[0]?.cacheKey).toBe("tg:-1001:e1");
+      expect(replyRequests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content: `Alice: ${"A".repeat(380)}\nBob: @vesper_agent_bot help`,
+        },
+      ]);
+      expect(calls.some((call) => call.method === "sendMessage")).toBe(true);
+
+      store.close();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 function createSettingsTestBot(initial: BotFullInfo) {
@@ -749,6 +906,9 @@ function createSettingsTestBot(initial: BotFullInfo) {
     "test-token",
     {
       async reply() {
+        return "unused";
+      },
+      async summarize() {
         return "unused";
       },
     },

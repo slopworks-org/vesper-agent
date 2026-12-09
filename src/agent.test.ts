@@ -4,6 +4,7 @@ import {
   DEFAULT_MODEL,
   type ModelCallRequest,
   type ModelClient,
+  type SummaryMode,
 } from "./agent.ts";
 
 describe("createAgent", () => {
@@ -43,6 +44,7 @@ describe("createAgent", () => {
     expect(req.cacheControl).toEqual({ type: "ephemeral" });
     expect(req.instructions).toContain("@vesper_bot");
     expect(req.instructions).toContain("Name: text");
+    expect(req.instructions).toContain("[Conversation memory ...]");
     expect(req.instructions).toContain("Never prefix your reply");
     expect(req.input).toEqual([
       {
@@ -94,5 +96,100 @@ describe("createAgent", () => {
       { type: "message", role: "assistant", content: "42" },
       { type: "message", role: "user", content: "Bob: Second question" },
     ]);
+  });
+
+  test("summarizes in episode and archive modes with static instructions and compactionModel override", async () => {
+    const requests: ModelCallRequest[] = [];
+    const client: ModelClient = {
+      callModel(request) {
+        requests.push(request);
+        return {
+          async getText() {
+            return `  - summary #${requests.length}  \n`;
+          },
+        };
+      },
+    };
+
+    const agent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        compactionModel: "google/gemini-2.5-flash-lite",
+      },
+      client,
+    );
+
+    const episodeMode: SummaryMode = "episode";
+    const archiveMode: SummaryMode = "archive";
+
+    const episode1 = await agent.summarize({
+      mode: episodeMode,
+      threadKey: "-1001",
+      content: "Alice: Let's meet at 5pm.\nBob: Sounds good.",
+      targetChars: 400,
+    });
+    const episode2 = await agent.summarize({
+      mode: episodeMode,
+      threadKey: "-1002",
+      content: "Cara: Deploy done.",
+      targetChars: 200,
+    });
+    const archive = await agent.summarize({
+      mode: archiveMode,
+      threadKey: "-1001",
+      content: "(Episode 1)\n- Met at 5pm.",
+      targetChars: 800,
+    });
+
+    expect(episode1).toBe("- summary #1");
+    expect(episode2).toBe("- summary #2");
+    expect(archive).toBe("- summary #3");
+
+    expect(requests).toHaveLength(3);
+    expect(requests[0]!.model).toBe("google/gemini-2.5-flash-lite");
+    expect(requests[0]!.sessionId).toBe("tg:-1001:compact");
+    expect(requests[0]!.promptCacheKey).toBe("tg:compact:episode");
+    expect(requests[0]!.cacheControl).toEqual({ type: "ephemeral" });
+    expect(requests[0]!.input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content:
+          "Target length: at most ~400 characters.\n\nAlice: Let's meet at 5pm.\nBob: Sounds good.",
+      },
+    ]);
+
+    // Static instructions per mode across different threads for cache hits
+    expect(requests[0]!.instructions).toBe(requests[1]!.instructions);
+    expect(requests[0]!.instructions).toContain("episodic summary");
+
+    expect(requests[2]!.model).toBe("google/gemini-2.5-flash-lite");
+    expect(requests[2]!.sessionId).toBe("tg:-1001:compact");
+    expect(requests[2]!.promptCacheKey).toBe("tg:compact:archive");
+    expect(requests[2]!.cacheControl).toEqual({ type: "ephemeral" });
+    expect(requests[2]!.instructions).not.toBe(requests[0]!.instructions);
+    expect(requests[2]!.instructions).toContain("long-term background summary");
+    expect(requests[2]!.input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content:
+          "Target length: at most ~800 characters.\n\n(Episode 1)\n- Met at 5pm.",
+      },
+    ]);
+
+    // Falls back to main model when compactionModel is omitted
+    const defaultAgent = createAgent(
+      { apiKey: "test-key", model: "custom/main-model" },
+      client,
+    );
+    await defaultAgent.summarize({
+      mode: "episode",
+      threadKey: "-1003",
+      content: "Alice: Hi",
+      targetChars: 100,
+    });
+    expect(requests[3]!.model).toBe("custom/main-model");
   });
 });

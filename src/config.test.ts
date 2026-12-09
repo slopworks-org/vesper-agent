@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_MODEL } from "./agent.ts";
 import { loadConfig } from "./config.ts";
-import { DEFAULT_DATABASE_PATH } from "./thread-store.ts";
+import {
+  DEFAULT_DATABASE_PATH,
+  DEFAULT_MAX_CONTEXT_CHARS,
+} from "./thread-store.ts";
 
 describe("loadConfig", () => {
   test("returns trimmed required values and defaults", () => {
@@ -14,7 +17,9 @@ describe("loadConfig", () => {
       telegramBotToken: "123:abc",
       openRouterApiKey: "sk-or-test",
       openRouterModel: DEFAULT_MODEL,
+      openRouterCompactionModel: DEFAULT_MODEL,
       databasePath: DEFAULT_DATABASE_PATH,
+      maxContextChars: DEFAULT_MAX_CONTEXT_CHARS,
     });
   });
 
@@ -34,7 +39,7 @@ describe("loadConfig", () => {
     expect(blank.databasePath).toBe(DEFAULT_DATABASE_PATH);
   });
 
-  test("uses trimmed OPENROUTER_MODEL when provided", () => {
+  test("uses trimmed OPENROUTER_MODEL when provided and propagates default to compactionModel", () => {
     const config = loadConfig({
       TELEGRAM_BOT_TOKEN: "123:abc",
       OPENROUTER_API_KEY: "sk-or-test",
@@ -42,6 +47,9 @@ describe("loadConfig", () => {
     });
 
     expect(config.openRouterModel).toBe("deepseek/deepseek-v4-pro-0813");
+    expect(config.openRouterCompactionModel).toBe(
+      "deepseek/deepseek-v4-pro-0813",
+    );
   });
 
   test("falls back to default model when OPENROUTER_MODEL is blank", () => {
@@ -52,6 +60,51 @@ describe("loadConfig", () => {
     });
 
     expect(config.openRouterModel).toBe(DEFAULT_MODEL);
+    expect(config.openRouterCompactionModel).toBe(DEFAULT_MODEL);
+  });
+
+  test("uses trimmed OPENROUTER_COMPACTION_MODEL when provided and falls back when blank", () => {
+    const custom = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      OPENROUTER_MODEL: "main/model",
+      OPENROUTER_COMPACTION_MODEL: "  cheap/compact-model  ",
+    });
+    expect(custom.openRouterCompactionModel).toBe("cheap/compact-model");
+
+    const blank = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      OPENROUTER_MODEL: "main/model",
+      OPENROUTER_COMPACTION_MODEL: "   ",
+    });
+    expect(blank.openRouterCompactionModel).toBe("main/model");
+  });
+
+  test("parses MAX_CONTEXT_CHARS when valid, falls back when blank, and rejects invalid values", () => {
+    const custom = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      MAX_CONTEXT_CHARS: "  64000  ",
+    });
+    expect(custom.maxContextChars).toBe(64_000);
+
+    const blank = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      MAX_CONTEXT_CHARS: "   ",
+    });
+    expect(blank.maxContextChars).toBe(DEFAULT_MAX_CONTEXT_CHARS);
+
+    for (const invalid of ["0", "-10", "12.5", "abc", "100px"]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          MAX_CONTEXT_CHARS: invalid,
+        }),
+      ).toThrow("MAX_CONTEXT_CHARS");
+    }
   });
 
   test("throws when TELEGRAM_BOT_TOKEN is missing", () => {
