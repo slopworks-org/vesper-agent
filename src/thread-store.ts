@@ -3,14 +3,18 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
-const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
+export const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
+export const DEFAULT_MAX_RECENT_SUMMARIES = 4;
 
 export type ChatEventKind = "message" | "edit" | "assistant";
 export type ChatEventRole = "user" | "assistant";
+export type CompactionTier = 1 | 2;
 
 export interface ChatThreadStoreOptions {
   maxContextChars?: number | undefined;
   retainContextChars?: number | undefined;
+  maxSummaryChars?: number | undefined;
+  maxRecentSummaries?: number | undefined;
 }
 
 export interface AppendChatEventInput {
@@ -41,6 +45,58 @@ export interface PromptSnapshot {
   messages: PromptMessage[];
 }
 
+export interface StoredCompaction {
+  id: number;
+  tier: CompactionTier;
+  seqFrom: number;
+  seqTo: number;
+  content: string;
+  createdEpoch: number;
+}
+
+export interface CompactionEvent {
+  seq: number;
+  role: ChatEventRole;
+  content: string;
+}
+
+export interface CompactionPlan {
+  threadKey: string;
+  expectedEpoch: number;
+  expectedStartSeq: number;
+  nextStartSeq: number;
+  evictedEvents: CompactionEvent[];
+  activeArchive: StoredCompaction | null;
+  activeEpisodes: StoredCompaction[];
+  budgets: {
+    maxContextChars: number;
+    retainContextChars: number;
+    maxSummaryChars: number;
+    maxRecentSummaries: number;
+  };
+}
+
+interface CompactionSummaryInsert {
+  tier: CompactionTier;
+  seqFrom: number;
+  seqTo: number;
+  content: string;
+}
+
+export interface CompactionCommit {
+  threadKey: string;
+  expectedEpoch: number;
+  expectedStartSeq: number;
+  nextStartSeq: number;
+  supersedeIds: number[];
+  insertSummaries: CompactionSummaryInsert[];
+}
+
+export interface CompactionCommitResult {
+  committed: boolean;
+  epoch: number;
+}
+
 interface ThreadRow {
   epoch: number;
   start_seq: number;
@@ -50,6 +106,15 @@ interface EventRow {
   seq: number;
   role: ChatEventRole;
   content: string;
+}
+
+interface CompactionRow {
+  id: number;
+  tier: CompactionTier;
+  seq_from: number;
+  seq_to: number;
+  content: string;
+  created_epoch: number;
 }
 
 export function getThreadKey(message: {
@@ -67,6 +132,9 @@ export class ChatThreadStore {
   private readonly db: Database;
   private readonly maxContextChars: number;
   private readonly retainContextChars: number;
+  private readonly maxSummaryChars: number;
+  private readonly maxRecentSummaries: number;
+  private readonly memoryOverheadChars: number;
   private readonly insertEventStmt: Statement<
     never,
     [
@@ -84,9 +152,21 @@ export class ChatThreadStore {
   private readonly upsertThreadStmt: Statement<never, [string, number]>;
   private readonly selectThreadStmt: Statement<ThreadRow, [string]>;
   private readonly selectEventsStmt: Statement<EventRow, [string, number]>;
+  private readonly selectActiveCompactionsStmt: Statement<
+    CompactionRow,
+    [string]
+  >;
   private readonly updateThreadCompactionStmt: Statement<
     never,
     [number, number, number, string]
+  >;
+  private readonly supersedeCompactionStmt: Statement<
+    never,
+    [number, number, string]
+  >;
+  private readonly insertCompactionStmt: Statement<
+    never,
+    [string, CompactionTier, number, number, string, number, number]
   >;
 
   constructor(
@@ -97,16 +177,51 @@ export class ChatThreadStore {
       options.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS;
     const retainContextChars =
       options.retainContextChars ?? Math.floor(maxContextChars * 0.5);
+    const maxRecentSummaries =
+      options.maxRecentSummaries ?? DEFAULT_MAX_RECENT_SUMMARIES;
 
-    if (maxContextChars <= 0) {
+    if (!Number.isFinite(maxContextChars) || maxContextChars <= 0) {
       throw new Error("maxContextChars must be a positive number.");
     }
-    if (retainContextChars < 0) {
+    if (!Number.isFinite(retainContextChars) || retainContextChars < 0) {
       throw new Error("retainContextChars must be non-negative.");
     }
+    if (!Number.isInteger(maxRecentSummaries) || maxRecentSummaries < 1) {
+      throw new Error("maxRecentSummaries must be an integer >= 1.");
+    }
+
+    const memoryOverheadChars =
+      computeMaxMemoryFormattingOverhead(maxRecentSummaries);
+    const requestedMaxSummaryChars =
+      options.maxSummaryChars ??
+      Math.max(
+        0,
+        Math.min(
+          Math.floor(maxContextChars * 0.25),
+          maxContextChars - retainContextChars - memoryOverheadChars,
+        ),
+      );
+    if (
+      !Number.isFinite(requestedMaxSummaryChars) ||
+      requestedMaxSummaryChars < 0
+    ) {
+      throw new Error("maxSummaryChars must be non-negative.");
+    }
+
+    // Ensure effective summary budget + formatting overhead always leaves room in maxContextChars.
+    const maxSummaryChars =
+      requestedMaxSummaryChars === 0 || maxContextChars <= memoryOverheadChars
+        ? 0
+        : Math.min(
+            requestedMaxSummaryChars,
+            Math.max(0, maxContextChars - memoryOverheadChars - 1),
+          );
 
     this.maxContextChars = maxContextChars;
     this.retainContextChars = retainContextChars;
+    this.maxSummaryChars = maxSummaryChars;
+    this.maxRecentSummaries = maxRecentSummaries;
+    this.memoryOverheadChars = memoryOverheadChars;
 
     if (
       databasePath !== ":memory:" &&
@@ -146,6 +261,26 @@ export class ChatThreadStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_events_dedup_message
         ON chat_events (thread_key, telegram_message_id)
         WHERE kind = 'message' AND telegram_message_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS chat_compactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        thread_key TEXT NOT NULL,
+        tier INTEGER NOT NULL CHECK(tier IN (1, 2)),
+        seq_from INTEGER NOT NULL,
+        seq_to INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        created_epoch INTEGER NOT NULL,
+        superseded_epoch INTEGER,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_compactions_active
+        ON chat_compactions (thread_key, tier, seq_from)
+        WHERE superseded_epoch IS NULL;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_compactions_active_archive
+        ON chat_compactions (thread_key)
+        WHERE tier = 2 AND superseded_epoch IS NULL;
     `);
 
     this.insertEventStmt = this.db.prepare(`
@@ -176,9 +311,35 @@ export class ChatThreadStore {
       "SELECT seq, role, content FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
     );
 
+    this.selectActiveCompactionsStmt = this.db.prepare(`
+      SELECT id, tier, seq_from, seq_to, content, created_epoch
+      FROM chat_compactions
+      WHERE thread_key = ? AND superseded_epoch IS NULL
+      ORDER BY tier DESC, seq_from ASC, id ASC
+    `);
+
     this.updateThreadCompactionStmt = this.db.prepare(
       "UPDATE chat_threads SET epoch = ?, start_seq = ?, updated_at = ? WHERE thread_key = ?",
     );
+
+    this.supersedeCompactionStmt = this.db.prepare(`
+      UPDATE chat_compactions
+      SET superseded_epoch = ?
+      WHERE id = ? AND thread_key = ? AND superseded_epoch IS NULL
+    `);
+
+    this.insertCompactionStmt = this.db.prepare(`
+      INSERT INTO chat_compactions (
+        thread_key,
+        tier,
+        seq_from,
+        seq_to,
+        content,
+        created_epoch,
+        superseded_epoch,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+    `);
   }
 
   appendEvent(input: AppendChatEventInput): AppendChatEventResult {
@@ -212,69 +373,147 @@ export class ChatThreadStore {
         return { threadKey, epoch: 1, messages: [] };
       }
 
-      let epoch = thread.epoch;
-      let rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
-      if (rows.length === 0) {
-        return { threadKey, epoch, messages: [] };
-      }
-
-      let totalChars = 0;
-      for (const row of rows) {
-        totalChars += row.content.length;
-      }
-
-      if (totalChars > this.maxContextChars && rows.length > 1) {
-        const cutIndex = this.findCompactionCutIndex(rows);
-        const nextStartSeq = rows[cutIndex]!.seq;
-        epoch += 1;
-        this.updateThreadCompactionStmt.run(
-          epoch,
-          nextStartSeq,
-          Date.now(),
-          threadKey,
-        );
-        rows = rows.slice(cutIndex);
-      }
+      const compactions = this.selectActiveCompactionsStmt
+        .all(threadKey)
+        .map(mapCompactionRow);
+      const { archive, episodes } = partitionCompactions(compactions);
+      const rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
 
       return {
         threadKey,
-        epoch,
-        messages: coalescePromptMessages(rows),
+        epoch: thread.epoch,
+        messages: buildSnapshotMessages(archive, episodes, rows),
       };
     })();
   }
 
-  private findCompactionCutIndex(rows: EventRow[]): number {
-    const effectiveRetain = Math.min(
-      this.retainContextChars,
-      this.maxContextChars,
-    );
-    const lastIndex = rows.length - 1;
-    let minCutIndex = lastIndex;
-    let suffixChars = rows[lastIndex]!.content.length;
-
-    if (suffixChars <= effectiveRetain) {
-      for (let i = lastIndex - 1; i >= 0; i -= 1) {
-        const len = rows[i]!.content.length;
-        if (suffixChars + len > effectiveRetain) {
-          break;
-        }
-        suffixChars += len;
-        minCutIndex = i;
+  planCompaction(threadKey: string): CompactionPlan | null {
+    return this.db.transaction(() => {
+      const thread = this.selectThreadStmt.get(threadKey);
+      if (!thread) {
+        return null;
       }
-    }
 
-    if (minCutIndex === 0) {
-      minCutIndex = 1;
-    }
+      const compactions = this.selectActiveCompactionsStmt
+        .all(threadKey)
+        .map(mapCompactionRow);
+      const { archive: activeArchive, episodes: activeEpisodes } =
+        partitionCompactions(compactions);
+      const rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
 
-    for (let j = minCutIndex; j <= lastIndex; j += 1) {
-      if (rows[j]!.role === "user") {
-        return j;
+      const renderedMessages = buildSnapshotMessages(
+        activeArchive,
+        activeEpisodes,
+        rows,
+      );
+      let totalChars = 0;
+      for (const message of renderedMessages) {
+        totalChars += message.content.length;
       }
-    }
 
-    return minCutIndex;
+      let activeSummaryChars = activeArchive?.content.length ?? 0;
+      for (const episode of activeEpisodes) {
+        activeSummaryChars += episode.content.length;
+      }
+
+      const hasActiveSummaries =
+        activeArchive !== null || activeEpisodes.length > 0;
+      const needsRawCompaction =
+        totalChars > this.maxContextChars && rows.length > 1;
+      const canFoldArchive =
+        activeEpisodes.length >= 2 ||
+        (activeEpisodes.length === 1 &&
+          activeArchive !== null &&
+          activeSummaryChars > this.maxSummaryChars);
+      const needsArchiveFold =
+        this.maxSummaryChars === 0
+          ? hasActiveSummaries
+          : (activeEpisodes.length > this.maxRecentSummaries ||
+              activeSummaryChars > this.maxSummaryChars) &&
+            canFoldArchive;
+
+      if (!needsRawCompaction && !needsArchiveFold) {
+        return null;
+      }
+
+      let evictedEvents: CompactionEvent[] = [];
+      let nextStartSeq = thread.start_seq;
+
+      if (needsRawCompaction) {
+        const retainTarget =
+          this.maxSummaryChars === 0
+            ? Math.min(this.retainContextChars, this.maxContextChars)
+            : Math.min(
+                this.retainContextChars,
+                Math.max(
+                  0,
+                  this.maxContextChars -
+                    this.maxSummaryChars -
+                    this.memoryOverheadChars,
+                ),
+              );
+        const cutIndex = findCompactionCutIndex(rows, retainTarget);
+        evictedEvents = rows.slice(0, cutIndex);
+        nextStartSeq = rows[cutIndex]!.seq;
+      }
+
+      return {
+        threadKey,
+        expectedEpoch: thread.epoch,
+        expectedStartSeq: thread.start_seq,
+        nextStartSeq,
+        evictedEvents,
+        activeArchive,
+        activeEpisodes,
+        budgets: {
+          maxContextChars: this.maxContextChars,
+          retainContextChars: this.retainContextChars,
+          maxSummaryChars: this.maxSummaryChars,
+          maxRecentSummaries: this.maxRecentSummaries,
+        },
+      };
+    })();
+  }
+
+  commitCompaction(commit: CompactionCommit): CompactionCommitResult {
+    return this.db.transaction(() => {
+      const thread = this.selectThreadStmt.get(commit.threadKey);
+      if (
+        !thread ||
+        thread.epoch !== commit.expectedEpoch ||
+        thread.start_seq !== commit.expectedStartSeq
+      ) {
+        return { committed: false, epoch: thread?.epoch ?? 1 };
+      }
+
+      const nextEpoch = thread.epoch + 1;
+      const now = Date.now();
+
+      this.updateThreadCompactionStmt.run(
+        nextEpoch,
+        commit.nextStartSeq,
+        now,
+        commit.threadKey,
+      );
+
+      for (const id of commit.supersedeIds) {
+        this.supersedeCompactionStmt.run(nextEpoch, id, commit.threadKey);
+      }
+
+      for (const summary of commit.insertSummaries) {
+        this.insertCompactionStmt.run(
+          commit.threadKey,
+          summary.tier,
+          summary.seqFrom,
+          summary.seqTo,
+          summary.content,
+          nextEpoch,
+          now,
+        );
+      }
+
+      return { committed: true, epoch: nextEpoch };
+    })();
   }
 
   close(): void {
@@ -282,7 +521,145 @@ export class ChatThreadStore {
   }
 }
 
-function coalescePromptMessages(rows: EventRow[]): PromptMessage[] {
+function mapCompactionRow(row: CompactionRow): StoredCompaction {
+  return {
+    id: row.id,
+    tier: row.tier,
+    seqFrom: row.seq_from,
+    seqTo: row.seq_to,
+    content: row.content,
+    createdEpoch: row.created_epoch,
+  };
+}
+
+function partitionCompactions(compactions: readonly StoredCompaction[]): {
+  archive: StoredCompaction | null;
+  episodes: StoredCompaction[];
+} {
+  let archive: StoredCompaction | null = null;
+  const episodes: StoredCompaction[] = [];
+
+  for (const compaction of compactions) {
+    if (compaction.tier === 2) {
+      if (archive === null) {
+        archive = compaction;
+      }
+    } else {
+      episodes.push(compaction);
+    }
+  }
+
+  return { archive, episodes };
+}
+
+function formatMemoryBlock(
+  archive: StoredCompaction | null,
+  episodes: readonly StoredCompaction[],
+): string {
+  if (!archive && episodes.length === 0) {
+    return "";
+  }
+
+  const sections: string[] = [];
+  if (archive) {
+    sections.push(`[Earlier background]\n${archive.content}`);
+  }
+  if (episodes.length > 0) {
+    const formattedEpisodes = episodes
+      .map((episode, index) => `(Episode ${index + 1})\n${episode.content}`)
+      .join("\n\n");
+    sections.push(`[Recent episodes (oldest to newest)]\n${formattedEpisodes}`);
+  }
+
+  return [
+    "[Conversation memory — earlier messages compacted for context]",
+    sections.join("\n\n"),
+    "[End of conversation memory]",
+  ].join("\n");
+}
+
+function computeMaxMemoryFormattingOverhead(
+  maxRecentSummaries: number,
+): number {
+  const emptyArchive: StoredCompaction = {
+    id: 0,
+    tier: 2,
+    seqFrom: 0,
+    seqTo: 0,
+    content: "",
+    createdEpoch: 0,
+  };
+  const emptyEpisodes: StoredCompaction[] = Array.from(
+    { length: maxRecentSummaries },
+    (_, index) => ({
+      id: index + 1,
+      tier: 1,
+      seqFrom: 0,
+      seqTo: 0,
+      content: "",
+      createdEpoch: 0,
+    }),
+  );
+  // +2 accounts for the "\n\n" separator before the first retained raw user message.
+  return formatMemoryBlock(emptyArchive, emptyEpisodes).length + 2;
+}
+
+function buildSnapshotMessages(
+  archive: StoredCompaction | null,
+  episodes: readonly StoredCompaction[],
+  rows: readonly EventRow[],
+): PromptMessage[] {
+  const messages = coalescePromptMessages(rows);
+  const memoryBlock = formatMemoryBlock(archive, episodes);
+  if (!memoryBlock) {
+    return messages;
+  }
+
+  const first = messages[0];
+  if (first?.role === "user") {
+    first.content = `${memoryBlock}\n\n${first.content}`;
+  } else {
+    messages.unshift({ role: "user", content: memoryBlock });
+  }
+
+  return messages;
+}
+
+function findCompactionCutIndex(
+  rows: readonly EventRow[],
+  retainTarget: number,
+): number {
+  const lastIndex = rows.length - 1;
+  let minCutIndex = lastIndex;
+  let suffixChars = rows[lastIndex]!.content.length;
+
+  if (suffixChars <= retainTarget) {
+    for (let i = lastIndex - 1; i >= 0; i -= 1) {
+      const separatorChars =
+        rows[i]!.role === "user" && rows[i + 1]!.role === "user" ? 1 : 0;
+      const len = rows[i]!.content.length + separatorChars;
+      if (suffixChars + len > retainTarget) {
+        break;
+      }
+      suffixChars += len;
+      minCutIndex = i;
+    }
+  }
+
+  if (minCutIndex === 0) {
+    minCutIndex = 1;
+  }
+
+  for (let j = minCutIndex; j <= lastIndex; j += 1) {
+    if (rows[j]!.role === "user") {
+      return j;
+    }
+  }
+
+  return minCutIndex;
+}
+
+function coalescePromptMessages(rows: readonly EventRow[]): PromptMessage[] {
   const messages: PromptMessage[] = [];
   for (const row of rows) {
     const previous = messages.at(-1);

@@ -15,7 +15,11 @@ Group-chat-only Telegram bot built with [grammY](https://grammy.dev/), [`@openro
 
 - Thread history is stored in SQLite (`WAL` mode) as immutable canonical `content` lines (`Name: text`, `Name (reply to ...): text`, `Name (edited): text`) so past prompt items stay byte-identical across turns and restarts.
 - Consecutive user events are coalesced into a single `user` message alternating with `assistant` replies.
-- Context growth uses batch epoch compaction rather than a sliding window: when total characters exceed the limit, `start_seq` advances in a single batch jump to the retained suffix, incrementing the epoch and rotating the `promptCacheKey` (`tg:<threadKey>:e<epoch>`), while keeping `sessionId` (`tg:<threadKey>`) sticky for provider prompt-cache hits.
+- Context growth uses **three-resolution hierarchical semantic compaction** (`chat_compactions` + batch epoch rotation):
+  - **Tier 2 — Coarse Long-Term Archive:** high-level background of distant history (enduring facts, participants, settled decisions).
+  - **Tier 1 — Detailed Recent Episodes:** immutable chronological summaries of recently evicted raw batches, never re-summarized while in Tier 1.
+  - **Tier 0 — Verbatim Recent Tail:** untouched raw events from `start_seq` onward.
+- When prompt size exceeds `MAX_CONTEXT_CHARS`, evicted raw events are summarized into Tier 1 episodes and `start_seq` jumps in one batch; when active summaries exceed budget, oldest Tier 1 episodes (plus any existing Tier 2 archive) fold into an updated Tier 2 archive. Each commit increments the epoch and rotates `promptCacheKey` (`tg:<threadKey>:e<epoch>`), while keeping `sessionId` (`tg:<threadKey>`) sticky for provider prompt-cache hits.
 
 ## Setup
 
@@ -34,7 +38,9 @@ cp .env.example .env
 Optional environment variables:
 
 - `OPENROUTER_MODEL` — override the default model (`deepseek/deepseek-v4.1-flash`)
+- `OPENROUTER_COMPACTION_MODEL` — override the model used for semantic compaction summaries (defaults to `OPENROUTER_MODEL`)
 - `DATABASE_PATH` — SQLite file path (default `./data/vesper.sqlite`)
+- `MAX_CONTEXT_CHARS` — prompt character budget before compaction triggers (default `120000`)
 
 3. Start the bot:
 

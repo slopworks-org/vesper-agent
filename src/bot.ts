@@ -1,6 +1,7 @@
 import { Bot, type BotConfig, type Context } from "grammy";
 import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
 import type { Agent } from "./agent.ts";
+import { compactThreadIfNeeded } from "./compaction.ts";
 import { type ChatThreadStore, getThreadKey } from "./thread-store.ts";
 
 interface BotIdentity {
@@ -227,6 +228,12 @@ export function createBot(
         await ctx.replyWithChatAction("typing");
       } catch (error) {
         console.warn("Failed to send typing chat action:", error);
+      }
+
+      try {
+        await compactThreadIfNeeded(store, agent, threadKey);
+      } catch (error) {
+        console.warn("Failed to compact thread context:", error);
       }
 
       const snapshot = store.getPromptSnapshot(threadKey);
