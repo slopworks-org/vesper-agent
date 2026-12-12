@@ -16,12 +16,15 @@ async function main(): Promise<void> {
   const bot = createBot(config.telegramBotToken, agent, store);
 
   let shuttingDown = false;
+  let stopPromise: Promise<void> | undefined;
   const shutdown = (): void => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
-    void bot.stop();
+    stopPromise = bot.stop().catch((error: unknown) => {
+      console.error("Failed to stop bot:", error);
+    });
   };
 
   process.once("SIGINT", shutdown);
@@ -50,6 +53,14 @@ async function main(): Promise<void> {
       },
     });
   } finally {
+    if (stopPromise) {
+      await stopPromise;
+    }
+    try {
+      await bot.stop();
+    } catch (error) {
+      console.error("Failed to stop bot:", error);
+    }
     store.close();
   }
 }

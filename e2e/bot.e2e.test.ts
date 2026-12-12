@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { deflateSync } from "node:zlib";
 import type { ChatThreadStore } from "../src/thread-store.ts";
 import { loadE2eConfig } from "./env.ts";
 import {
@@ -6,6 +7,83 @@ import {
   startLocalBot,
   TelegramTestDriver,
 } from "./telegram-driver.ts";
+
+function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Uint8Array): Uint8Array {
+  const chunk = new Uint8Array(12 + data.length);
+  const view = new DataView(chunk.buffer);
+  view.setUint32(0, data.length, false);
+  chunk.set(Buffer.from(type, "ascii"), 4);
+  chunk.set(data, 8);
+  view.setUint32(
+    8 + data.length,
+    crc32(chunk.subarray(4, 8 + data.length)),
+    false,
+  );
+  return chunk;
+}
+
+function createFramedPng(
+  width: number,
+  height: number,
+  bg: readonly [number, number, number],
+  fg: readonly [number, number, number],
+): Uint8Array {
+  const signature = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB color type
+
+  const minX = Math.floor(width * 0.25);
+  const maxX = Math.floor(width * 0.75);
+  const minY = Math.floor(height * 0.25);
+  const maxY = Math.floor(height * 0.75);
+
+  const rowStride = 1 + width * 3;
+  const raw = new Uint8Array(rowStride * height);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * rowStride;
+    raw[rowStart] = 0; // filter none
+    const inY = y >= minY && y < maxY;
+    for (let x = 0; x < width; x += 1) {
+      const color = inY && x >= minX && x < maxX ? fg : bg;
+      const px = rowStart + 1 + x * 3;
+      raw[px] = color[0];
+      raw[px + 1] = color[1];
+      raw[px + 2] = color[2];
+    }
+  }
+
+  const compressed = new Uint8Array(deflateSync(raw));
+  const chunks = [
+    signature,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", new Uint8Array(0)),
+  ];
+  const totalLength = chunks.reduce((sum, part) => sum + part.length, 0);
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const part of chunks) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
 
 async function waitForStoreContent(
   store: ChatThreadStore,
@@ -74,7 +152,7 @@ describe("Telegram + OpenRouter E2E", () => {
     console.log(
       `Using E2E test group "${group.title}" (${group.chatId}, ${group.created ? "created" : "reused"}, settingsUpdated=${runningBot.settingsUpdated})`,
     );
-  });
+  }, 30_000);
 
   afterAll(async () => {
     if (driver) {
@@ -83,7 +161,7 @@ describe("Telegram + OpenRouter E2E", () => {
     if (runningBot) {
       await runningBot.stop();
     }
-  });
+  }, 15_000);
 
   test("ignores private direct messages", async () => {
     if (!driver) {
@@ -276,4 +354,73 @@ describe("Telegram + OpenRouter E2E", () => {
     expect(finalReplyText.toUpperCase()).toContain("REYKJAVIK");
     expect(finalReplyText.toUpperCase()).toContain("COBALT");
   }, 180_000);
+
+  test("responds to single photo with @mention in caption", async () => {
+    if (!driver || !runningBot || groupChatId === undefined) {
+      throw new Error("Photo E2E prerequisites are not initialized.");
+    }
+
+    const redSquarePng = createFramedPng(
+      256,
+      256,
+      [255, 255, 255],
+      [220, 20, 20],
+    );
+    const reply = await driver.sendPhotoAndWait(redSquarePng, {
+      chatId: groupChatId,
+      fileName: "red.png",
+      caption: `@${runningBot.username} What color is the inner square in this image? Reply with just the color name.`,
+      timeoutMs: 60_000,
+    });
+
+    expect(reply.sawTyping).toBe(true);
+    expect(reply.messages.length).toBeGreaterThanOrEqual(1);
+    const replyText = reply.messages.map((m) => m.text).join("\n");
+    expect(replyText.toLowerCase()).toContain("red");
+  }, 75_000);
+
+  test("aggregates multi-photo album and responds once naming both colors", async () => {
+    if (!driver || !runningBot || groupChatId === undefined) {
+      throw new Error("Album E2E prerequisites are not initialized.");
+    }
+
+    const redSquarePng = createFramedPng(
+      256,
+      256,
+      [255, 255, 255],
+      [220, 20, 20],
+    );
+    const blueSquarePng = createFramedPng(
+      256,
+      256,
+      [255, 255, 255],
+      [20, 60, 230],
+    );
+    const reply = await driver.sendAlbumAndWait(
+      [
+        {
+          photo: redSquarePng,
+          fileName: "first-red.png",
+          caption: `@${runningBot.username} What are the colors of the inner squares in these two images in order? Reply with both color names.`,
+        },
+        {
+          photo: blueSquarePng,
+          fileName: "second-blue.png",
+        },
+      ],
+      {
+        chatId: groupChatId,
+        timeoutMs: 60_000,
+      },
+    );
+
+    expect(reply.sawTyping).toBe(true);
+    expect(reply.messages).toHaveLength(1);
+    const replyText = reply.messages
+      .map((m) => m.text)
+      .join("\n")
+      .toLowerCase();
+    expect(replyText).toContain("red");
+    expect(replyText).toContain("blue");
+  }, 75_000);
 });

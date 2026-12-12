@@ -5,16 +5,35 @@ import { dirname } from "node:path";
 export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
 export const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
 export const DEFAULT_MAX_RECENT_SUMMARIES = 4;
+const DEFAULT_MAX_ACTIVE_IMAGES = 10;
+const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
 
 export type ChatEventKind = "message" | "edit" | "assistant";
 export type ChatEventRole = "user" | "assistant";
 export type CompactionTier = 1 | 2;
+export type ImageAttachmentKind =
+  "photo" | "document" | "document_thumbnail" | "sticker";
 
 export interface ChatThreadStoreOptions {
   maxContextChars?: number | undefined;
   retainContextChars?: number | undefined;
   maxSummaryChars?: number | undefined;
   maxRecentSummaries?: number | undefined;
+  maxActiveImages?: number | undefined;
+  imageContextCharWeight?: number | undefined;
+}
+
+export interface AppendChatAttachmentInput {
+  kind: ImageAttachmentKind;
+  fileId: string;
+  fileUniqueId: string;
+  mimeType?: string | undefined;
+  fileName?: string | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
+  fileSize?: number | undefined;
+  hasSpoiler?: boolean | undefined;
+  mediaGroupId?: string | undefined;
 }
 
 export interface AppendChatEventInput {
@@ -27,6 +46,7 @@ export interface AppendChatEventInput {
   senderId?: number | undefined;
   senderName?: string | undefined;
   createdAt?: number | undefined;
+  attachments?: readonly AppendChatAttachmentInput[] | undefined;
 }
 
 export interface AppendChatEventResult {
@@ -34,9 +54,30 @@ export interface AppendChatEventResult {
   seq: number | null;
 }
 
-interface PromptMessage {
+export interface StoredAttachment {
+  id: number;
+  eventSeq: number;
+  telegramMessageId?: number | undefined;
+  kind: ImageAttachmentKind;
+  fileId: string;
+  fileUniqueId: string;
+  mimeType?: string | undefined;
+  fileName?: string | undefined;
+  width?: number | undefined;
+  height?: number | undefined;
+  fileSize?: number | undefined;
+  hasSpoiler: boolean;
+  mediaGroupId?: string | undefined;
+}
+
+type PromptMessagePart =
+  | { type: "text"; text: string }
+  | { type: "image"; attachment: StoredAttachment };
+
+export interface PromptMessage {
   role: ChatEventRole;
   content: string;
+  parts?: PromptMessagePart[] | undefined;
 }
 
 export interface PromptSnapshot {
@@ -108,6 +149,22 @@ interface EventRow {
   content: string;
 }
 
+interface AttachmentRow {
+  id: number;
+  event_seq: number;
+  telegram_message_id: number | null;
+  kind: ImageAttachmentKind;
+  file_id: string;
+  file_unique_id: string;
+  mime_type: string | null;
+  file_name: string | null;
+  width: number | null;
+  height: number | null;
+  file_size: number | null;
+  has_spoiler: number;
+  media_group_id: string | null;
+}
+
 interface CompactionRow {
   id: number;
   tier: CompactionTier;
@@ -134,6 +191,8 @@ export class ChatThreadStore {
   private readonly retainContextChars: number;
   private readonly maxSummaryChars: number;
   private readonly maxRecentSummaries: number;
+  private readonly maxActiveImages: number;
+  private readonly effectiveImageWeight: number;
   private readonly memoryOverheadChars: number;
   private readonly insertEventStmt: Statement<
     never,
@@ -149,9 +208,42 @@ export class ChatThreadStore {
       number,
     ]
   >;
+  private readonly insertAttachmentStmt: Statement<
+    never,
+    [
+      number,
+      number,
+      ImageAttachmentKind,
+      string,
+      string,
+      string | null,
+      string | null,
+      number | null,
+      number | null,
+      number | null,
+      number,
+      string | null,
+    ]
+  >;
   private readonly upsertThreadStmt: Statement<never, [string, number]>;
+  private readonly selectEventExistsStmt: Statement<
+    { found: number },
+    [number]
+  >;
+  private readonly selectMaxAttachmentSortOrderStmt: Statement<
+    { max_sort_order: number | null },
+    [number]
+  >;
   private readonly selectThreadStmt: Statement<ThreadRow, [string]>;
   private readonly selectEventsStmt: Statement<EventRow, [string, number]>;
+  private readonly selectAttachmentsStmt: Statement<
+    AttachmentRow,
+    [string, number]
+  >;
+  private readonly hasActiveAttachmentStmt: Statement<
+    { found: number },
+    [string, number, number]
+  >;
   private readonly selectActiveCompactionsStmt: Statement<
     CompactionRow,
     [string]
@@ -179,6 +271,9 @@ export class ChatThreadStore {
       options.retainContextChars ?? Math.floor(maxContextChars * 0.5);
     const maxRecentSummaries =
       options.maxRecentSummaries ?? DEFAULT_MAX_RECENT_SUMMARIES;
+    const maxActiveImages =
+      options.maxActiveImages ?? DEFAULT_MAX_ACTIVE_IMAGES;
+    const imageContextCharWeight = options.imageContextCharWeight;
 
     if (!Number.isFinite(maxContextChars) || maxContextChars <= 0) {
       throw new Error("maxContextChars must be a positive number.");
@@ -189,6 +284,26 @@ export class ChatThreadStore {
     if (!Number.isInteger(maxRecentSummaries) || maxRecentSummaries < 1) {
       throw new Error("maxRecentSummaries must be an integer >= 1.");
     }
+    if (!Number.isInteger(maxActiveImages) || maxActiveImages < 1) {
+      throw new Error("maxActiveImages must be an integer >= 1.");
+    }
+    if (
+      imageContextCharWeight !== undefined &&
+      (!Number.isFinite(imageContextCharWeight) || imageContextCharWeight < 0)
+    ) {
+      throw new Error("imageContextCharWeight must be non-negative.");
+    }
+
+    const effectiveImageWeight =
+      imageContextCharWeight !== undefined
+        ? imageContextCharWeight
+        : Math.min(
+            DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT,
+            Math.max(
+              1,
+              Math.floor(retainContextChars / Math.max(2, maxActiveImages)),
+            ),
+          );
 
     const memoryOverheadChars =
       computeMaxMemoryFormattingOverhead(maxRecentSummaries);
@@ -221,6 +336,8 @@ export class ChatThreadStore {
     this.retainContextChars = retainContextChars;
     this.maxSummaryChars = maxSummaryChars;
     this.maxRecentSummaries = maxRecentSummaries;
+    this.maxActiveImages = maxActiveImages;
+    this.effectiveImageWeight = effectiveImageWeight;
     this.memoryOverheadChars = memoryOverheadChars;
 
     if (
@@ -262,6 +379,25 @@ export class ChatThreadStore {
         ON chat_events (thread_key, telegram_message_id)
         WHERE kind = 'message' AND telegram_message_id IS NOT NULL;
 
+      CREATE TABLE IF NOT EXISTS chat_event_attachments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_seq INTEGER NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL CHECK(kind IN ('photo', 'document', 'document_thumbnail', 'sticker')),
+        file_id TEXT NOT NULL,
+        file_unique_id TEXT NOT NULL,
+        mime_type TEXT,
+        file_name TEXT,
+        width INTEGER,
+        height INTEGER,
+        file_size INTEGER,
+        has_spoiler INTEGER NOT NULL DEFAULT 0,
+        media_group_id TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_event_attachments_event_seq
+        ON chat_event_attachments (event_seq, sort_order);
+
       CREATE TABLE IF NOT EXISTS chat_compactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         thread_key TEXT NOT NULL,
@@ -297,11 +433,36 @@ export class ChatThreadStore {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
+    this.insertAttachmentStmt = this.db.prepare(`
+      INSERT INTO chat_event_attachments (
+        event_seq,
+        sort_order,
+        kind,
+        file_id,
+        file_unique_id,
+        mime_type,
+        file_name,
+        width,
+        height,
+        file_size,
+        has_spoiler,
+        media_group_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
     this.upsertThreadStmt = this.db.prepare(`
       INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at)
       VALUES (?, 1, 1, ?)
       ON CONFLICT(thread_key) DO UPDATE SET updated_at = excluded.updated_at
     `);
+
+    this.selectEventExistsStmt = this.db.prepare(
+      "SELECT 1 AS found FROM chat_events WHERE seq = ? LIMIT 1",
+    );
+
+    this.selectMaxAttachmentSortOrderStmt = this.db.prepare(
+      "SELECT MAX(sort_order) AS max_sort_order FROM chat_event_attachments WHERE event_seq = ?",
+    );
 
     this.selectThreadStmt = this.db.prepare(
       "SELECT epoch, start_seq FROM chat_threads WHERE thread_key = ?",
@@ -310,6 +471,35 @@ export class ChatThreadStore {
     this.selectEventsStmt = this.db.prepare(
       "SELECT seq, role, content FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
     );
+
+    this.selectAttachmentsStmt = this.db.prepare(`
+      SELECT
+        a.id,
+        a.event_seq,
+        e.telegram_message_id,
+        a.kind,
+        a.file_id,
+        a.file_unique_id,
+        a.mime_type,
+        a.file_name,
+        a.width,
+        a.height,
+        a.file_size,
+        a.has_spoiler,
+        a.media_group_id
+      FROM chat_event_attachments a
+      INNER JOIN chat_events e ON e.seq = a.event_seq
+      WHERE e.thread_key = ? AND e.seq >= ?
+      ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
+    `);
+
+    this.hasActiveAttachmentStmt = this.db.prepare(`
+      SELECT 1 AS found
+      FROM chat_events e
+      INNER JOIN chat_event_attachments a ON a.event_seq = e.seq
+      WHERE e.thread_key = ? AND e.seq >= ? AND e.telegram_message_id = ?
+      LIMIT 1
+    `);
 
     this.selectActiveCompactionsStmt = this.db.prepare(`
       SELECT id, tier, seq_from, seq_to, content, created_epoch
@@ -361,8 +551,74 @@ export class ChatThreadStore {
         return { inserted: false, seq: null };
       }
 
+      const seq = Number(result.lastInsertRowid);
+      if (input.attachments && input.attachments.length > 0) {
+        this.insertAttachments(seq, input.attachments);
+      }
+
       this.upsertThreadStmt.run(input.threadKey, createdAt);
-      return { inserted: true, seq: Number(result.lastInsertRowid) };
+      return { inserted: true, seq };
+    })();
+  }
+
+  attachToEvent(
+    eventSeq: number,
+    attachments: readonly AppendChatAttachmentInput[],
+  ): void {
+    if (attachments.length === 0) {
+      return;
+    }
+
+    this.db.transaction(() => {
+      const eventExists = this.selectEventExistsStmt.get(eventSeq);
+      if (!eventExists) {
+        throw new Error(`Cannot attach to missing event seq ${eventSeq}.`);
+      }
+
+      const sortRow = this.selectMaxAttachmentSortOrderStmt.get(eventSeq);
+      const startSortOrder = (sortRow?.max_sort_order ?? -1) + 1;
+      this.insertAttachments(eventSeq, attachments, startSortOrder);
+    })();
+  }
+
+  private insertAttachments(
+    eventSeq: number,
+    attachments: readonly AppendChatAttachmentInput[],
+    startSortOrder = 0,
+  ): void {
+    for (const [index, attachment] of attachments.entries()) {
+      this.insertAttachmentStmt.run(
+        eventSeq,
+        startSortOrder + index,
+        attachment.kind,
+        attachment.fileId,
+        attachment.fileUniqueId,
+        attachment.mimeType ?? null,
+        attachment.fileName ?? null,
+        attachment.width ?? null,
+        attachment.height ?? null,
+        attachment.fileSize ?? null,
+        attachment.hasSpoiler ? 1 : 0,
+        attachment.mediaGroupId ?? null,
+      );
+    }
+  }
+
+  hasActiveEventWithAttachments(
+    threadKey: string,
+    telegramMessageId: number,
+  ): boolean {
+    return this.db.transaction(() => {
+      const thread = this.selectThreadStmt.get(threadKey);
+      if (!thread) {
+        return false;
+      }
+      const row = this.hasActiveAttachmentStmt.get(
+        threadKey,
+        thread.start_seq,
+        telegramMessageId,
+      );
+      return row !== null && row !== undefined;
     })();
   }
 
@@ -378,11 +634,21 @@ export class ChatThreadStore {
         .map(mapCompactionRow);
       const { archive, episodes } = partitionCompactions(compactions);
       const rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
+      const attachmentRows = this.selectAttachmentsStmt.all(
+        threadKey,
+        thread.start_seq,
+      );
+      const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
 
       return {
         threadKey,
         epoch: thread.epoch,
-        messages: buildSnapshotMessages(archive, episodes, rows),
+        messages: buildSnapshotMessages(
+          archive,
+          episodes,
+          rows,
+          attachmentsByEventSeq,
+        ),
       };
     })();
   }
@@ -400,16 +666,28 @@ export class ChatThreadStore {
       const { archive: activeArchive, episodes: activeEpisodes } =
         partitionCompactions(compactions);
       const rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
+      const attachmentRows = this.selectAttachmentsStmt.all(
+        threadKey,
+        thread.start_seq,
+      );
+      const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
 
       const renderedMessages = buildSnapshotMessages(
         activeArchive,
         activeEpisodes,
         rows,
+        attachmentsByEventSeq,
       );
       let totalChars = 0;
       for (const message of renderedMessages) {
         totalChars += message.content.length;
       }
+
+      let totalActiveImages = 0;
+      for (const row of rows) {
+        totalActiveImages += attachmentsByEventSeq.get(row.seq)?.length ?? 0;
+      }
+      totalChars += totalActiveImages * this.effectiveImageWeight;
 
       let activeSummaryChars = activeArchive?.content.length ?? 0;
       for (const episode of activeEpisodes) {
@@ -419,7 +697,9 @@ export class ChatThreadStore {
       const hasActiveSummaries =
         activeArchive !== null || activeEpisodes.length > 0;
       const needsRawCompaction =
-        totalChars > this.maxContextChars && rows.length > 1;
+        (totalChars > this.maxContextChars ||
+          totalActiveImages > this.maxActiveImages) &&
+        rows.length > 1;
       const canFoldArchive =
         activeEpisodes.length >= 2 ||
         (activeEpisodes.length === 1 &&
@@ -452,7 +732,17 @@ export class ChatThreadStore {
                     this.memoryOverheadChars,
                 ),
               );
-        const cutIndex = findCompactionCutIndex(rows, retainTarget);
+        const retainImageTarget = Math.max(
+          1,
+          Math.floor(this.maxActiveImages * 0.5),
+        );
+        const cutIndex = findCompactionCutIndex(
+          rows,
+          attachmentsByEventSeq,
+          retainTarget,
+          retainImageTarget,
+          this.effectiveImageWeight,
+        );
         evictedEvents = rows.slice(0, cutIndex);
         nextStartSeq = rows[cutIndex]!.seq;
       }
@@ -519,6 +809,40 @@ export class ChatThreadStore {
   close(): void {
     this.db.close();
   }
+}
+
+function mapAttachmentRow(row: AttachmentRow): StoredAttachment {
+  return {
+    id: row.id,
+    eventSeq: row.event_seq,
+    telegramMessageId: row.telegram_message_id ?? undefined,
+    kind: row.kind,
+    fileId: row.file_id,
+    fileUniqueId: row.file_unique_id,
+    mimeType: row.mime_type ?? undefined,
+    fileName: row.file_name ?? undefined,
+    width: row.width ?? undefined,
+    height: row.height ?? undefined,
+    fileSize: row.file_size ?? undefined,
+    hasSpoiler: row.has_spoiler !== 0,
+    mediaGroupId: row.media_group_id ?? undefined,
+  };
+}
+
+function groupAttachmentsByEventSeq(
+  attachmentRows: readonly AttachmentRow[],
+): Map<number, StoredAttachment[]> {
+  const bySeq = new Map<number, StoredAttachment[]>();
+  for (const row of attachmentRows) {
+    const attachment = mapAttachmentRow(row);
+    const list = bySeq.get(attachment.eventSeq);
+    if (list) {
+      list.push(attachment);
+    } else {
+      bySeq.set(attachment.eventSeq, [attachment]);
+    }
+  }
+  return bySeq;
 }
 
 function mapCompactionRow(row: CompactionRow): StoredCompaction {
@@ -608,8 +932,9 @@ function buildSnapshotMessages(
   archive: StoredCompaction | null,
   episodes: readonly StoredCompaction[],
   rows: readonly EventRow[],
+  attachmentsByEventSeq: ReadonlyMap<number, readonly StoredAttachment[]>,
 ): PromptMessage[] {
-  const messages = coalescePromptMessages(rows);
+  const messages = coalescePromptMessages(rows, attachmentsByEventSeq);
   const memoryBlock = formatMemoryBlock(archive, episodes);
   if (!memoryBlock) {
     return messages;
@@ -618,6 +943,14 @@ function buildSnapshotMessages(
   const first = messages[0];
   if (first?.role === "user") {
     first.content = `${memoryBlock}\n\n${first.content}`;
+    if (first.parts !== undefined) {
+      const firstPart = first.parts[0];
+      if (firstPart?.type === "text") {
+        firstPart.text = `${memoryBlock}\n\n${firstPart.text}`;
+      } else {
+        first.parts.unshift({ type: "text", text: memoryBlock });
+      }
+    }
   } else {
     messages.unshift({ role: "user", content: memoryBlock });
   }
@@ -627,21 +960,34 @@ function buildSnapshotMessages(
 
 function findCompactionCutIndex(
   rows: readonly EventRow[],
+  attachmentsByEventSeq: ReadonlyMap<number, readonly StoredAttachment[]>,
   retainTarget: number,
+  retainImageTarget: number,
+  effectiveImageWeight: number,
 ): number {
   const lastIndex = rows.length - 1;
   let minCutIndex = lastIndex;
-  let suffixChars = rows[lastIndex]!.content.length;
+  const lastRow = rows[lastIndex]!;
+  let suffixImages = attachmentsByEventSeq.get(lastRow.seq)?.length ?? 0;
+  let suffixChars =
+    lastRow.content.length + suffixImages * effectiveImageWeight;
 
-  if (suffixChars <= retainTarget) {
+  if (suffixChars <= retainTarget && suffixImages <= retainImageTarget) {
     for (let i = lastIndex - 1; i >= 0; i -= 1) {
+      const row = rows[i]!;
       const separatorChars =
-        rows[i]!.role === "user" && rows[i + 1]!.role === "user" ? 1 : 0;
-      const len = rows[i]!.content.length + separatorChars;
-      if (suffixChars + len > retainTarget) {
+        row.role === "user" && rows[i + 1]!.role === "user" ? 1 : 0;
+      const imageCount = attachmentsByEventSeq.get(row.seq)?.length ?? 0;
+      const len =
+        row.content.length + separatorChars + imageCount * effectiveImageWeight;
+      if (
+        suffixChars + len > retainTarget ||
+        suffixImages + imageCount > retainImageTarget
+      ) {
         break;
       }
       suffixChars += len;
+      suffixImages += imageCount;
       minCutIndex = i;
     }
   }
@@ -659,15 +1005,52 @@ function findCompactionCutIndex(
   return minCutIndex;
 }
 
-function coalescePromptMessages(rows: readonly EventRow[]): PromptMessage[] {
-  const messages: PromptMessage[] = [];
+function coalescePromptMessages(
+  rows: readonly EventRow[],
+  attachmentsByEventSeq: ReadonlyMap<number, readonly StoredAttachment[]>,
+): PromptMessage[] {
+  const groups: EventRow[][] = [];
   for (const row of rows) {
-    const previous = messages.at(-1);
-    if (row.role === "user" && previous?.role === "user") {
-      previous.content = `${previous.content}\n${row.content}`;
+    const lastGroup = groups.at(-1);
+    if (
+      row.role === "user" &&
+      lastGroup !== undefined &&
+      lastGroup[0]!.role === "user"
+    ) {
+      lastGroup.push(row);
     } else {
-      messages.push({ role: row.role, content: row.content });
+      groups.push([row]);
     }
   }
-  return messages;
+
+  return groups.map((group) => {
+    const role = group[0]!.role;
+    const content = group.map((row) => row.content).join("\n");
+    const hasAnyAttachments = group.some(
+      (row) => (attachmentsByEventSeq.get(row.seq)?.length ?? 0) > 0,
+    );
+    if (!hasAnyAttachments) {
+      return { role, content };
+    }
+
+    const parts: PromptMessagePart[] = [];
+    for (const row of group) {
+      if (row.content.length > 0) {
+        const previousPart = parts.at(-1);
+        if (previousPart?.type === "text") {
+          previousPart.text = `${previousPart.text}\n${row.content}`;
+        } else {
+          parts.push({ type: "text", text: row.content });
+        }
+      }
+      const attachments = attachmentsByEventSeq.get(row.seq);
+      if (attachments) {
+        for (const attachment of attachments) {
+          parts.push({ type: "image", attachment });
+        }
+      }
+    }
+
+    return { role, content, parts };
+  });
 }
