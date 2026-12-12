@@ -783,4 +783,206 @@ describe("ChatThreadStore", () => {
       store.close();
     }
   });
+
+  test("validates image budget options and stores attachments atomically without duplicating on dedup", () => {
+    expect(
+      () => new ChatThreadStore(":memory:", { maxActiveImages: 0 }),
+    ).toThrow("maxActiveImages");
+    expect(
+      () => new ChatThreadStore(":memory:", { imageContextCharWeight: -1 }),
+    ).toThrow("imageContextCharWeight");
+
+    const store = new ChatThreadStore(":memory:");
+    try {
+      const first = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: [photo] Look",
+        telegramMessageId: 10,
+        attachments: [
+          {
+            kind: "photo",
+            fileId: "f1",
+            fileUniqueId: "u1",
+            mimeType: "image/jpeg",
+            width: 800,
+            height: 600,
+            fileSize: 12_345,
+            hasSpoiler: true,
+          },
+        ],
+      });
+      const dup = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: [photo] Duplicate",
+        telegramMessageId: 10,
+        attachments: [
+          {
+            kind: "photo",
+            fileId: "f-dup",
+            fileUniqueId: "u-dup",
+          },
+        ],
+      });
+
+      expect(first.inserted).toBe(true);
+      expect(dup).toEqual({ inserted: false, seq: null });
+      expect(store.hasActiveEventWithAttachments("-1001", 10)).toBe(true);
+      expect(store.hasActiveEventWithAttachments("-1001", 99)).toBe(false);
+
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Bob: Plain text follow-up",
+        telegramMessageId: 11,
+      });
+
+      const snapshot = store.getPromptSnapshot("-1001");
+      expect(snapshot.messages).toEqual([
+        {
+          role: "user",
+          content: "Alice: [photo] Look\nBob: Plain text follow-up",
+          parts: [
+            { type: "text", text: "Alice: [photo] Look" },
+            {
+              type: "image",
+              attachment: {
+                id: 1,
+                eventSeq: first.seq!,
+                telegramMessageId: 10,
+                kind: "photo",
+                fileId: "f1",
+                fileUniqueId: "u1",
+                mimeType: "image/jpeg",
+                fileName: undefined,
+                width: 800,
+                height: 600,
+                fileSize: 12_345,
+                hasSpoiler: true,
+                mediaGroupId: undefined,
+              },
+            },
+            { type: "text", text: "Bob: Plain text follow-up" },
+          ],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("triggers compaction on maxActiveImages, evicts old images, and updates hasActiveEventWithAttachments", () => {
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 50_000,
+      retainContextChars: 25_000,
+      maxSummaryChars: 4_000,
+      maxActiveImages: 4,
+      imageContextCharWeight: 100,
+    });
+
+    try {
+      const seqs: number[] = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const res = store.appendEvent({
+          threadKey: "-1002",
+          kind: "message",
+          role: "user",
+          content: `Alice: [photo] img ${i}`,
+          telegramMessageId: i,
+          attachments: [
+            {
+              kind: "photo",
+              fileId: `f-${i}`,
+              fileUniqueId: `u-${i}`,
+            },
+          ],
+        });
+        seqs.push(res.seq!);
+      }
+
+      const plan = store.planCompaction("-1002");
+      expect(plan).not.toBeNull();
+      // maxActiveImages=4 -> retainImageTarget = floor(4 * 0.5) = 2, so 3 images evicted, 2 retained.
+      expect(plan!.evictedEvents).toHaveLength(3);
+      expect(plan!.nextStartSeq).toBe(seqs[3]!);
+
+      const committed = store.commitCompaction({
+        threadKey: "-1002",
+        expectedEpoch: plan!.expectedEpoch,
+        expectedStartSeq: plan!.expectedStartSeq,
+        nextStartSeq: plan!.nextStartSeq,
+        supersedeIds: [],
+        insertSummaries: [
+          {
+            tier: 1,
+            seqFrom: seqs[0]!,
+            seqTo: seqs[2]!,
+            content: "- Alice shared images 1-3.",
+          },
+        ],
+      });
+      expect(committed).toEqual({ committed: true, epoch: 2 });
+      expect(store.hasActiveEventWithAttachments("-1002", 1)).toBe(false);
+      expect(store.hasActiveEventWithAttachments("-1002", 4)).toBe(true);
+
+      const snapshot = store.getPromptSnapshot("-1002");
+      expect(snapshot.messages[0]!.parts?.[0]).toEqual({
+        type: "text",
+        text: expect.stringContaining("[Conversation memory"),
+      });
+      const remainingImages =
+        snapshot.messages[0]!.parts?.filter((p) => p.type === "image") ?? [];
+      expect(remainingImages).toHaveLength(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("attachToEvent appends attachments to an existing event atomically with monotonic sort_order", () => {
+    const store = new ChatThreadStore(":memory:");
+    try {
+      const inserted = store.appendEvent({
+        threadKey: "-1003",
+        kind: "message",
+        role: "user",
+        content: "Alice: [photo] Look",
+        telegramMessageId: 42,
+        attachments: [
+          {
+            kind: "photo",
+            fileId: "first-f",
+            fileUniqueId: "first-u",
+          },
+        ],
+      });
+
+      store.attachToEvent(inserted.seq!, [
+        {
+          kind: "photo",
+          fileId: "replied-f",
+          fileUniqueId: "replied-u",
+        },
+      ]);
+
+      const snapshot = store.getPromptSnapshot("-1003");
+      expect(snapshot.messages[0]?.parts).toHaveLength(3);
+      expect(
+        snapshot.messages[0]?.parts
+          ?.filter((p) => p.type === "image")
+          .map((p) => p.attachment.fileUniqueId),
+      ).toEqual(["first-u", "replied-u"]);
+
+      expect(() =>
+        store.attachToEvent(999_999, [
+          { kind: "photo", fileId: "missing", fileUniqueId: "u-missing" },
+        ]),
+      ).toThrow("missing event seq");
+    } finally {
+      store.close();
+    }
+  });
 });

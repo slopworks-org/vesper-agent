@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { Bot } from "grammy";
 import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
 import type {
   Agent,
@@ -7,6 +8,7 @@ import type {
 } from "./agent.ts";
 import {
   createBot,
+  type CreateBotOptions,
   EMPTY_RESPONSE_MESSAGE,
   ensureGroupBotSettings,
   ERROR_MESSAGE,
@@ -111,6 +113,7 @@ function setupTestBot(
     botInfo?: BotFullInfo;
     failChatAction?: boolean;
     storeOptions?: ChatThreadStoreOptions;
+    botOptions?: CreateBotOptions;
   } = {},
 ) {
   const store = new ChatThreadStore(":memory:", options.storeOptions);
@@ -124,7 +127,13 @@ function setupTestBot(
         throw new Error("Unexpected summarize call");
       }),
   };
-  const bot = createBot("test-token", fullAgent, store, { botInfo });
+  const bot = createBot(
+    "test-token",
+    fullAgent,
+    store,
+    { botInfo },
+    options.botOptions,
+  );
   let nextSentId = 900;
 
   bot.api.config.use(async (_prev, method, payload) => {
@@ -412,7 +421,7 @@ describe("createBot", () => {
         { role: "user", content: "@alice: Hey Vesper" },
       ]);
       expect(requests[2]?.messages.at(-1)?.content).toBe(
-        "Linked Channel: Look @vesper_agent_bot",
+        "Linked Channel: [photo] Look @vesper_agent_bot\n[image unavailable: missing file path]",
       );
       expect(requests[3]?.messages.at(-1)?.content).toBe(
         "Bob (reply to @vesper_agent_bot): Follow up question",
@@ -537,7 +546,31 @@ describe("createBot", () => {
         {
           role: "user",
           content:
-            "Alice: Typo mesage\nAlice (edited): Fixed message @vesper_agent_bot\nBob (edited): Edited caption",
+            "Alice: Typo mesage\nAlice (edited): Fixed message @vesper_agent_bot\nBob (edited): [photo] Edited caption",
+          parts: [
+            {
+              type: "text",
+              text: "Alice: Typo mesage\nAlice (edited): Fixed message @vesper_agent_bot\nBob (edited): [photo] Edited caption",
+            },
+            {
+              type: "image",
+              attachment: {
+                id: 1,
+                eventSeq: 3,
+                telegramMessageId: 11,
+                kind: "photo",
+                fileId: "f1",
+                fileUniqueId: "u1",
+                mimeType: "image/jpeg",
+                fileName: undefined,
+                width: 100,
+                height: 100,
+                fileSize: undefined,
+                hasSpoiler: false,
+                mediaGroupId: undefined,
+              },
+            },
+          ],
         },
       ]);
     } finally {
@@ -894,6 +927,873 @@ describe("createBot", () => {
       store.close();
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  test("handles passive and triggered photos, spoiler photos, image documents, and ignores animation documents", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Saw the images";
+        },
+      },
+      {
+        botOptions: {
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/png",
+              byteLength: 100,
+              dataUrl: `data:image/png;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Passive captionless photo -> stored, no reply
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            { file_id: "p1", file_unique_id: "up1", width: 800, height: 600 },
+          ],
+          has_media_spoiler: true,
+        },
+      });
+
+      // Animation with backward-compat document -> ignored passively (no caption)
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 2,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          animation: {
+            file_id: "anim",
+            file_unique_id: "uanim",
+            width: 320,
+            height: 240,
+            duration: 2,
+          },
+          document: {
+            file_id: "anim-doc",
+            file_unique_id: "uanim-doc",
+            mime_type: "image/gif",
+            file_name: "anim.gif",
+          },
+        },
+      });
+
+      // Triggered image document
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 3,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          document: {
+            file_id: "d1",
+            file_unique_id: "ud1",
+            mime_type: "image/png",
+            file_name: "err.png",
+            file_size: 2048,
+          },
+          caption: "@vesper_agent_bot check both",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Alice: [spoiler photo]" },
+            {
+              type: "image",
+              imageUrl: "data:image/png;base64,up1",
+              detail: "auto",
+            },
+            {
+              type: "text",
+              text: "Bob: [image: err.png] @vesper_agent_bot check both",
+            },
+            {
+              type: "image",
+              imageUrl: "data:image/png;base64,ud1",
+              detail: "auto",
+            },
+          ],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("triggers on static sticker direct reply to bot and ignores passive or animated stickers", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Nice sticker!";
+        },
+      },
+      {
+        botOptions: {
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/webp",
+              byteLength: 50,
+              dataUrl: `data:image/webp;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Passive static sticker -> ignored
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          sticker: {
+            file_id: "s-passive",
+            file_unique_id: "us-passive",
+            type: "regular",
+            width: 512,
+            height: 512,
+            is_animated: false,
+            is_video: false,
+          },
+        },
+      });
+
+      // Animated sticker replying to bot -> ignored
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 2,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          sticker: {
+            file_id: "s-anim",
+            file_unique_id: "us-anim",
+            type: "regular",
+            width: 512,
+            height: 512,
+            is_animated: true,
+            is_video: false,
+          },
+          reply_to_message: {
+            message_id: 900,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: {
+              id: BOT_INFO.id,
+              is_bot: true,
+              first_name: "Vesper",
+              username: "vesper_agent_bot",
+            },
+            text: "Hi",
+          } as NonNullable<NonNullable<Update["message"]>["reply_to_message"]>,
+        },
+      });
+
+      expect(requests).toHaveLength(0);
+
+      // Static sticker replying directly to bot -> triggers
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 3,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          sticker: {
+            file_id: "s-static",
+            file_unique_id: "us-static",
+            type: "regular",
+            width: 512,
+            height: 512,
+            is_animated: false,
+            is_video: false,
+          },
+          reply_to_message: {
+            message_id: 900,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: {
+              id: BOT_INFO.id,
+              is_bot: true,
+              first_name: "Vesper",
+              username: "vesper_agent_bot",
+            },
+            text: "Hi",
+          } as NonNullable<NonNullable<Update["message"]>["reply_to_message"]>,
+        },
+      });
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Bob (reply to @vesper_agent_bot): [sticker]",
+            },
+            {
+              type: "image",
+              imageUrl: "data:image/webp;base64,us-static",
+              detail: "auto",
+            },
+          ],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("attaches replied photo only when missing from active store and supports external_reply", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "ok";
+        },
+      },
+      {
+        botOptions: {
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/jpeg",
+              byteLength: 100,
+              dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Passive photo in active store (msg 10)
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "active-p",
+              file_unique_id: "u-active",
+              width: 400,
+              height: 300,
+            },
+          ],
+        },
+      });
+
+      // Reply to active msg 10 -> does NOT duplicate attachment
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 11, first_name: "Bob" },
+          text: "@vesper_agent_bot what is in msg 10?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 10,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 10, is_bot: false, first_name: "Alice" },
+            photo: [
+              {
+                file_id: "active-p",
+                file_unique_id: "u-active",
+                width: 400,
+                height: 300,
+              },
+            ],
+          },
+        }),
+      );
+
+      expect(requests).toHaveLength(1);
+      const firstCallParts = requests[0]!.messages[0]!.content;
+      expect(Array.isArray(firstCallParts)).toBe(true);
+      if (Array.isArray(firstCallParts)) {
+        expect(firstCallParts.filter((p) => p.type === "image")).toHaveLength(
+          1,
+        );
+      }
+
+      // Reply to msg 5 (not in active store) + external_reply -> attaches both
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 12,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          text: "@vesper_agent_bot compare these",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          reply_to_message: {
+            message_id: 5,
+            date: 1_699_999_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 10, is_bot: false, first_name: "Alice" },
+            photo: [
+              {
+                file_id: "old-p",
+                file_unique_id: "u-old",
+                width: 400,
+                height: 300,
+              },
+            ],
+          } as NonNullable<NonNullable<Update["message"]>["reply_to_message"]>,
+          external_reply: {
+            origin: {
+              type: "user",
+              date: 1_699_998_000,
+              sender_user: { id: 12, is_bot: false, first_name: "Cara" },
+            },
+            message_id: 77,
+            photo: [
+              {
+                file_id: "ext-p",
+                file_unique_id: "u-ext",
+                width: 400,
+                height: 300,
+              },
+            ],
+          },
+          quote: { text: "Original caption", position: 0 },
+        },
+      });
+
+      expect(requests).toHaveLength(2);
+      const secondLastMsg = requests[1]!.messages.at(-1)!;
+      expect(Array.isArray(secondLastMsg.content)).toBe(true);
+      if (Array.isArray(secondLastMsg.content)) {
+        expect(secondLastMsg.content).toEqual([
+          {
+            type: "text",
+            text: 'Bob (reply to Alice): [replied photo] [external replied photo] (quote: "Original caption") @vesper_agent_bot compare these',
+          },
+          {
+            type: "image",
+            imageUrl: "data:image/jpeg;base64,u-old",
+            detail: "auto",
+          },
+          {
+            type: "image",
+            imageUrl: "data:image/jpeg;base64,u-ext",
+            detail: "auto",
+          },
+        ]);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  test("aggregates media_group_id albums non-blockingly, handles late items passively, and flushes on bot.stop()", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Three photos analyzed";
+        },
+      },
+      {
+        botOptions: {
+          mediaGroupDebounceMs: 30,
+          mediaGroupMaxWaitMs: 200,
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/jpeg",
+              byteLength: 100,
+              dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Send 3 items in reverse message_id order; handleUpdate returns before flush
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 22,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          media_group_id: "alb-1",
+          photo: [
+            { file_id: "p3", file_unique_id: "u3", width: 500, height: 500 },
+          ],
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 20,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          media_group_id: "alb-1",
+          photo: [
+            { file_id: "p1", file_unique_id: "u1", width: 500, height: 500 },
+          ],
+          caption: "@vesper_agent_bot describe all 3",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 21,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          media_group_id: "alb-1",
+          photo: [
+            { file_id: "p2", file_unique_id: "u2", width: 500, height: 500 },
+          ],
+        },
+      });
+
+      expect(requests).toHaveLength(0);
+      await Bun.sleep(80);
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Alice: [photo 1/3] @vesper_agent_bot describe all 3",
+            },
+            {
+              type: "image",
+              imageUrl: "data:image/jpeg;base64,u1",
+              detail: "auto",
+            },
+            { type: "text", text: "Alice: [photo 2/3]" },
+            {
+              type: "image",
+              imageUrl: "data:image/jpeg;base64,u2",
+              detail: "auto",
+            },
+            { type: "text", text: "Alice: [photo 3/3]" },
+            {
+              type: "image",
+              imageUrl: "data:image/jpeg;base64,u3",
+              detail: "auto",
+            },
+          ],
+        },
+      ]);
+      expect(
+        calls.filter((call) => call.method === "sendMessage"),
+      ).toHaveLength(1);
+
+      // Late 4th item after flush is stored passively without triggering a second reply
+      await bot.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 23,
+          date: 1_700_000_003,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          media_group_id: "alb-1",
+          photo: [
+            { file_id: "p4", file_unique_id: "u4", width: 500, height: 500 },
+          ],
+        },
+      });
+      await Bun.sleep(20);
+      expect(requests).toHaveLength(1);
+
+      // Pending album flushed cleanly on bot.stop()
+      await bot.handleUpdate({
+        update_id: 5,
+        message: {
+          message_id: 30,
+          date: 1_700_000_010,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          media_group_id: "alb-stop",
+          photo: [
+            { file_id: "p5", file_unique_id: "u5", width: 500, height: 500 },
+          ],
+          caption: "@vesper_agent_bot on stop",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      await bot.stop();
+      expect(requests).toHaveLength(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("ingests captionless live_photo messages and edited live_photo updates", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Nice live photo!";
+        },
+      },
+      {
+        botOptions: {
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/jpeg",
+              byteLength: 120,
+              dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Captionless passive live_photo message
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          live_photo: {
+            file_id: "lp-video-1",
+            file_unique_id: "ulp-video-1",
+            width: 720,
+            height: 960,
+            photo: [
+              {
+                file_id: "lp-photo-1",
+                file_unique_id: "ulp-photo-1",
+                width: 720,
+                height: 960,
+              },
+            ],
+          },
+        } as NonNullable<Update["message"]>,
+      });
+
+      // Captionless edited live_photo update
+      await bot.handleUpdate({
+        update_id: 2,
+        edited_message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          edit_date: 1_700_000_005,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          live_photo: {
+            file_id: "lp-video-2",
+            file_unique_id: "ulp-video-2",
+            width: 720,
+            height: 960,
+            photo: [
+              {
+                file_id: "lp-photo-2",
+                file_unique_id: "ulp-photo-2",
+                width: 720,
+                height: 960,
+              },
+            ],
+          },
+        } as NonNullable<Update["edited_message"]>,
+      });
+
+      // Triggered follow-up delivers both live_photo images
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 11,
+          from: { id: 11, first_name: "Bob" },
+          text: "@vesper_agent_bot describe",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Alice: [photo]" },
+            {
+              type: "image",
+              imageUrl: "data:image/jpeg;base64,ulp-photo-1",
+              detail: "auto",
+            },
+            { type: "text", text: "Alice (edited): [photo]" },
+            {
+              type: "image",
+              imageUrl: "data:image/jpeg;base64,ulp-photo-2",
+              detail: "auto",
+            },
+            { type: "text", text: "Bob: @vesper_agent_bot describe" },
+          ],
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("bot.stop() still flushes pending media groups and awaits active tasks when originalStop rejects", async () => {
+    const requests: AgentReplyRequest[] = [];
+    let resolveTurn1Started!: () => void;
+    const turn1Started = new Promise<void>((resolve) => {
+      resolveTurn1Started = resolve;
+    });
+    let releaseTurn1!: () => void;
+    const turn1Gate = new Promise<void>((resolve) => {
+      releaseTurn1 = resolve;
+    });
+
+    const stopSpy = spyOn(Bot.prototype, "stop").mockRejectedValueOnce(
+      new Error("stop failed"),
+    );
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          if (requests.length === 1) {
+            resolveTurn1Started();
+            await turn1Gate;
+            return "First";
+          }
+          return "Album reply";
+        },
+      },
+      {
+        botOptions: {
+          mediaGroupDebounceMs: 5_000,
+          mediaGroupMaxWaitMs: 10_000,
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/jpeg",
+              byteLength: 100,
+              dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      const inFlightUpdate = bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot slow task",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await turn1Started;
+
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 2,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          media_group_id: "alb-reject-stop",
+          photo: [
+            {
+              file_id: "p-alb",
+              file_unique_id: "u-alb",
+              width: 400,
+              height: 300,
+            },
+          ],
+          caption: "@vesper_agent_bot album during stop",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      let stopSettled = false;
+      let caughtError: unknown;
+      const stopPromise = bot
+        .stop()
+        .catch((error: unknown) => {
+          caughtError = error;
+        })
+        .finally(() => {
+          stopSettled = true;
+        });
+
+      await Bun.sleep(20);
+      expect(stopSettled).toBe(false);
+
+      releaseTurn1();
+      await Promise.all([inFlightUpdate, stopPromise]);
+
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toBe("stop failed");
+      expect(requests).toHaveLength(2);
+      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(4);
+
+      // Calling bot.stop() again remains safe after a prior rejection
+      await expect(bot.stop()).resolves.toBeUndefined();
+    } finally {
+      stopSpy.mockRestore();
+      store.close();
+    }
+  });
+
+  test("re-attaches replied-to photo if compaction evicts the original active photo event", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const summarizeRequests: AgentSummarizeRequest[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Saw the evicted photo";
+        },
+        async summarize(req) {
+          summarizeRequests.push(req);
+          return "- Earlier messages compacted.";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 120,
+          maxSummaryChars: 160,
+        },
+        botOptions: {
+          async downloadImage(att) {
+            return {
+              ok: true,
+              mimeType: "image/jpeg",
+              byteLength: 100,
+              dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // 1. Active photo message (msg 10)
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "orig-p",
+              file_unique_id: "u-orig-photo",
+              width: 400,
+              height: 300,
+            },
+          ],
+        },
+      });
+      expect(store.hasActiveEventWithAttachments("-1001", 10)).toBe(true);
+
+      // 2. Large passive message pushing context past compaction threshold
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 11, first_name: "Bob" },
+          text: `Topic details ${"B".repeat(440)}`,
+        }),
+      );
+
+      // 3. User replies to active msg 10; initially skipped because msg 10 is active,
+      //    then compaction evicts msg 10 so bot must attach it to msg 12 before replying.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 12,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot what is this?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 10,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 10, is_bot: false, first_name: "Alice" },
+            photo: [
+              {
+                file_id: "orig-p",
+                file_unique_id: "u-orig-photo",
+                width: 400,
+                height: 300,
+              },
+            ],
+          },
+        }),
+      );
+
+      expect(summarizeRequests).toHaveLength(1);
+      expect(store.hasActiveEventWithAttachments("-1001", 10)).toBe(false);
+      expect(store.hasActiveEventWithAttachments("-1001", 12)).toBe(true);
+
+      expect(requests).toHaveLength(1);
+      const userMessage = requests[0]!.messages[0]!;
+      expect(Array.isArray(userMessage.content)).toBe(true);
+      if (Array.isArray(userMessage.content)) {
+        const imageParts = userMessage.content.filter(
+          (part) => part.type === "image",
+        );
+        expect(imageParts).toEqual([
+          {
+            type: "image",
+            imageUrl: "data:image/jpeg;base64,u-orig-photo",
+            detail: "auto",
+          },
+        ]);
+      }
+    } finally {
+      store.close();
     }
   });
 });

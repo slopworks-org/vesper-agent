@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
+  type AgentImageDetail,
   createAgent,
   DEFAULT_MODEL,
   type ModelCallRequest,
@@ -191,5 +192,91 @@ describe("createAgent", () => {
       targetChars: 100,
     });
     expect(requests[3]!.model).toBe("custom/main-model");
+  });
+
+  test("maps multimodal image parts to input_image and retries without images on vision 400/413/422 errors", async () => {
+    const requests: ModelCallRequest[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const detail: AgentImageDetail = "high";
+
+    try {
+      let attempt = 0;
+      const client: ModelClient = {
+        callModel(request) {
+          requests.push(request);
+          attempt += 1;
+          return {
+            async getText() {
+              if (attempt === 1) {
+                const err = new Error("Unsupported image input") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 400;
+                throw err;
+              }
+              return "Fallback answer without image";
+            },
+          };
+        },
+      };
+
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      const reply = await agent.reply({
+        sessionId: "tg:-1009",
+        cacheKey: "tg:-1009:e1",
+        botUsername: "vesper_bot",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Alice: [photo] What is this?" },
+              {
+                type: "image",
+                imageUrl: "data:image/png;base64,SECRETBASE64",
+                detail,
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(reply).toBe("Fallback answer without image");
+      expect(requests).toHaveLength(2);
+      expect(requests[0]!.input).toEqual([
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "Alice: [photo] What is this?" },
+            {
+              type: "input_image",
+              imageUrl: "data:image/png;base64,SECRETBASE64",
+              detail: "high",
+            },
+          ],
+        },
+      ]);
+      expect(requests[1]!.input).toEqual([
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "Alice: [photo] What is this?" },
+            {
+              type: "input_text",
+              text: "[image omitted: model could not process attached image]",
+            },
+          ],
+        },
+      ]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.join(" ")).not.toContain("SECRETBASE64");
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

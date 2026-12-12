@@ -1,4 +1,5 @@
 import {
+  InputMedia,
   MemoryStorage,
   type Message,
   MtPeerNotFoundError,
@@ -40,6 +41,17 @@ export interface SendAndWaitOptions {
   timeoutMs?: number | undefined;
   expectedCount?: number | undefined;
   settleMs?: number | undefined;
+}
+
+export interface SendPhotoAndWaitOptions extends SendAndWaitOptions {
+  caption?: string | undefined;
+  fileName?: string | undefined;
+}
+
+export interface AlbumPhotoInput {
+  photo: Uint8Array;
+  caption?: string | undefined;
+  fileName?: string | undefined;
 }
 
 export interface SendPassiveOptions {
@@ -121,8 +133,12 @@ export async function startLocalBot(
   }
 
   if (!botInfo.username) {
-    await bot.stop();
-    store.close();
+    try {
+      await bot.stop();
+      await runPromise.catch(() => {});
+    } finally {
+      store.close();
+    }
     throw new Error("Bot does not have a username.");
   }
 
@@ -137,7 +153,13 @@ export async function startLocalBot(
         await bot.stop();
         await runPromise;
       } finally {
-        store.close();
+        try {
+          await bot.stop();
+        } catch (error) {
+          console.error("Failed to drain local bot:", error);
+        } finally {
+          store.close();
+        }
       }
     },
   };
@@ -410,6 +432,67 @@ export class TelegramTestDriver {
     text: string,
     options: SendAndWaitOptions = {},
   ): Promise<BotReplyResult> {
+    return this.waitForBotReply(options, async (targetChatId) => {
+      const sent = await this.tg.sendText(
+        targetChatId,
+        text,
+        options.replyToMessageId !== undefined
+          ? { replyTo: options.replyToMessageId }
+          : undefined,
+      );
+      return sent.id;
+    });
+  }
+
+  async sendPhotoAndWait(
+    photo: Uint8Array,
+    options: SendPhotoAndWaitOptions = {},
+  ): Promise<BotReplyResult> {
+    return this.waitForBotReply(options, async (targetChatId) => {
+      const sent = await this.tg.sendMedia(
+        targetChatId,
+        InputMedia.photo(photo, {
+          ...(options.caption !== undefined
+            ? { caption: options.caption }
+            : {}),
+          ...(options.fileName !== undefined
+            ? { fileName: options.fileName }
+            : {}),
+        }),
+        options.replyToMessageId !== undefined
+          ? { replyTo: options.replyToMessageId }
+          : undefined,
+      );
+      return sent.id;
+    });
+  }
+
+  async sendAlbumAndWait(
+    items: readonly AlbumPhotoInput[],
+    options: SendAndWaitOptions = {},
+  ): Promise<BotReplyResult> {
+    return this.waitForBotReply(options, async (targetChatId) => {
+      const medias = items.map((item) =>
+        InputMedia.photo(item.photo, {
+          ...(item.caption !== undefined ? { caption: item.caption } : {}),
+          ...(item.fileName !== undefined ? { fileName: item.fileName } : {}),
+        }),
+      );
+      const sentMessages = await this.tg.sendMediaGroup(
+        targetChatId,
+        medias,
+        options.replyToMessageId !== undefined
+          ? { replyTo: options.replyToMessageId }
+          : undefined,
+      );
+      return sentMessages.reduce((maxId, msg) => Math.max(maxId, msg.id), 0);
+    });
+  }
+
+  private async waitForBotReply(
+    options: SendAndWaitOptions,
+    sendFn: (targetChatId: number) => Promise<number>,
+  ): Promise<BotReplyResult> {
     if (this.botPeerId === null || this.botUsername === null) {
       throw new Error("TelegramTestDriver is not connected.");
     }
@@ -533,16 +616,9 @@ export class TelegramTestDriver {
       this.tg.onEditMessage.add(handleEditMessage);
       this.tg.onUserTyping.add(handleTyping);
 
-      this.tg
-        .sendText(
-          targetChatId,
-          text,
-          options.replyToMessageId !== undefined
-            ? { replyTo: options.replyToMessageId }
-            : undefined,
-        )
-        .then((sent) => {
-          sentMessageId = sent.id;
+      sendFn(targetChatId)
+        .then((id) => {
+          sentMessageId = id;
         })
         .catch((error: unknown) => {
           if (done) {

@@ -2,11 +2,61 @@ import { Bot, type BotConfig, type Context } from "grammy";
 import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
 import type { Agent } from "./agent.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
+import { MediaGroupBuffer } from "./media-group-buffer.ts";
+import {
+  createTelegramImageDownloader,
+  type ExtractedImageAttachment,
+  type ExtractedMediaResult,
+  extractMessageMedia,
+  extractReferencedImage,
+  type ImageDownloader,
+  resolvePromptMessagesForAgent,
+} from "./telegram-media.ts";
 import { type ChatThreadStore, getThreadKey } from "./thread-store.ts";
 
 interface BotIdentity {
   id: number;
   username?: string | undefined;
+}
+
+export interface CreateBotOptions {
+  mediaGroupDebounceMs?: number | undefined;
+  mediaGroupMaxWaitMs?: number | undefined;
+  downloadImage?: ImageDownloader | undefined;
+  maxImageBytes?: number | undefined;
+  maxImagesPerRequest?: number | undefined;
+  maxTotalImageBytesPerRequest?: number | undefined;
+}
+
+interface BufferedMediaGroupItem {
+  ctx: Context;
+  message: Message;
+  messageId: number;
+  text: string;
+  triggered: boolean;
+  threadKey: string;
+  senderName: string;
+  replyToMessageId: number | undefined;
+  media: ExtractedMediaResult;
+}
+
+interface DeferredReplyAttachment {
+  replyToMessageId: number;
+  attachments: ExtractedImageAttachment[];
+}
+
+interface PendingDeferredReply extends DeferredReplyAttachment {
+  eventSeq: number;
+}
+
+interface BotRuntime {
+  agent: Agent;
+  store: ChatThreadStore;
+  downloader: ImageDownloader;
+  options: CreateBotOptions;
+  withThreadLock: (threadKey: string, fn: () => Promise<void>) => Promise<void>;
+  trackTask: (promise: Promise<void>) => Promise<void>;
+  mediaGroupBuffer: MediaGroupBuffer<BufferedMediaGroupItem>;
 }
 
 export const EMPTY_RESPONSE_MESSAGE =
@@ -71,14 +121,31 @@ function formatSenderName(
   return "User";
 }
 
+function getValidReplyTarget(
+  message: Pick<Message, "reply_to_message">,
+): NonNullable<Message["reply_to_message"]> | undefined {
+  const replyTo = message.reply_to_message;
+  return replyTo && replyTo.forum_topic_created === undefined
+    ? replyTo
+    : undefined;
+}
+
+function composeMessageBody(cues: readonly string[], text: string): string {
+  if (cues.length === 0) {
+    return text;
+  }
+  const trimmed = text.trim();
+  return trimmed ? [...cues, trimmed].join(" ") : cues.join(" ");
+}
+
 function formatIncomingContent(
   message: Message,
   text: string,
   senderName: string,
   botInfo: BotIdentity,
 ): string {
-  const replyTo = message.reply_to_message;
-  if (replyTo && replyTo.forum_topic_created === undefined) {
+  const replyTo = getValidReplyTarget(message);
+  if (replyTo) {
     const replyTargetName =
       replyTo.from?.id === botInfo.id
         ? botInfo.username
@@ -89,6 +156,91 @@ function formatIncomingContent(
   }
 
   return `${senderName}: ${text}`;
+}
+
+function formatMediaCues(
+  media: ExtractedMediaResult,
+  albumProgress?: { index: number; total: number },
+): string[] {
+  const cues: string[] = [];
+  const counter =
+    albumProgress && albumProgress.total > 1
+      ? ` ${albumProgress.index}/${albumProgress.total}`
+      : "";
+
+  for (const attachment of media.attachments) {
+    switch (attachment.kind) {
+      case "photo": {
+        const label = attachment.hasSpoiler ? "spoiler photo" : "photo";
+        cues.push(`[${label}${counter}]`);
+        break;
+      }
+      case "document": {
+        const prefix = attachment.hasSpoiler ? "spoiler image" : "image";
+        cues.push(
+          attachment.fileName
+            ? `[${prefix}${counter}: ${attachment.fileName}]`
+            : `[${prefix}${counter}]`,
+        );
+        break;
+      }
+      case "sticker": {
+        cues.push("[sticker]");
+        break;
+      }
+      case "document_thumbnail": {
+        // Represented by `media.placeholders` (e.g. `[image: name (preview)]`).
+        break;
+      }
+    }
+  }
+
+  cues.push(...media.placeholders);
+  return cues;
+}
+
+function formatReferencedMediaCues(
+  prefix: "replied" | "external replied",
+  media: ExtractedMediaResult,
+  quoteText?: string,
+): { cues: string[]; attachments: ExtractedImageAttachment[] } {
+  const cues: string[] = [];
+
+  for (const attachment of media.attachments) {
+    switch (attachment.kind) {
+      case "photo":
+        cues.push(`[${prefix} photo]`);
+        break;
+      case "sticker":
+        cues.push(`[${prefix} sticker]`);
+        break;
+      case "document":
+        cues.push(
+          attachment.fileName
+            ? `[${prefix} image: ${attachment.fileName}]`
+            : `[${prefix} image]`,
+        );
+        break;
+      case "document_thumbnail":
+        cues.push(
+          attachment.fileName
+            ? `[${prefix} image: ${attachment.fileName} (preview)]`
+            : `[${prefix} image (preview)]`,
+        );
+        break;
+    }
+  }
+
+  if (media.attachments.length === 0) {
+    cues.push(...media.placeholders);
+  }
+
+  const trimmedQuote = quoteText?.trim();
+  if (trimmedQuote) {
+    cues.push(`(quote: "${trimmedQuote}")`);
+  }
+
+  return { cues, attachments: media.attachments };
 }
 
 function isBotTriggered(
@@ -125,12 +277,35 @@ function isBotTriggered(
     return true;
   }
 
-  const replyTo = message.reply_to_message;
-  return (
-    replyTo !== undefined &&
-    replyTo.from?.id === botInfo.id &&
-    replyTo.forum_topic_created === undefined
-  );
+  const replyTo = getValidReplyTarget(message);
+  return replyTo !== undefined && replyTo.from?.id === botInfo.id;
+}
+
+function createTaskTracker(): {
+  trackTask: (promise: Promise<void>) => Promise<void>;
+  hasActiveTasks: () => boolean;
+  drainActiveTasks: () => Promise<void>;
+} {
+  const activeTasks = new Set<Promise<void>>();
+
+  return {
+    trackTask(promise: Promise<void>): Promise<void> {
+      const settled = promise.catch(() => {});
+      activeTasks.add(settled);
+      void settled.finally(() => {
+        activeTasks.delete(settled);
+      });
+      return promise;
+    },
+    hasActiveTasks(): boolean {
+      return activeTasks.size > 0;
+    },
+    async drainActiveTasks(): Promise<void> {
+      while (activeTasks.size > 0) {
+        await Promise.all(activeTasks);
+      }
+    },
+  };
 }
 
 function createThreadLockRunner(): (
@@ -173,42 +348,364 @@ export async function ensureGroupBotSettings(bot: Bot): Promise<{
   return { botInfo, updated: true };
 }
 
-export function createBot(
-  token: string,
-  agent: Agent,
+async function generateAndSendReply(
+  runtime: Pick<BotRuntime, "agent" | "store" | "downloader" | "options">,
+  params: {
+    ctx: Context;
+    threadKey: string;
+    replyTargetMessageId: number;
+    pinnedTelegramMessageId?: number | undefined;
+    deferredReply?: PendingDeferredReply | undefined;
+  },
+): Promise<void> {
+  const {
+    ctx,
+    threadKey,
+    replyTargetMessageId,
+    pinnedTelegramMessageId,
+    deferredReply,
+  } = params;
+
+  try {
+    await ctx.replyWithChatAction("typing");
+  } catch (error) {
+    console.warn("Failed to send typing chat action:", error);
+  }
+
+  try {
+    await compactThreadIfNeeded(runtime.store, runtime.agent, threadKey);
+  } catch (error) {
+    console.warn("Failed to compact thread context:", error);
+  }
+
+  // Re-attach the replied-to image if compaction evicted the referenced event from the active window.
+  if (
+    deferredReply &&
+    !runtime.store.hasActiveEventWithAttachments(
+      threadKey,
+      deferredReply.replyToMessageId,
+    )
+  ) {
+    runtime.store.attachToEvent(
+      deferredReply.eventSeq,
+      deferredReply.attachments,
+    );
+  }
+
+  const snapshot = runtime.store.getPromptSnapshot(threadKey);
+  const messages = await resolvePromptMessagesForAgent(snapshot.messages, {
+    downloader: runtime.downloader,
+    pinnedTelegramMessageId,
+    maxImagesPerRequest: runtime.options.maxImagesPerRequest,
+    maxTotalImageBytesPerRequest: runtime.options.maxTotalImageBytesPerRequest,
+  });
+
+  const replyOptions = {
+    reply_parameters: {
+      message_id: replyTargetMessageId,
+      allow_sending_without_reply: true,
+    },
+  };
+
+  let answer: string;
+  try {
+    answer = await runtime.agent.reply({
+      sessionId: `tg:${threadKey}`,
+      cacheKey: `tg:${threadKey}:e${snapshot.epoch}`,
+      messages,
+      botUsername: ctx.me.username,
+    });
+  } catch (error) {
+    console.error("Failed to generate agent response:", error);
+    await ctx.reply(ERROR_MESSAGE, replyOptions);
+    return;
+  }
+
+  if (!answer) {
+    await ctx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
+    return;
+  }
+
+  const chunks = splitMessage(answer);
+  let firstSentMessage: Message.TextMessage | undefined;
+  for (const [index, chunk] of chunks.entries()) {
+    const sent =
+      index === 0
+        ? await ctx.reply(chunk, replyOptions)
+        : await ctx.reply(chunk);
+    if (index === 0) {
+      firstSentMessage = sent;
+    }
+  }
+
+  runtime.store.appendEvent({
+    threadKey,
+    kind: "assistant",
+    role: "assistant",
+    content: answer,
+    telegramMessageId:
+      typeof firstSentMessage?.message_id === "number"
+        ? firstSentMessage.message_id
+        : undefined,
+    replyToMessageId: replyTargetMessageId,
+  });
+}
+
+function collectReferencedAttachments(
   store: ChatThreadStore,
-  config?: BotConfig<Context>,
-): Bot {
-  const bot = config ? new Bot(token, config) : new Bot(token);
-  const withThreadLock = createThreadLockRunner();
+  maxImageBytes: number | undefined,
+  threadKey: string,
+  message: Message,
+  replyToMessageId: number | undefined,
+  seenRefKeys?: Set<string>,
+): {
+  cues: string[];
+  attachments: ExtractedImageAttachment[];
+  deferredReply?: DeferredReplyAttachment | undefined;
+} {
+  const cues: string[] = [];
+  const attachments: ExtractedImageAttachment[] = [];
+  let deferredReply: DeferredReplyAttachment | undefined;
 
-  bot.on(["message:text", "message:caption"], async (ctx) => {
-    const message = ctx.message;
-    if (!isGroupChat(message.chat.type)) {
+  const replyTo = getValidReplyTarget(message);
+  if (replyTo && replyToMessageId !== undefined) {
+    const refKey = `reply:${replyToMessageId}`;
+    const alreadyAttachedInAlbum = seenRefKeys?.has(refKey) ?? false;
+    if (!alreadyAttachedInAlbum) {
+      const refMedia = extractReferencedImage(replyTo, { maxImageBytes });
+      if (refMedia.attachments.length > 0 || refMedia.placeholders.length > 0) {
+        if (store.hasActiveEventWithAttachments(threadKey, replyToMessageId)) {
+          if (refMedia.attachments.length > 0) {
+            deferredReply = {
+              replyToMessageId,
+              attachments: refMedia.attachments,
+            };
+          }
+        } else {
+          seenRefKeys?.add(refKey);
+          const formatted = formatReferencedMediaCues("replied", refMedia);
+          cues.push(...formatted.cues);
+          attachments.push(...formatted.attachments);
+        }
+      }
+    }
+  }
+
+  if (message.external_reply) {
+    const extKey = `external:${message.external_reply.message_id ?? "none"}`;
+    const alreadyAttachedInAlbum = seenRefKeys?.has(extKey) ?? false;
+    if (!alreadyAttachedInAlbum) {
+      const extMedia = extractReferencedImage(message.external_reply, {
+        maxImageBytes,
+      });
+      if (extMedia.attachments.length > 0 || extMedia.placeholders.length > 0) {
+        seenRefKeys?.add(extKey);
+        const formatted = formatReferencedMediaCues(
+          "external replied",
+          extMedia,
+          message.quote?.text,
+        );
+        cues.push(...formatted.cues);
+        attachments.push(...formatted.attachments);
+      }
+    }
+  }
+
+  return { cues, attachments, deferredReply };
+}
+
+async function flushMediaGroup(
+  runtime: BotRuntime,
+  items: BufferedMediaGroupItem[],
+): Promise<void> {
+  const first = items[0];
+  if (!first) {
+    return;
+  }
+
+  const threadKey = first.threadKey;
+  await runtime.trackTask(
+    runtime.withThreadLock(threadKey, async () => {
+      const total = items.length;
+      const seenRefKeys = new Set<string>();
+      let triggerTarget:
+        | {
+            item: BufferedMediaGroupItem;
+            eventSeq: number;
+            deferredReply?: DeferredReplyAttachment | undefined;
+          }
+        | undefined;
+
+      for (const [index, item] of items.entries()) {
+        const mediaCues = formatMediaCues(item.media, {
+          index: index + 1,
+          total,
+        });
+        const ref = collectReferencedAttachments(
+          runtime.store,
+          runtime.options.maxImageBytes,
+          threadKey,
+          item.message,
+          item.replyToMessageId,
+          seenRefKeys,
+        );
+        const body = composeMessageBody([...mediaCues, ...ref.cues], item.text);
+        const content = formatIncomingContent(
+          item.message,
+          body,
+          item.senderName,
+          item.ctx.me,
+        );
+
+        const { inserted, seq } = runtime.store.appendEvent({
+          threadKey,
+          kind: "message",
+          role: "user",
+          content,
+          telegramMessageId: item.message.message_id,
+          replyToMessageId: item.replyToMessageId,
+          senderId: item.message.from?.id,
+          senderName: item.senderName,
+          createdAt: item.message.date * 1000,
+          attachments: [...item.media.attachments, ...ref.attachments],
+        });
+
+        if (
+          inserted &&
+          seq !== null &&
+          item.triggered &&
+          triggerTarget === undefined
+        ) {
+          triggerTarget = {
+            item,
+            eventSeq: seq,
+            deferredReply: ref.deferredReply,
+          };
+        }
+      }
+
+      if (!triggerTarget) {
+        return;
+      }
+
+      await generateAndSendReply(runtime, {
+        ctx: triggerTarget.item.ctx,
+        threadKey,
+        replyTargetMessageId: triggerTarget.item.message.message_id,
+        pinnedTelegramMessageId: triggerTarget.item.replyToMessageId,
+        deferredReply: triggerTarget.deferredReply
+          ? {
+              eventSeq: triggerTarget.eventSeq,
+              ...triggerTarget.deferredReply,
+            }
+          : undefined,
+      });
+    }),
+  );
+}
+
+async function handleIncomingMessage(
+  runtime: BotRuntime,
+  ctx: Context & { message: Message },
+): Promise<void> {
+  const message = ctx.message;
+  if (!isGroupChat(message.chat.type) || ctx.from?.id === ctx.me.id) {
+    return;
+  }
+
+  const text = message.text ?? message.caption ?? "";
+  const trimmedText = text.trim();
+  const entities = message.entities ?? message.caption_entities ?? [];
+  const triggered = isBotTriggered(message, text, entities, ctx.me);
+
+  if (message.sticker !== undefined && !trimmedText) {
+    if (!triggered || message.sticker.is_animated || message.sticker.is_video) {
       return;
     }
-    if (ctx.from?.id === ctx.me.id) {
+  }
+
+  const threadKey = getThreadKey(message);
+  const senderName = formatSenderName(message.from, message.sender_chat);
+  const replyToMessageId = getValidReplyTarget(message)?.message_id;
+
+  if (message.media_group_id !== undefined) {
+    const media = extractMessageMedia(message, {
+      maxImageBytes: runtime.options.maxImageBytes,
+      includeNonImagePlaceholder: true,
+    });
+    const groupKey = `${threadKey}:${message.media_group_id}`;
+
+    if (runtime.mediaGroupBuffer.wasRecentlyFlushed(groupKey)) {
+      await runtime.trackTask(
+        runtime.withThreadLock(threadKey, async () => {
+          const body = composeMessageBody(formatMediaCues(media), text);
+          if (!body.trim() && media.attachments.length === 0) {
+            return;
+          }
+          const content = formatIncomingContent(
+            message,
+            body,
+            senderName,
+            ctx.me,
+          );
+          runtime.store.appendEvent({
+            threadKey,
+            kind: "message",
+            role: "user",
+            content,
+            telegramMessageId: message.message_id,
+            replyToMessageId,
+            senderId: message.from?.id,
+            senderName,
+            createdAt: message.date * 1000,
+            attachments: media.attachments,
+          });
+        }),
+      );
       return;
     }
 
-    const text = message.text ?? message.caption ?? "";
-    if (!text.trim()) {
-      return;
-    }
+    runtime.mediaGroupBuffer.add(groupKey, {
+      ctx,
+      message,
+      messageId: message.message_id,
+      text,
+      triggered,
+      threadKey,
+      senderName,
+      replyToMessageId,
+      media,
+    });
+    return;
+  }
 
-    const entities = message.entities ?? message.caption_entities ?? [];
-    const threadKey = getThreadKey(message);
-    const senderName = formatSenderName(message.from, message.sender_chat);
-    const content = formatIncomingContent(message, text, senderName, ctx.me);
-    const replyToMessageId =
-      message.reply_to_message &&
-      message.reply_to_message.forum_topic_created === undefined
-        ? message.reply_to_message.message_id
-        : undefined;
-    const triggered = isBotTriggered(message, text, entities, ctx.me);
+  const media = extractMessageMedia(message, {
+    maxImageBytes: runtime.options.maxImageBytes,
+    includeNonImagePlaceholder: Boolean(trimmedText),
+  });
 
-    await withThreadLock(threadKey, async () => {
-      const { inserted } = store.appendEvent({
+  if (
+    !trimmedText &&
+    media.attachments.length === 0 &&
+    media.placeholders.length === 0
+  ) {
+    return;
+  }
+
+  await runtime.trackTask(
+    runtime.withThreadLock(threadKey, async () => {
+      const mediaCues = formatMediaCues(media);
+      const ref = collectReferencedAttachments(
+        runtime.store,
+        runtime.options.maxImageBytes,
+        threadKey,
+        message,
+        replyToMessageId,
+      );
+      const body = composeMessageBody([...mediaCues, ...ref.cues], text);
+      const content = formatIncomingContent(message, body, senderName, ctx.me);
+
+      const { inserted, seq } = runtime.store.appendEvent({
         threadKey,
         kind: "message",
         role: "user",
@@ -218,117 +715,166 @@ export function createBot(
         senderId: message.from?.id,
         senderName,
         createdAt: message.date * 1000,
+        attachments: [...media.attachments, ...ref.attachments],
       });
 
-      if (!inserted || !triggered) {
+      if (!inserted || seq === null || !triggered) {
         return;
       }
 
-      try {
-        await ctx.replyWithChatAction("typing");
-      } catch (error) {
-        console.warn("Failed to send typing chat action:", error);
-      }
-
-      try {
-        await compactThreadIfNeeded(store, agent, threadKey);
-      } catch (error) {
-        console.warn("Failed to compact thread context:", error);
-      }
-
-      const snapshot = store.getPromptSnapshot(threadKey);
-      const replyOptions = {
-        reply_parameters: {
-          message_id: message.message_id,
-          allow_sending_without_reply: true,
-        },
-      };
-
-      let answer: string;
-      try {
-        answer = await agent.reply({
-          sessionId: `tg:${threadKey}`,
-          cacheKey: `tg:${threadKey}:e${snapshot.epoch}`,
-          messages: snapshot.messages,
-          botUsername: ctx.me.username,
-        });
-      } catch (error) {
-        console.error("Failed to generate agent response:", error);
-        await ctx.reply(ERROR_MESSAGE, replyOptions);
-        return;
-      }
-
-      if (!answer) {
-        await ctx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
-        return;
-      }
-
-      const chunks = splitMessage(answer);
-      let firstSentMessage: Message.TextMessage | undefined;
-      for (const [index, chunk] of chunks.entries()) {
-        const sent =
-          index === 0
-            ? await ctx.reply(chunk, replyOptions)
-            : await ctx.reply(chunk);
-        if (index === 0) {
-          firstSentMessage = sent;
-        }
-      }
-
-      store.appendEvent({
+      await generateAndSendReply(runtime, {
+        ctx,
         threadKey,
-        kind: "assistant",
-        role: "assistant",
-        content: answer,
-        telegramMessageId:
-          typeof firstSentMessage?.message_id === "number"
-            ? firstSentMessage.message_id
-            : undefined,
-        replyToMessageId: message.message_id,
+        replyTargetMessageId: message.message_id,
+        pinnedTelegramMessageId: replyToMessageId,
+        deferredReply: ref.deferredReply
+          ? { eventSeq: seq, ...ref.deferredReply }
+          : undefined,
       });
-    });
+    }),
+  );
+}
+
+async function handleEditedMessage(
+  runtime: BotRuntime,
+  ctx: Context & { editedMessage: Message },
+): Promise<void> {
+  const message = ctx.editedMessage;
+  if (!isGroupChat(message.chat.type) || ctx.from?.id === ctx.me.id) {
+    return;
+  }
+
+  const text = message.text ?? message.caption ?? "";
+  const trimmedText = text.trim();
+  const media = extractMessageMedia(message, {
+    maxImageBytes: runtime.options.maxImageBytes,
+    includeNonImagePlaceholder: Boolean(trimmedText),
   });
 
-  bot.on(["edited_message:text", "edited_message:caption"], async (ctx) => {
-    const message = ctx.editedMessage;
-    if (!isGroupChat(message.chat.type)) {
-      return;
-    }
-    if (ctx.from?.id === ctx.me.id) {
-      return;
-    }
+  if (
+    !trimmedText &&
+    media.attachments.length === 0 &&
+    media.placeholders.length === 0
+  ) {
+    return;
+  }
 
-    const text = message.text ?? message.caption ?? "";
-    if (!text.trim()) {
-      return;
-    }
+  const threadKey = getThreadKey(message);
+  const senderName = formatSenderName(message.from, message.sender_chat);
+  const replyToMessageId = getValidReplyTarget(message)?.message_id;
+  const body = composeMessageBody(formatMediaCues(media), text);
 
-    const threadKey = getThreadKey(message);
-    const senderName = formatSenderName(message.from, message.sender_chat);
-    const replyToMessageId =
-      message.reply_to_message &&
-      message.reply_to_message.forum_topic_created === undefined
-        ? message.reply_to_message.message_id
-        : undefined;
-
-    await withThreadLock(threadKey, async () => {
-      store.appendEvent({
+  await runtime.trackTask(
+    runtime.withThreadLock(threadKey, async () => {
+      runtime.store.appendEvent({
         threadKey,
         kind: "edit",
         role: "user",
-        content: `${senderName} (edited): ${text}`,
+        content: `${senderName} (edited): ${body}`,
         telegramMessageId: message.message_id,
         replyToMessageId,
         senderId: message.from?.id,
         senderName,
         createdAt: (message.edit_date ?? message.date) * 1000,
+        attachments: media.attachments,
       });
+    }),
+  );
+}
+
+export function createBot(
+  token: string,
+  agent: Agent,
+  store: ChatThreadStore,
+  config?: BotConfig<Context>,
+  options: CreateBotOptions = {},
+): Bot {
+  const bot = config ? new Bot(token, config) : new Bot(token);
+  const { trackTask, hasActiveTasks, drainActiveTasks } = createTaskTracker();
+  const downloader =
+    options.downloadImage ??
+    createTelegramImageDownloader({
+      botApi: bot.api,
+      token,
+      apiRoot: config?.client?.apiRoot,
+      maxImageBytes: options.maxImageBytes,
     });
+
+  const mediaGroupBuffer = new MediaGroupBuffer<BufferedMediaGroupItem>({
+    debounceMs: options.mediaGroupDebounceMs,
+    maxWaitMs: options.mediaGroupMaxWaitMs,
+    onError: (key, error) => {
+      console.error(`Failed to process media group ${key}:`, error);
+    },
+    onFlush: async (_key, items) => {
+      await flushMediaGroup(runtime, items);
+    },
   });
+
+  const runtime: BotRuntime = {
+    agent,
+    store,
+    downloader,
+    options,
+    withThreadLock: createThreadLockRunner(),
+    trackTask,
+    mediaGroupBuffer,
+  };
+
+  bot.on(
+    [
+      "message:text",
+      "message:caption",
+      "message:photo",
+      "message:live_photo",
+      "message:document",
+      "message:video",
+      "message:animation",
+      "message:sticker",
+    ],
+    (ctx) => handleIncomingMessage(runtime, ctx),
+  );
+
+  bot.on(
+    [
+      "edited_message:text",
+      "edited_message:caption",
+      "edited_message:photo",
+      "edited_message:live_photo",
+      "edited_message:document",
+    ],
+    (ctx) => handleEditedMessage(runtime, ctx),
+  );
 
   bot.catch((error) => {
     console.error("Unhandled bot error:", error.error);
   });
+
+  const drainPendingWork = async (): Promise<void> => {
+    while (true) {
+      await mediaGroupBuffer.flushAll();
+      if (!hasActiveTasks()) {
+        break;
+      }
+      await drainActiveTasks();
+    }
+  };
+
+  const originalStop = bot.stop.bind(bot);
+  let stopLock: Promise<void> = Promise.resolve();
+  bot.stop = (): Promise<void> => {
+    const run = stopLock
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await originalStop();
+        } finally {
+          await drainPendingWork();
+        }
+      });
+    stopLock = run.catch(() => {});
+    return run;
+  };
 
   return bot;
 }
