@@ -42,6 +42,21 @@ Optional environment variables:
 - `DATABASE_PATH` — SQLite file path (default `./data/vesper.sqlite`)
 - `MAX_CONTEXT_CHARS` — prompt character budget before compaction triggers (default `120000`)
 
+### Telegram Mini App Admin Panel (Optional)
+
+You can enable an owner-only web admin panel that opens inside Telegram's built-in Mini App browser:
+
+- `ADMIN_OWNER_ID` — Telegram numeric user ID of the sole bot owner (set once via env, immutable at runtime)
+- `ADMIN_WEBAPP_URL` — public `https://` URL pointing to the admin server (via reverse proxy, Cloudflare Tunnel, Tailscale Funnel, etc.)
+- `ADMIN_HOST` — local bind address (default `127.0.0.1`)
+- `ADMIN_PORT` — local HTTP port (default `8787`)
+
+Both `ADMIN_OWNER_ID` and `ADMIN_WEBAPP_URL` must be set together to enable the panel. When enabled:
+
+- The owner can open the panel from a private chat with the bot via `/admin` (or `/start`) or the owner-scoped **Admin** chat menu button.
+- Every API request verifies Telegram's signed `initData` (HMAC-SHA256 with `TELEGRAM_BOT_TOKEN`) and strictly restricts access to `ADMIN_OWNER_ID`.
+- Runtime overrides (model, compaction model, custom instructions, reply pause switch, group allowlist, context/compaction budgets, media & album limits) are stored in SQLite (`bot_settings`) and take effect immediately without restarting the bot.
+
 3. Start the bot:
 
 ```bash
@@ -52,6 +67,7 @@ bun run dev
 
 - `bun run start` — run the bot
 - `bun run dev` — run the bot in watch mode
+- `bun run admin:demo` — start the admin Mini App locally with seeded demo data (supports `?platform=ios|android`, `?theme=light|dark`, and `?screen=home|model|context|threads|thread-detail|...` for UI previews and screenshots)
 - `bun run check` — run typecheck, lint, format check, unused-code check, and unit tests
 - `bun run e2e:auth` — authorize a dedicated Telegram test user and save local E2E credentials to `~/.config/vesper-agent/e2e.env`
 - `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter (if `TELEGRAM_TEST_CHAT_ID` is unset, automatically finds or creates a dedicated `Vesper E2E (@<bot_username>)` group with the bot and saves `TELEGRAM_TEST_CHAT_ID` to `~/.config/vesper-agent/e2e.env`)

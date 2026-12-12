@@ -1,6 +1,7 @@
 import { Bot, type BotConfig, type Context } from "grammy";
 import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
-import type { Agent } from "./agent.ts";
+import type { RuntimeSettingsStore } from "./admin/settings-store.ts";
+import type { Agent, AgentImageDetail } from "./agent.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
 import {
@@ -19,6 +20,16 @@ interface BotIdentity {
   username?: string | undefined;
 }
 
+export type ThreadLockRunner = (
+  threadKey: string,
+  fn: () => Promise<void>,
+) => Promise<void>;
+
+export interface BotAdminOptions {
+  ownerId: number;
+  webAppUrl: string;
+}
+
 export interface CreateBotOptions {
   mediaGroupDebounceMs?: number | undefined;
   mediaGroupMaxWaitMs?: number | undefined;
@@ -26,6 +37,9 @@ export interface CreateBotOptions {
   maxImageBytes?: number | undefined;
   maxImagesPerRequest?: number | undefined;
   maxTotalImageBytesPerRequest?: number | undefined;
+  settingsStore?: RuntimeSettingsStore | undefined;
+  admin?: BotAdminOptions | undefined;
+  withThreadLock?: ThreadLockRunner | undefined;
 }
 
 interface BufferedMediaGroupItem {
@@ -54,9 +68,66 @@ interface BotRuntime {
   store: ChatThreadStore;
   downloader: ImageDownloader;
   options: CreateBotOptions;
-  withThreadLock: (threadKey: string, fn: () => Promise<void>) => Promise<void>;
+  withThreadLock: ThreadLockRunner;
   trackTask: (promise: Promise<void>) => Promise<void>;
   mediaGroupBuffer: MediaGroupBuffer<BufferedMediaGroupItem>;
+}
+
+function getEffectiveMediaSettings(options: CreateBotOptions): {
+  imagesEnabled: boolean;
+  imageDetail: AgentImageDetail | undefined;
+  maxImageBytes: number | undefined;
+  maxPhotoDimension: number | undefined;
+  maxImagesPerRequest: number | undefined;
+  maxTotalImageBytesPerRequest: number | undefined;
+} {
+  const live = options.settingsStore?.get();
+  if (!live) {
+    return {
+      imagesEnabled: true,
+      imageDetail: undefined,
+      maxImageBytes: options.maxImageBytes,
+      maxPhotoDimension: undefined,
+      maxImagesPerRequest: options.maxImagesPerRequest,
+      maxTotalImageBytesPerRequest: options.maxTotalImageBytesPerRequest,
+    };
+  }
+  return {
+    imagesEnabled: live.imagesEnabled,
+    imageDetail: live.imageDetail,
+    maxImageBytes: live.maxImageBytes,
+    maxPhotoDimension: live.maxPhotoDimension,
+    maxImagesPerRequest: live.maxImagesPerRequest,
+    maxTotalImageBytesPerRequest: live.maxTotalImageBytesPerRequest,
+  };
+}
+
+function isChatAllowed(options: CreateBotOptions, chatId: number): boolean {
+  const allowed = options.settingsStore?.get().allowedChatIds;
+  if (!allowed || allowed.length === 0) {
+    return true;
+  }
+  return allowed.includes(chatId);
+}
+
+function areRepliesEnabled(options: CreateBotOptions): boolean {
+  return options.settingsStore?.get().repliesEnabled ?? true;
+}
+
+function getChatTitle(chat: Message["chat"]): string | undefined {
+  return "title" in chat && typeof chat.title === "string"
+    ? chat.title
+    : undefined;
+}
+
+function isPrivateAdminCommand(text: string): boolean {
+  const trimmed = text.trim();
+  const firstToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase();
+  if (!firstToken) {
+    return false;
+  }
+  const command = firstToken.split("@", 1)[0];
+  return command === "/admin" || command === "/start";
 }
 
 export const EMPTY_RESPONSE_MESSAGE =
@@ -308,10 +379,7 @@ function createTaskTracker(): {
   };
 }
 
-function createThreadLockRunner(): (
-  threadKey: string,
-  fn: () => Promise<void>,
-) => Promise<void> {
+export function createThreadLockRunner(): ThreadLockRunner {
   const threadLocks = new Map<string, Promise<void>>();
 
   return async (threadKey: string, fn: () => Promise<void>): Promise<void> => {
@@ -328,6 +396,33 @@ function createThreadLockRunner(): (
       }
     }
   };
+}
+
+export async function ensureOwnerAdminMenu(
+  bot: Bot,
+  admin: BotAdminOptions,
+): Promise<boolean> {
+  try {
+    await bot.api.setChatMenuButton({
+      chat_id: admin.ownerId,
+      menu_button: {
+        type: "web_app",
+        text: "Admin",
+        web_app: { url: admin.webAppUrl },
+      },
+    });
+    await bot.api.setMyCommands(
+      [{ command: "admin", description: "Open Vesper Agent admin panel" }],
+      { scope: { type: "chat", chat_id: admin.ownerId } },
+    );
+    return true;
+  } catch (error) {
+    console.warn(
+      "Could not configure owner chat menu button yet (owner may need to message the bot first):",
+      error,
+    );
+    return false;
+  }
 }
 
 export async function ensureGroupBotSettings(bot: Bot): Promise<{
@@ -392,12 +487,15 @@ async function generateAndSendReply(
     );
   }
 
+  const mediaSettings = getEffectiveMediaSettings(runtime.options);
   const snapshot = runtime.store.getPromptSnapshot(threadKey);
   const messages = await resolvePromptMessagesForAgent(snapshot.messages, {
     downloader: runtime.downloader,
     pinnedTelegramMessageId,
-    maxImagesPerRequest: runtime.options.maxImagesPerRequest,
-    maxTotalImageBytesPerRequest: runtime.options.maxTotalImageBytesPerRequest,
+    maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+    maxTotalImageBytesPerRequest: mediaSettings.maxTotalImageBytesPerRequest,
+    imagesEnabled: mediaSettings.imagesEnabled,
+    imageDetail: mediaSettings.imageDetail,
   });
 
   const replyOptions = {
@@ -453,7 +551,10 @@ async function generateAndSendReply(
 
 function collectReferencedAttachments(
   store: ChatThreadStore,
-  maxImageBytes: number | undefined,
+  mediaOptions: {
+    maxImageBytes: number | undefined;
+    maxPhotoDimension: number | undefined;
+  },
   threadKey: string,
   message: Message,
   replyToMessageId: number | undefined,
@@ -472,7 +573,7 @@ function collectReferencedAttachments(
     const refKey = `reply:${replyToMessageId}`;
     const alreadyAttachedInAlbum = seenRefKeys?.has(refKey) ?? false;
     if (!alreadyAttachedInAlbum) {
-      const refMedia = extractReferencedImage(replyTo, { maxImageBytes });
+      const refMedia = extractReferencedImage(replyTo, mediaOptions);
       if (refMedia.attachments.length > 0 || refMedia.placeholders.length > 0) {
         if (store.hasActiveEventWithAttachments(threadKey, replyToMessageId)) {
           if (refMedia.attachments.length > 0) {
@@ -495,9 +596,10 @@ function collectReferencedAttachments(
     const extKey = `external:${message.external_reply.message_id ?? "none"}`;
     const alreadyAttachedInAlbum = seenRefKeys?.has(extKey) ?? false;
     if (!alreadyAttachedInAlbum) {
-      const extMedia = extractReferencedImage(message.external_reply, {
-        maxImageBytes,
-      });
+      const extMedia = extractReferencedImage(
+        message.external_reply,
+        mediaOptions,
+      );
       if (extMedia.attachments.length > 0 || extMedia.placeholders.length > 0) {
         seenRefKeys?.add(extKey);
         const formatted = formatReferencedMediaCues(
@@ -536,6 +638,7 @@ async function flushMediaGroup(
           }
         | undefined;
 
+      const mediaSettings = getEffectiveMediaSettings(runtime.options);
       for (const [index, item] of items.entries()) {
         const mediaCues = formatMediaCues(item.media, {
           index: index + 1,
@@ -543,7 +646,10 @@ async function flushMediaGroup(
         });
         const ref = collectReferencedAttachments(
           runtime.store,
-          runtime.options.maxImageBytes,
+          {
+            maxImageBytes: mediaSettings.maxImageBytes,
+            maxPhotoDimension: mediaSettings.maxPhotoDimension,
+          },
           threadKey,
           item.message,
           item.replyToMessageId,
@@ -566,6 +672,7 @@ async function flushMediaGroup(
           replyToMessageId: item.replyToMessageId,
           senderId: item.message.from?.id,
           senderName: item.senderName,
+          chatTitle: getChatTitle(item.message.chat),
           createdAt: item.message.date * 1000,
           attachments: [...item.media.attachments, ...ref.attachments],
         });
@@ -584,7 +691,7 @@ async function flushMediaGroup(
         }
       }
 
-      if (!triggerTarget) {
+      if (!triggerTarget || !areRepliesEnabled(runtime.options)) {
         return;
       }
 
@@ -607,9 +714,48 @@ async function flushMediaGroup(
 async function handleIncomingMessage(
   runtime: BotRuntime,
   ctx: Context & { message: Message },
+  onOwnerPrivateAdmin?: () => Promise<void>,
 ): Promise<void> {
   const message = ctx.message;
-  if (!isGroupChat(message.chat.type) || ctx.from?.id === ctx.me.id) {
+  if (ctx.from?.id === ctx.me.id) {
+    return;
+  }
+
+  if (message.chat.type === "private") {
+    const admin = runtime.options.admin;
+    if (
+      !admin ||
+      ctx.from?.id !== admin.ownerId ||
+      !message.text ||
+      !isPrivateAdminCommand(message.text)
+    ) {
+      return;
+    }
+
+    if (onOwnerPrivateAdmin) {
+      await onOwnerPrivateAdmin();
+    }
+
+    await ctx.reply("Manage Vesper Agent settings in the admin panel.", {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            {
+              text: "Open Admin Panel",
+              web_app: { url: admin.webAppUrl },
+            },
+          ],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (!isGroupChat(message.chat.type)) {
+    return;
+  }
+
+  if (!isChatAllowed(runtime.options, message.chat.id)) {
     return;
   }
 
@@ -626,11 +772,14 @@ async function handleIncomingMessage(
 
   const threadKey = getThreadKey(message);
   const senderName = formatSenderName(message.from, message.sender_chat);
+  const chatTitle = getChatTitle(message.chat);
   const replyToMessageId = getValidReplyTarget(message)?.message_id;
+  const mediaSettings = getEffectiveMediaSettings(runtime.options);
 
   if (message.media_group_id !== undefined) {
     const media = extractMessageMedia(message, {
-      maxImageBytes: runtime.options.maxImageBytes,
+      maxImageBytes: mediaSettings.maxImageBytes,
+      maxPhotoDimension: mediaSettings.maxPhotoDimension,
       includeNonImagePlaceholder: true,
     });
     const groupKey = `${threadKey}:${message.media_group_id}`;
@@ -657,6 +806,7 @@ async function handleIncomingMessage(
             replyToMessageId,
             senderId: message.from?.id,
             senderName,
+            chatTitle,
             createdAt: message.date * 1000,
             attachments: media.attachments,
           });
@@ -680,7 +830,8 @@ async function handleIncomingMessage(
   }
 
   const media = extractMessageMedia(message, {
-    maxImageBytes: runtime.options.maxImageBytes,
+    maxImageBytes: mediaSettings.maxImageBytes,
+    maxPhotoDimension: mediaSettings.maxPhotoDimension,
     includeNonImagePlaceholder: Boolean(trimmedText),
   });
 
@@ -697,7 +848,10 @@ async function handleIncomingMessage(
       const mediaCues = formatMediaCues(media);
       const ref = collectReferencedAttachments(
         runtime.store,
-        runtime.options.maxImageBytes,
+        {
+          maxImageBytes: mediaSettings.maxImageBytes,
+          maxPhotoDimension: mediaSettings.maxPhotoDimension,
+        },
         threadKey,
         message,
         replyToMessageId,
@@ -714,11 +868,17 @@ async function handleIncomingMessage(
         replyToMessageId,
         senderId: message.from?.id,
         senderName,
+        chatTitle,
         createdAt: message.date * 1000,
         attachments: [...media.attachments, ...ref.attachments],
       });
 
-      if (!inserted || seq === null || !triggered) {
+      if (
+        !inserted ||
+        seq === null ||
+        !triggered ||
+        !areRepliesEnabled(runtime.options)
+      ) {
         return;
       }
 
@@ -744,10 +904,16 @@ async function handleEditedMessage(
     return;
   }
 
+  if (!isChatAllowed(runtime.options, message.chat.id)) {
+    return;
+  }
+
   const text = message.text ?? message.caption ?? "";
   const trimmedText = text.trim();
+  const mediaSettings = getEffectiveMediaSettings(runtime.options);
   const media = extractMessageMedia(message, {
-    maxImageBytes: runtime.options.maxImageBytes,
+    maxImageBytes: mediaSettings.maxImageBytes,
+    maxPhotoDimension: mediaSettings.maxPhotoDimension,
     includeNonImagePlaceholder: Boolean(trimmedText),
   });
 
@@ -761,6 +927,7 @@ async function handleEditedMessage(
 
   const threadKey = getThreadKey(message);
   const senderName = formatSenderName(message.from, message.sender_chat);
+  const chatTitle = getChatTitle(message.chat);
   const replyToMessageId = getValidReplyTarget(message)?.message_id;
   const body = composeMessageBody(formatMediaCues(media), text);
 
@@ -775,6 +942,7 @@ async function handleEditedMessage(
         replyToMessageId,
         senderId: message.from?.id,
         senderName,
+        chatTitle,
         createdAt: (message.edit_date ?? message.date) * 1000,
         attachments: media.attachments,
       });
@@ -797,12 +965,18 @@ export function createBot(
       botApi: bot.api,
       token,
       apiRoot: config?.client?.apiRoot,
-      maxImageBytes: options.maxImageBytes,
+      maxImageBytes: options.settingsStore
+        ? () => options.settingsStore!.get().maxImageBytes
+        : options.maxImageBytes,
     });
 
   const mediaGroupBuffer = new MediaGroupBuffer<BufferedMediaGroupItem>({
-    debounceMs: options.mediaGroupDebounceMs,
-    maxWaitMs: options.mediaGroupMaxWaitMs,
+    debounceMs: options.settingsStore
+      ? () => options.settingsStore!.get().mediaGroupDebounceMs
+      : options.mediaGroupDebounceMs,
+    maxWaitMs: options.settingsStore
+      ? () => options.settingsStore!.get().mediaGroupMaxWaitMs
+      : options.mediaGroupMaxWaitMs,
     onError: (key, error) => {
       console.error(`Failed to process media group ${key}:`, error);
     },
@@ -816,10 +990,20 @@ export function createBot(
     store,
     downloader,
     options,
-    withThreadLock: createThreadLockRunner(),
+    withThreadLock: options.withThreadLock ?? createThreadLockRunner(),
     trackTask,
     mediaGroupBuffer,
   };
+
+  let ownerMenuConfigured = false;
+  const ensureOwnerMenuOnce = options.admin
+    ? async (): Promise<void> => {
+        if (ownerMenuConfigured || !options.admin) {
+          return;
+        }
+        ownerMenuConfigured = await ensureOwnerAdminMenu(bot, options.admin);
+      }
+    : undefined;
 
   bot.on(
     [
@@ -832,7 +1016,7 @@ export function createBot(
       "message:animation",
       "message:sticker",
     ],
-    (ctx) => handleIncomingMessage(runtime, ctx),
+    (ctx) => handleIncomingMessage(runtime, ctx, ensureOwnerMenuOnce),
   );
 
   bot.on(

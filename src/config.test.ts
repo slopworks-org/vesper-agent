@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_MODEL } from "./agent.ts";
-import { loadConfig } from "./config.ts";
+import {
+  DEFAULT_ADMIN_HOST,
+  DEFAULT_ADMIN_PORT,
+  loadConfig,
+} from "./config.ts";
 import {
   DEFAULT_DATABASE_PATH,
   DEFAULT_MAX_CONTEXT_CHARS,
@@ -135,5 +139,92 @@ describe("loadConfig", () => {
         OPENROUTER_API_KEY: "   ",
       }),
     ).toThrow("OPENROUTER_API_KEY");
+  });
+
+  test("parses optional admin panel config and fails fast on partial or invalid admin env vars", () => {
+    const enabled = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      ADMIN_OWNER_ID: "  424242  ",
+      ADMIN_WEBAPP_URL: "  https://bot.example.com/admin/  ",
+    });
+    expect(enabled.admin).toEqual({
+      ownerId: 424242,
+      webAppUrl: "https://bot.example.com/admin",
+      host: DEFAULT_ADMIN_HOST,
+      port: DEFAULT_ADMIN_PORT,
+    });
+
+    const customBind = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      ADMIN_OWNER_ID: "424242",
+      ADMIN_WEBAPP_URL: "https://bot.example.com/",
+      ADMIN_HOST: "0.0.0.0",
+      ADMIN_PORT: "9090",
+    });
+    expect(customBind.admin).toEqual({
+      ownerId: 424242,
+      webAppUrl: "https://bot.example.com/",
+      host: "0.0.0.0",
+      port: 9090,
+    });
+
+    // Partial configuration fails fast
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        ADMIN_OWNER_ID: "424242",
+      }),
+    ).toThrow("ADMIN_WEBAPP_URL");
+
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        ADMIN_WEBAPP_URL: "https://bot.example.com",
+      }),
+    ).toThrow("ADMIN_OWNER_ID");
+
+    // Non-HTTPS URL fails fast
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        ADMIN_OWNER_ID: "424242",
+        ADMIN_WEBAPP_URL: "http://bot.example.com",
+      }),
+    ).toThrow("https://");
+
+    // URL with embedded credentials fails fast
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        ADMIN_OWNER_ID: "424242",
+        ADMIN_WEBAPP_URL: "https://user:pass@bot.example.com",
+      }),
+    ).toThrow("credentials");
+
+    // Invalid owner ID or port fails fast
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        ADMIN_OWNER_ID: "-5",
+        ADMIN_WEBAPP_URL: "https://bot.example.com",
+      }),
+    ).toThrow("ADMIN_OWNER_ID");
+
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        ADMIN_OWNER_ID: "424242",
+        ADMIN_WEBAPP_URL: "https://bot.example.com",
+        ADMIN_PORT: "70000",
+      }),
+    ).toThrow("ADMIN_PORT");
   });
 });

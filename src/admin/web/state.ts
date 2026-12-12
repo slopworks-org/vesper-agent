@@ -1,0 +1,329 @@
+import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
+import type {
+  AdminStatus,
+  AdminThreadDetail,
+  AdminThreadSummary,
+} from "../types.ts";
+
+export type Route =
+  | { name: "home" }
+  | { name: "model" }
+  | { name: "prompt" }
+  | { name: "access" }
+  | { name: "context" }
+  | { name: "media" }
+  | { name: "threads" }
+  | { name: "thread-detail"; threadKey: string }
+  | { name: "diagnostics" };
+
+export interface AppData {
+  status: AdminStatus;
+  saved: RuntimeSettings;
+  draft: RuntimeSettings;
+  defaults: RuntimeSettings;
+  overriddenKeys: RuntimeSettingKey[];
+  coreInstructions: string;
+  threads: AdminThreadSummary[];
+  threadDetails: Map<string, AdminThreadDetail>;
+}
+
+const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
+  "model",
+  "compactionModel",
+  "customInstructions",
+  "repliesEnabled",
+  "allowedChatIds",
+  "maxContextChars",
+  "retainContextPercent",
+  "maxSummaryPercent",
+  "maxRecentSummaries",
+  "maxActiveImages",
+  "imageContextCharWeight",
+  "imagesEnabled",
+  "imageDetail",
+  "maxImagesPerRequest",
+  "maxImageBytes",
+  "maxTotalImageBytesPerRequest",
+  "maxPhotoDimension",
+  "mediaGroupDebounceMs",
+  "mediaGroupMaxWaitMs",
+];
+
+export const MODEL_PRESETS: ReadonlyArray<{
+  id: string;
+  name: string;
+  hint: string;
+}> = [
+  {
+    id: "deepseek/deepseek-v4.1-flash",
+    name: "DeepSeek V4.1 Flash",
+    hint: "Fast, cost-effective default",
+  },
+  {
+    id: "anthropic/claude-sonnet-4",
+    name: "Claude Sonnet 4",
+    hint: "Strong reasoning & nuanced tone",
+  },
+  {
+    id: "openai/gpt-4.1-mini",
+    name: "GPT-4.1 Mini",
+    hint: "Balanced speed and vision quality",
+  },
+  {
+    id: "google/gemini-2.5-flash",
+    name: "Gemini 2.5 Flash",
+    hint: "Fast multimodal & long context",
+  },
+];
+
+export function cloneRuntimeSettings(
+  settings: RuntimeSettings,
+): RuntimeSettings {
+  return {
+    ...settings,
+    allowedChatIds: [...settings.allowedChatIds],
+  };
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, idx) => v === b[idx]);
+  }
+  return a === b;
+}
+
+/**
+ * Computes a minimal patch object containing only fields modified between `saved` and `draft`.
+ */
+export function computeSettingsDiff(
+  saved: RuntimeSettings,
+  draft: RuntimeSettings,
+): Partial<RuntimeSettings> {
+  const diff: Record<string, unknown> = {};
+  for (const key of RUNTIME_KEYS) {
+    const savedVal = saved[key];
+    const draftVal = draft[key];
+    if (!valuesEqual(savedVal, draftVal)) {
+      diff[key] = Array.isArray(draftVal) ? [...draftVal] : draftVal;
+    }
+  }
+  return diff as Partial<RuntimeSettings>;
+}
+
+export function isSettingsDirty(
+  saved: RuntimeSettings,
+  draft: RuntimeSettings,
+): boolean {
+  return Object.keys(computeSettingsDiff(saved, draft)).length > 0;
+}
+
+/**
+ * Client-side validation mirroring server rules in `src/admin/settings-store.ts`.
+ */
+export function validateDraftSettings(
+  draft: RuntimeSettings,
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+
+  const model = draft.model.trim();
+  if (model.length === 0 || model.length > 200 || /\s/.test(model)) {
+    errors.model = "Enter a valid OpenRouter model ID without spaces.";
+  }
+
+  if (draft.compactionModel !== null) {
+    const cm = draft.compactionModel.trim();
+    if (cm.length === 0 || cm.length > 200 || /\s/.test(cm)) {
+      errors.compactionModel =
+        "Enter a valid compaction model ID without spaces.";
+    }
+  }
+
+  if (draft.customInstructions.trim().length > 4_000) {
+    errors.customInstructions =
+      "Custom instructions must be at most 4,000 characters.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxContextChars) ||
+    draft.maxContextChars < 4_000 ||
+    draft.maxContextChars > 1_000_000
+  ) {
+    errors.maxContextChars = "Must be between 4,000 and 1,000,000 chars.";
+  }
+
+  if (
+    !Number.isInteger(draft.retainContextPercent) ||
+    draft.retainContextPercent < 15 ||
+    draft.retainContextPercent > 80
+  ) {
+    errors.retainContextPercent = "Must be between 15% and 80%.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxSummaryPercent) ||
+    draft.maxSummaryPercent < 0 ||
+    draft.maxSummaryPercent > 50
+  ) {
+    errors.maxSummaryPercent = "Must be between 0% and 50%.";
+  } else if (
+    !errors.retainContextPercent &&
+    draft.retainContextPercent + draft.maxSummaryPercent > 90
+  ) {
+    errors.maxSummaryPercent = "Retention % + Summary % cannot exceed 90%.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxRecentSummaries) ||
+    draft.maxRecentSummaries < 1 ||
+    draft.maxRecentSummaries > 12
+  ) {
+    errors.maxRecentSummaries = "Must be between 1 and 12.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxActiveImages) ||
+    draft.maxActiveImages < 1 ||
+    draft.maxActiveImages > 30
+  ) {
+    errors.maxActiveImages = "Must be between 1 and 30.";
+  }
+
+  if (
+    !Number.isInteger(draft.imageContextCharWeight) ||
+    draft.imageContextCharWeight < 0 ||
+    draft.imageContextCharWeight > 20_000
+  ) {
+    errors.imageContextCharWeight = "Must be between 0 and 20,000.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxImagesPerRequest) ||
+    draft.maxImagesPerRequest < 1 ||
+    draft.maxImagesPerRequest > 20
+  ) {
+    errors.maxImagesPerRequest = "Must be between 1 and 20.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxImageBytes) ||
+    draft.maxImageBytes < 262_144 ||
+    draft.maxImageBytes > 20_971_520
+  ) {
+    errors.maxImageBytes = "Must be between 0.25 MB and 20 MB.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxTotalImageBytesPerRequest) ||
+    draft.maxTotalImageBytesPerRequest < 262_144 ||
+    draft.maxTotalImageBytesPerRequest > 52_428_800
+  ) {
+    errors.maxTotalImageBytesPerRequest = "Must be between 0.25 MB and 50 MB.";
+  } else if (
+    !errors.maxImageBytes &&
+    draft.maxTotalImageBytesPerRequest < draft.maxImageBytes
+  ) {
+    errors.maxTotalImageBytesPerRequest =
+      "Total payload limit must be at least the single image limit.";
+  }
+
+  if (
+    !Number.isInteger(draft.maxPhotoDimension) ||
+    draft.maxPhotoDimension < 320 ||
+    draft.maxPhotoDimension > 4_096
+  ) {
+    errors.maxPhotoDimension = "Must be between 320 px and 4,096 px.";
+  }
+
+  if (
+    !Number.isInteger(draft.mediaGroupDebounceMs) ||
+    draft.mediaGroupDebounceMs < 100 ||
+    draft.mediaGroupDebounceMs > 5_000
+  ) {
+    errors.mediaGroupDebounceMs = "Must be between 100 ms and 5,000 ms.";
+  }
+
+  if (
+    !Number.isInteger(draft.mediaGroupMaxWaitMs) ||
+    draft.mediaGroupMaxWaitMs < 500 ||
+    draft.mediaGroupMaxWaitMs > 15_000
+  ) {
+    errors.mediaGroupMaxWaitMs = "Must be between 500 ms and 15,000 ms.";
+  } else if (
+    !errors.mediaGroupDebounceMs &&
+    draft.mediaGroupMaxWaitMs < draft.mediaGroupDebounceMs
+  ) {
+    errors.mediaGroupMaxWaitMs =
+      "Max wait time must be at least the debounce delay.";
+  }
+
+  return errors;
+}
+
+export function formatCompactNumber(value: number): string {
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(value % 1_000_000 === 0 ? 0 : 1)}M`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(value % 1_000 === 0 ? 0 : 1)}k`;
+  }
+  return String(value);
+}
+
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null) {
+    return "In-memory";
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function formatUptime(seconds: number): string {
+  const days = Math.floor(seconds / 86_400);
+  const hours = Math.floor((seconds % 86_400) / 3_600);
+  const minutes = Math.floor((seconds % 3_600) / 60);
+  if (days > 0) {
+    return `${days}d ${hours}h ${minutes}m`;
+  }
+  if (hours > 0) {
+    return `${hours}h ${minutes}m`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m`;
+  }
+  return `${seconds}s`;
+}
+
+export function formatRelativeTime(timestampMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 60) {
+    return "Just now";
+  }
+  if (diffSec < 3_600) {
+    return `${Math.floor(diffSec / 60)}m ago`;
+  }
+  if (diffSec < 86_400) {
+    return `${Math.floor(diffSec / 3_600)}h ago`;
+  }
+  const days = Math.floor(diffSec / 86_400);
+  if (days === 1) {
+    return "Yesterday";
+  }
+  if (days < 7) {
+    return `${days}d ago`;
+  }
+  return new Date(timestampMs).toLocaleDateString();
+}
+
+export function formatShortModelName(slug: string): string {
+  const preset = MODEL_PRESETS.find((item) => item.id === slug);
+  if (preset) {
+    return preset.name;
+  }
+  const slash = slug.indexOf("/");
+  return slash >= 0 ? slug.slice(slash + 1) : slug;
+}

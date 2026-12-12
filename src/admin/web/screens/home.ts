@@ -1,0 +1,160 @@
+import {
+  createActionRow,
+  createNavRow,
+  createSection,
+  createToggleRow,
+  el,
+} from "../components.ts";
+import { formatCompactNumber, formatShortModelName } from "../state.ts";
+import type { ScreenContext } from "./context-types.ts";
+
+function getBotInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
+  }
+  return name.trim().slice(0, 2).toUpperCase() || "VA";
+}
+
+export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
+  const container = el("div", "screen-inner");
+  const { status, draft, threads, overriddenKeys } = ctx.data;
+
+  // Compact native Telegram Settings profile header
+  const header = el("header", "tg-profile-header");
+  const displayName = status.bot.firstName ?? "Vesper Agent";
+  header.appendChild(el("div", "tg-avatar", getBotInitials(displayName)));
+  header.appendChild(el("h1", "tg-profile-title", displayName));
+
+  const subtitle = el("p", "tg-profile-subtitle");
+  if (status.bot.username) {
+    subtitle.appendChild(document.createTextNode(`@${status.bot.username} · `));
+  }
+  subtitle.appendChild(
+    el(
+      "span",
+      `tg-status-dot${draft.repliesEnabled ? "" : " tg-status-dot--paused"}`,
+    ),
+  );
+  subtitle.appendChild(
+    document.createTextNode(draft.repliesEnabled ? "Active" : "Replies Paused"),
+  );
+  header.appendChild(subtitle);
+  container.appendChild(header);
+
+  // Section 1: Agent
+  container.appendChild(
+    createSection({
+      header: "Agent",
+      rows: [
+        createNavRow({
+          icon: { name: "spark", tone: "blue" },
+          label: "AI & Model",
+          value: formatShortModelName(draft.model),
+          onClick: () => ctx.navigate({ name: "model" }),
+        }),
+        createNavRow({
+          icon: { name: "prompt", tone: "purple" },
+          label: "Custom Instructions",
+          value: draft.customInstructions.trim() ? "Custom" : "Default",
+          onClick: () => ctx.navigate({ name: "prompt" }),
+        }),
+        createToggleRow({
+          icon: { name: "power", tone: "green" },
+          label: "Bot Replies",
+          checked: draft.repliesEnabled,
+          onChange: (checked) => {
+            ctx.updateDraft("repliesEnabled", checked, { rerender: true });
+          },
+        }),
+      ],
+      footer:
+        "When paused, passive group messages are still stored in memory without calling the model.",
+    }),
+  );
+
+  // Section 2: Context & Media
+  container.appendChild(
+    createSection({
+      header: "Context & Media",
+      rows: [
+        createNavRow({
+          icon: { name: "layers", tone: "indigo" },
+          label: "Context & Memory",
+          value: formatCompactNumber(draft.maxContextChars),
+          onClick: () => ctx.navigate({ name: "context" }),
+        }),
+        createNavRow({
+          icon: { name: "image", tone: "green" },
+          label: "Media & Vision",
+          value: draft.imagesEnabled
+            ? `${draft.maxImagesPerRequest} imgs`
+            : "Off",
+          valueTone: draft.imagesEnabled ? "default" : "warn",
+          onClick: () => ctx.navigate({ name: "media" }),
+        }),
+      ],
+    }),
+  );
+
+  // Section 3: Access & System
+  const privacyWarning = status.bot.canReadAllGroupMessages === false;
+  const allowedLabel =
+    draft.allowedChatIds.length === 0
+      ? "All Groups"
+      : `${draft.allowedChatIds.length} ${draft.allowedChatIds.length === 1 ? "group" : "groups"}`;
+
+  container.appendChild(
+    createSection({
+      header: "Access & System",
+      rows: [
+        createNavRow({
+          icon: { name: "shield", tone: "teal" },
+          label: "Allowed Groups",
+          value: allowedLabel,
+          onClick: () => ctx.navigate({ name: "access" }),
+        }),
+        createNavRow({
+          icon: { name: "chats", tone: "orange" },
+          label: "Threads & Storage",
+          value: String(threads.length),
+          onClick: () => ctx.navigate({ name: "threads" }),
+        }),
+        createNavRow({
+          icon: { name: "pulse", tone: "gray" },
+          label: "Group & Diagnostics",
+          value: privacyWarning ? "Privacy Mode" : "OK",
+          valueTone: privacyWarning ? "warn" : "ok",
+          onClick: () => ctx.navigate({ name: "diagnostics" }),
+        }),
+      ],
+    }),
+  );
+
+  // Section 4: Reset
+  if (overriddenKeys.length > 0) {
+    container.appendChild(
+      createSection({
+        rows: [
+          createActionRow({
+            label: `Reset ${overriddenKeys.length} Custom ${overriddenKeys.length === 1 ? "Setting" : "Settings"}…`,
+            tone: "destructive",
+            onClick: () => {
+              void ctx.resetAllSettings();
+            },
+          }),
+        ],
+      }),
+    );
+  }
+
+  container.appendChild(
+    el(
+      "footer",
+      "tg-page-footer",
+      `Vesper Agent v${status.appVersion} · Owner #${status.ownerId}`,
+    ),
+  );
+
+  return container;
+}

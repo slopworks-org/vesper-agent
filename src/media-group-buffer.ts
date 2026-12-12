@@ -1,6 +1,6 @@
 export interface MediaGroupBufferOptions<T extends { messageId: number }> {
-  debounceMs?: number | undefined;
-  maxWaitMs?: number | undefined;
+  debounceMs?: number | (() => number) | undefined;
+  maxWaitMs?: number | (() => number) | undefined;
   maxItems?: number | undefined;
   recentFlushedMaxEntries?: number | undefined;
   onFlush: (key: string, items: T[]) => Promise<void> | void;
@@ -24,8 +24,8 @@ const DEFAULT_RECENT_FLUSHED_MAX_ENTRIES = 500;
  * hard max-wait cap, immediate flush at `maxItems`, and recent-flush tracking.
  */
 export class MediaGroupBuffer<T extends { messageId: number }> {
-  private readonly debounceMs: number;
-  private readonly maxWaitMs: number;
+  private readonly getDebounceMs: () => number;
+  private readonly getMaxWaitMs: () => number;
   private readonly maxItems: number;
   private readonly recentFlushedMaxEntries: number;
   private readonly onFlush: (key: string, items: T[]) => Promise<void> | void;
@@ -36,8 +36,14 @@ export class MediaGroupBuffer<T extends { messageId: number }> {
   private readonly inFlightFlushes = new Set<Promise<void>>();
 
   constructor(options: MediaGroupBufferOptions<T>) {
-    this.debounceMs = options.debounceMs ?? DEFAULT_MEDIA_GROUP_DEBOUNCE_MS;
-    this.maxWaitMs = options.maxWaitMs ?? DEFAULT_MEDIA_GROUP_MAX_WAIT_MS;
+    this.getDebounceMs = () =>
+      typeof options.debounceMs === "function"
+        ? options.debounceMs()
+        : (options.debounceMs ?? DEFAULT_MEDIA_GROUP_DEBOUNCE_MS);
+    this.getMaxWaitMs = () =>
+      typeof options.maxWaitMs === "function"
+        ? options.maxWaitMs()
+        : (options.maxWaitMs ?? DEFAULT_MEDIA_GROUP_MAX_WAIT_MS);
     this.maxItems = options.maxItems ?? DEFAULT_MEDIA_GROUP_MAX_ITEMS;
     this.recentFlushedMaxEntries =
       options.recentFlushedMaxEntries ?? DEFAULT_RECENT_FLUSHED_MAX_ENTRIES;
@@ -63,11 +69,11 @@ export class MediaGroupBuffer<T extends { messageId: number }> {
 
       group.debounceTimer = setTimeout(() => {
         this.triggerFlush(key);
-      }, this.debounceMs);
+      }, this.getDebounceMs());
 
       group.maxWaitTimer = setTimeout(() => {
         this.triggerFlush(key);
-      }, this.maxWaitMs);
+      }, this.getMaxWaitMs());
       return;
     }
 
@@ -86,7 +92,7 @@ export class MediaGroupBuffer<T extends { messageId: number }> {
     }
     group.debounceTimer = setTimeout(() => {
       this.triggerFlush(key);
-    }, this.debounceMs);
+    }, this.getDebounceMs());
   }
 
   wasRecentlyFlushed(key: string): boolean {

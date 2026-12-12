@@ -279,4 +279,75 @@ describe("createAgent", () => {
       warnSpy.mockRestore();
     }
   });
+
+  test("reads live model, compactionModel, and customInstructions on each call", async () => {
+    const requests: ModelCallRequest[] = [];
+    const client: ModelClient = {
+      callModel(request) {
+        requests.push(request);
+        return {
+          async getText() {
+            return "ok";
+          },
+        };
+      },
+    };
+
+    let live = {
+      model: "model/one",
+      compactionModel: null as string | null,
+      customInstructions: "",
+    };
+
+    const agent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        getSettings: () => live,
+      },
+      client,
+    );
+
+    await agent.reply({
+      sessionId: "tg:-1",
+      cacheKey: "tg:-1:e1",
+      messages: [{ role: "user", content: "Alice: hi" }],
+    });
+    await agent.summarize({
+      mode: "episode",
+      threadKey: "-1",
+      content: "Alice: hi",
+      targetChars: 100,
+    });
+
+    expect(requests[0]?.model).toBe("model/one");
+    expect(requests[0]?.instructions).not.toContain(
+      "Additional instructions from the bot owner",
+    );
+    expect(requests[1]?.model).toBe("model/one");
+
+    live = {
+      model: "model/two",
+      compactionModel: "model/compact",
+      customInstructions: "Speak like a pirate.",
+    };
+
+    await agent.reply({
+      sessionId: "tg:-1",
+      cacheKey: "tg:-1:e1",
+      messages: [{ role: "user", content: "Alice: ahoy" }],
+    });
+    await agent.summarize({
+      mode: "episode",
+      threadKey: "-1",
+      content: "Alice: ahoy",
+      targetChars: 100,
+    });
+
+    expect(requests[2]?.model).toBe("model/two");
+    expect(requests[2]?.instructions).toContain(
+      "Additional instructions from the bot owner:\nSpeak like a pirate.",
+    );
+    expect(requests[3]?.model).toBe("model/compact");
+  });
 });

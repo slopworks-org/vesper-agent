@@ -18,6 +18,7 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch run src/index.ts",
+    "admin:demo": "bun run src/admin/demo.ts",
     "typecheck": "bun check --no-script",
     "lint": "oxlint",
     "format": "bun fmt",

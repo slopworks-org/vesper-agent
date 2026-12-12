@@ -1,0 +1,419 @@
+import { haptics } from "./tg.ts";
+
+export type IconTone =
+  "blue" | "purple" | "indigo" | "green" | "orange" | "teal" | "gray";
+
+export type IconName =
+  | "spark"
+  | "prompt"
+  | "power"
+  | "layers"
+  | "image"
+  | "chats"
+  | "shield"
+  | "pulse"
+  | "lock"
+  | "alert";
+
+const ICON_SVG: Record<IconName, string> = {
+  spark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"/></svg>`,
+  prompt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h12M4 18h8"/><path d="M17.5 14.5l2.5 2.5-4.5 4.5H13v-2.5l4.5-4.5z"/></svg>`,
+  power: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></svg>`,
+  layers: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></svg>`,
+  image: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-4.5-4.5L7 20"/></svg>`,
+  chats: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20.5l1.5-5.3A8.5 8.5 0 1 1 21 11.5z"/></svg>`,
+  shield: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.8-3 8.8-7 10-4-1.2-7-5.2-7-10V6l7-3z"/><path d="M9.5 12.2l1.8 1.8 3.6-3.8"/></svg>`,
+  pulse: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/></svg>`,
+  lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>`,
+  alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.6" fill="currentColor"/></svg>`,
+};
+
+const CHEVRON_SVG = `<svg class="tg-chevron" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 1.5L6.5 7l-5 5.5"/></svg>`;
+
+const CHECKMARK_SVG = `<svg class="tg-checkmark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5l4 4 8-8.5"/></svg>`;
+
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) {
+    node.className = className;
+  }
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+export function createIconSvg(name: IconName): HTMLElement {
+  const span = el("span");
+  span.innerHTML = ICON_SVG[name];
+  return span.firstElementChild as HTMLElement;
+}
+
+function createIconBadge(name: IconName, tone: IconTone): HTMLElement {
+  const badge = el("span", `tg-icon-badge tg-icon-badge--${tone}`);
+  badge.setAttribute("aria-hidden", "true");
+  badge.innerHTML = ICON_SVG[name];
+  return badge;
+}
+
+export interface SectionOptions {
+  header?: string | undefined;
+  footer?: string | undefined;
+  errorFooter?: string | undefined;
+  rows: readonly HTMLElement[];
+}
+
+export function createSection(options: SectionOptions): HTMLElement {
+  const group = el("section", "tg-group");
+
+  if (options.header) {
+    group.appendChild(el("h2", "tg-section-header", options.header));
+  }
+
+  const card = el("div", "tg-section");
+  if (options.header) {
+    card.appendChild(el("div", "tg-section-header--material", options.header));
+  }
+  for (const row of options.rows) {
+    card.appendChild(row);
+  }
+  group.appendChild(card);
+
+  if (options.errorFooter) {
+    group.appendChild(
+      el(
+        "p",
+        "tg-section-footer tg-section-footer--error",
+        options.errorFooter,
+      ),
+    );
+  } else if (options.footer) {
+    group.appendChild(el("p", "tg-section-footer", options.footer));
+  }
+
+  return group;
+}
+
+export type ValueTone = "default" | "ok" | "warn" | "destructive" | "accent";
+
+export function createNavRow(options: {
+  icon?: { name: IconName; tone: IconTone } | undefined;
+  label: string;
+  subtitle?: string | undefined;
+  value?: string | undefined;
+  valueTone?: ValueTone | undefined;
+  onClick: () => void;
+}): HTMLButtonElement {
+  const row = el(
+    "button",
+    `tg-row tg-row--interactive${options.icon ? " tg-row--has-icon" : ""}`,
+  );
+  row.type = "button";
+
+  if (options.icon) {
+    row.appendChild(createIconBadge(options.icon.name, options.icon.tone));
+  }
+
+  const main = el("div", "tg-row-main");
+  main.appendChild(el("span", "tg-row-label", options.label));
+  if (options.subtitle) {
+    main.appendChild(el("span", "tg-row-subtitle", options.subtitle));
+  }
+  row.appendChild(main);
+
+  const trailing = el("div", "tg-row-trailing");
+  if (options.value !== undefined) {
+    const toneClass =
+      options.valueTone && options.valueTone !== "default"
+        ? ` tg-row-value--${options.valueTone}`
+        : "";
+    trailing.appendChild(el("span", `tg-row-value${toneClass}`, options.value));
+  }
+  trailing.insertAdjacentHTML("beforeend", CHEVRON_SVG);
+  row.appendChild(trailing);
+
+  row.addEventListener("click", () => {
+    haptics.impactLight();
+    options.onClick();
+  });
+
+  return row;
+}
+
+export function createToggleRow(options: {
+  icon?: { name: IconName; tone: IconTone } | undefined;
+  label: string;
+  subtitle?: string | undefined;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}): HTMLLabelElement {
+  const row = el(
+    "label",
+    `tg-row tg-row--interactive${options.icon ? " tg-row--has-icon" : ""}`,
+  );
+
+  if (options.icon) {
+    row.appendChild(createIconBadge(options.icon.name, options.icon.tone));
+  }
+
+  const main = el("div", "tg-row-main");
+  main.appendChild(el("span", "tg-row-label", options.label));
+  if (options.subtitle) {
+    main.appendChild(el("span", "tg-row-subtitle", options.subtitle));
+  }
+  row.appendChild(main);
+
+  const input = el("input", "tg-switch-input");
+  input.type = "checkbox";
+  input.setAttribute("role", "switch");
+  input.checked = options.checked;
+  input.addEventListener("change", () => {
+    haptics.impactLight();
+    options.onChange(input.checked);
+  });
+
+  const track = el("span", "tg-switch");
+  track.setAttribute("aria-hidden", "true");
+
+  row.appendChild(input);
+  row.appendChild(track);
+  return row;
+}
+
+export function createRadioRow(options: {
+  label: string;
+  subtitle?: string | undefined;
+  monospaceSubtitle?: boolean | undefined;
+  selected: boolean;
+  onSelect: () => void;
+}): HTMLButtonElement {
+  const row = el("button", "tg-row tg-row--interactive");
+  row.type = "button";
+  row.setAttribute("role", "radio");
+  row.setAttribute("aria-checked", String(options.selected));
+
+  const main = el("div", "tg-row-main");
+  main.appendChild(el("span", "tg-row-label", options.label));
+  if (options.subtitle) {
+    main.appendChild(
+      el(
+        "span",
+        `tg-row-subtitle${options.monospaceSubtitle ? " tg-row-subtitle--mono" : ""}`,
+        options.subtitle,
+      ),
+    );
+  }
+  row.appendChild(main);
+
+  row.insertAdjacentHTML("beforeend", CHECKMARK_SVG);
+  const check = row.lastElementChild;
+  if (check && options.selected) {
+    check.classList.add("tg-checkmark--visible");
+  }
+
+  row.addEventListener("click", () => {
+    haptics.selection();
+    options.onSelect();
+  });
+
+  return row;
+}
+
+export function createInputRow(options: {
+  label?: string | undefined;
+  subtitle?: string | undefined;
+  value: string;
+  placeholder?: string | undefined;
+  unit?: string | undefined;
+  inputMode?: "text" | "numeric" | "decimal" | undefined;
+  monospace?: boolean | undefined;
+  alignLeft?: boolean | undefined;
+  error?: boolean | undefined;
+  onInput: (value: string) => void;
+}): HTMLElement {
+  const row = el("div", "tg-row");
+
+  if (options.label) {
+    const main = el("div", "tg-row-main");
+    main.appendChild(el("span", "tg-row-label", options.label));
+    if (options.subtitle) {
+      main.appendChild(el("span", "tg-row-subtitle", options.subtitle));
+    }
+    row.appendChild(main);
+  }
+
+  const wrap = el("div", "tg-inline-input-wrap");
+  const input = el(
+    "input",
+    `tg-inline-input${options.alignLeft ? " tg-inline-input--left" : ""}${options.monospace ? " tg-inline-input--mono" : ""}${options.error ? " tg-inline-input--error" : ""}`,
+  );
+  input.type = "text";
+  input.value = options.value;
+  if (options.placeholder) {
+    input.placeholder = options.placeholder;
+  }
+  if (options.inputMode) {
+    input.inputMode = options.inputMode;
+  }
+  input.autocapitalize = "off";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+
+  input.addEventListener("input", () => {
+    options.onInput(input.value);
+  });
+
+  wrap.appendChild(input);
+  if (options.unit) {
+    wrap.appendChild(el("span", "tg-input-unit", options.unit));
+  }
+  row.appendChild(wrap);
+  return row;
+}
+
+export function createStepperRow(options: {
+  label: string;
+  subtitle?: string | undefined;
+  value: number;
+  min: number;
+  max: number;
+  step?: number | undefined;
+  suffix?: string | undefined;
+  onChange: (next: number) => void;
+}): HTMLElement {
+  const step = options.step ?? 1;
+  const row = el("div", "tg-row");
+
+  const main = el("div", "tg-row-main");
+  main.appendChild(el("span", "tg-row-label", options.label));
+  if (options.subtitle) {
+    main.appendChild(el("span", "tg-row-subtitle", options.subtitle));
+  }
+  row.appendChild(main);
+
+  const stepper = el("div", "tg-stepper");
+  const minus = el("button", "tg-stepper-btn", "−");
+  minus.type = "button";
+  minus.setAttribute("aria-label", `Decrease ${options.label}`);
+  minus.disabled = options.value <= options.min;
+
+  const valLabel = el(
+    "span",
+    "tg-stepper-val",
+    `${options.value}${options.suffix ?? ""}`,
+  );
+
+  const plus = el("button", "tg-stepper-btn", "+");
+  plus.type = "button";
+  plus.setAttribute("aria-label", `Increase ${options.label}`);
+  plus.disabled = options.value >= options.max;
+
+  minus.addEventListener("click", () => {
+    const next = Math.max(options.min, options.value - step);
+    if (next !== options.value) {
+      haptics.selection();
+      options.onChange(next);
+    }
+  });
+
+  plus.addEventListener("click", () => {
+    const next = Math.min(options.max, options.value + step);
+    if (next !== options.value) {
+      haptics.selection();
+      options.onChange(next);
+    }
+  });
+
+  stepper.append(minus, valLabel, plus);
+  row.appendChild(stepper);
+  return row;
+}
+
+export function createInfoRow(options: {
+  label: string;
+  value: string;
+  monospace?: boolean | undefined;
+  tone?: ValueTone | undefined;
+  onCopy?: (() => void) | undefined;
+}): HTMLElement {
+  const row = options.onCopy
+    ? el("button", "tg-row tg-row--interactive")
+    : el("div", "tg-row");
+  if (row instanceof HTMLButtonElement) {
+    row.type = "button";
+  }
+
+  const main = el("div", "tg-row-main");
+  main.appendChild(el("span", "tg-row-label", options.label));
+  row.appendChild(main);
+
+  const trailing = el("div", "tg-row-trailing");
+  const toneClass =
+    options.tone && options.tone !== "default"
+      ? ` tg-row-value--${options.tone}`
+      : "";
+  trailing.appendChild(
+    el(
+      "span",
+      `tg-row-value${options.monospace ? " tg-row-value--mono" : ""}${toneClass}`,
+      options.value,
+    ),
+  );
+  row.appendChild(trailing);
+
+  if (options.onCopy) {
+    row.addEventListener("click", () => {
+      haptics.impactLight();
+      options.onCopy?.();
+    });
+  }
+
+  return row;
+}
+
+export function createActionRow(options: {
+  label: string;
+  tone: "accent" | "destructive";
+  disabled?: boolean | undefined;
+  onClick: () => void;
+}): HTMLButtonElement {
+  const row = el(
+    "button",
+    `tg-row tg-row--interactive tg-row--action tg-row--${options.tone}`,
+    options.label,
+  );
+  row.type = "button";
+  row.disabled = Boolean(options.disabled);
+  row.addEventListener("click", () => {
+    if (!row.disabled) {
+      options.onClick();
+    }
+  });
+  return row;
+}
+
+export function createChipRow<T>(options: {
+  items: ReadonlyArray<{ label: string; value: T }>;
+  selected: T;
+  onSelect: (value: T) => void;
+}): HTMLElement {
+  const wrap = el("div", "tg-chip-row");
+  for (const item of options.items) {
+    const chip = el(
+      "button",
+      `tg-chip${item.value === options.selected ? " tg-chip--active" : ""}`,
+      item.label,
+    );
+    chip.type = "button";
+    chip.addEventListener("click", () => {
+      haptics.selection();
+      options.onSelect(item.value);
+    });
+    wrap.appendChild(chip);
+  }
+  return wrap;
+}

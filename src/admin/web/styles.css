@@ -1,0 +1,1157 @@
+/* ==========================================================================
+   Vesper Agent — Native Telegram Mini App Settings Stylesheet
+   Adapts automatically to Telegram theme variables + Apple / Material clients
+   ========================================================================== */
+
+:root {
+  /* Core Telegram theme tokens with accurate Telegram Light fallbacks */
+  --bg: var(--tg-theme-bg-color, #ffffff);
+  --secondary-bg: var(--tg-theme-secondary-bg-color, #efeff4);
+  --section-bg: var(
+    --tg-theme-section-bg-color,
+    var(--tg-theme-bg-color, #ffffff)
+  );
+  --header-bg: var(--tg-theme-header-bg-color, var(--secondary-bg));
+  --bottom-bar-bg: var(--tg-theme-bottom-bar-bg-color, var(--secondary-bg));
+
+  --text: var(--tg-theme-text-color, #000000);
+  --hint: var(--tg-theme-hint-color, #8e8e93);
+  --subtitle: var(--tg-theme-subtitle-text-color, var(--hint));
+  --section-header: var(--tg-theme-section-header-text-color, #6d6d72);
+  --link: var(--tg-theme-link-color, #007aff);
+  --accent: var(--tg-theme-accent-text-color, var(--link));
+  --button: var(--tg-theme-button-color, #007aff);
+  --button-text: var(--tg-theme-button-text-color, #ffffff);
+  --destructive: var(--tg-theme-destructive-text-color, #ff3b30);
+  --separator: var(--tg-theme-section-separator-color, rgba(60, 60, 67, 0.22));
+
+  /* Semantic derived tokens */
+  --row-active-bg: color-mix(in srgb, var(--text) 7%, transparent);
+  --switch-track-off: color-mix(in srgb, var(--hint) 32%, transparent);
+  --switch-track-on-ios: #34c759;
+  --switch-thumb: #ffffff;
+  --status-ok: #34c759;
+  --status-warn: #ff9500;
+  --budget-summary: #af52de;
+  --shimmer-base: color-mix(in srgb, var(--hint) 16%, transparent);
+  --shimmer-highlight: color-mix(in srgb, var(--hint) 28%, transparent);
+
+  /* Safe areas & stable viewport */
+  --safe-top: var(--tg-safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-bottom: var(
+    --tg-safe-area-inset-bottom,
+    env(safe-area-inset-bottom, 0px)
+  );
+  --safe-left: var(--tg-safe-area-inset-left, env(safe-area-inset-left, 0px));
+  --safe-right: var(
+    --tg-safe-area-inset-right,
+    env(safe-area-inset-right, 0px)
+  );
+  --content-safe-top: var(--tg-content-safe-area-inset-top, 0px);
+  --content-safe-bottom: var(--tg-content-safe-area-inset-bottom, 0px);
+  --viewport-height: var(--tg-viewport-stable-height, 100dvh);
+
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+:root[data-color-scheme="dark"] {
+  --bg: var(--tg-theme-bg-color, #1c1c1e);
+  --secondary-bg: var(--tg-theme-secondary-bg-color, #000000);
+  --section-bg: var(
+    --tg-theme-section-bg-color,
+    var(--tg-theme-bg-color, #1c1c1e)
+  );
+  --section-header: var(--tg-theme-section-header-text-color, #8e8e93);
+  --text: var(--tg-theme-text-color, #ffffff);
+  --hint: var(--tg-theme-hint-color, #8e8e93);
+  --link: var(--tg-theme-link-color, #0a84ff);
+  --button: var(--tg-theme-button-color, #0a84ff);
+  --destructive: var(--tg-theme-destructive-text-color, #ff453a);
+  --separator: var(--tg-theme-section-separator-color, rgba(84, 84, 88, 0.55));
+  --row-active-bg: color-mix(in srgb, var(--text) 10%, transparent);
+  --switch-track-on-ios: #30d158;
+  --status-ok: #30d158;
+  --status-warn: #ff9f0a;
+}
+
+:root[data-platform="material"] {
+  --font-sans: "Roboto", "Segoe UI", -apple-system, system-ui, sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background: var(--secondary-bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 16px;
+  line-height: 1.35;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overscroll-behavior-y: none;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+.app-viewport {
+  position: relative;
+  min-height: var(--viewport-height);
+  width: 100%;
+  overflow-x: clip;
+  padding-top: calc(var(--safe-top) + var(--content-safe-top));
+  padding-bottom: calc(var(--safe-bottom) + var(--content-safe-bottom) + 28px);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+
+.screen {
+  width: 100%;
+  min-height: calc(var(--viewport-height) - 28px);
+  background: var(--secondary-bg);
+}
+
+.screen-inner {
+  max-width: 680px;
+  margin: 0 auto;
+  padding-top: 10px;
+  padding-bottom: 16px;
+}
+
+/* Screen transition animations */
+.screen--enter-push {
+  animation: tgSlideInRight 250ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.screen--enter-pop {
+  animation: tgSlideInLeft 230ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.screen--enter-fade {
+  animation: tgFadeIn 150ms ease-out both;
+}
+
+@keyframes tgSlideInRight {
+  from {
+    opacity: 0.75;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes tgSlideInLeft {
+  from {
+    opacity: 0.85;
+    transform: translateX(-18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes tgFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .screen--enter-push,
+  .screen--enter-pop,
+  .screen--enter-fade {
+    animation: tgFadeIn 100ms linear both;
+  }
+}
+
+/* ==========================================================================
+   Compact Native Profile Header (Root Settings Screen)
+   ========================================================================== */
+
+.tg-profile-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 12px 24px 20px;
+}
+
+.tg-avatar {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  background: linear-gradient(180deg, #54a9eb 0%, #2a86d4 100%);
+  margin-bottom: 10px;
+  user-select: none;
+}
+
+.tg-profile-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.tg-profile-subtitle {
+  margin: 3px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--subtitle);
+}
+
+.tg-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-ok);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.tg-status-dot--paused {
+  background: var(--status-warn);
+}
+
+/* Sub-screen compact title (subtle, blends with Telegram top chrome) */
+.tg-subscreen-heading {
+  padding: 4px 20px 10px;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+:root[data-platform="material"] .tg-subscreen-heading {
+  padding: 6px 16px 10px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+/* ==========================================================================
+   Grouped Sections (Apple Inset Grouped vs Material Flat Full-Width)
+   ========================================================================== */
+
+.tg-group {
+  margin-bottom: 22px;
+}
+
+:root[data-platform="material"] .tg-group {
+  margin-bottom: 12px;
+}
+
+.tg-section-header {
+  margin: 0;
+  padding: 0 32px 6px;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.3;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  color: var(--section-header);
+}
+
+:root[data-platform="material"] .tg-section-header {
+  display: none;
+}
+
+.tg-section-header--material {
+  display: none;
+}
+
+:root[data-platform="material"] .tg-section-header--material {
+  display: block;
+  margin: 0;
+  padding: 14px 16px 6px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--accent);
+}
+
+.tg-section {
+  background: var(--section-bg);
+  margin: 0 16px;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+:root[data-platform="material"] .tg-section {
+  margin: 0;
+  border-radius: 0;
+  box-shadow:
+    0 -0.5px 0 var(--separator),
+    0 0.5px 0 var(--separator);
+}
+
+.tg-section-footer {
+  margin: 0;
+  padding: 7px 32px 0;
+  font-size: 13px;
+  line-height: 1.38;
+  color: var(--hint);
+}
+
+.tg-section-footer--error {
+  color: var(--destructive);
+}
+
+:root[data-platform="material"] .tg-section-footer {
+  padding: 8px 16px 4px;
+}
+
+/* ==========================================================================
+   Rows & Hairline Dividers
+   ========================================================================== */
+
+.tg-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 16px;
+  gap: 12px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  color: var(--text);
+  cursor: default;
+  transition: background-color 140ms ease;
+}
+
+:root[data-platform="material"] .tg-row {
+  min-height: 50px;
+  padding: 12px 16px;
+}
+
+.tg-row--interactive {
+  cursor: pointer;
+}
+
+.tg-row--interactive:active {
+  background: var(--row-active-bg);
+  transition: background-color 0ms;
+}
+
+@media (hover: hover) {
+  .tg-row--interactive:hover {
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+}
+
+.tg-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Hairline inset separator between adjacent rows */
+.tg-row + .tg-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+
+.tg-row--has-icon + .tg-row--has-icon::before {
+  left: 56px;
+}
+
+@media (min-resolution: 2dppx) {
+  .tg-row + .tg-row::before {
+    transform: scaleY(0.5);
+    transform-origin: top;
+  }
+}
+
+.tg-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tg-row-label {
+  font-size: 16.5px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+:root[data-platform="material"] .tg-row-label {
+  font-size: 16px;
+}
+
+.tg-row-subtitle {
+  font-size: 13px;
+  line-height: 1.32;
+  color: var(--subtitle);
+  overflow-wrap: anywhere;
+}
+
+.tg-row-subtitle--mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.tg-row-trailing {
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 52%;
+  min-width: 0;
+}
+
+.tg-row-value {
+  font-size: 16px;
+  color: var(--subtitle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-platform="material"] .tg-row-value {
+  font-size: 15px;
+}
+
+.tg-row-value--mono {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+}
+
+.tg-row-value--ok {
+  color: var(--status-ok);
+}
+
+.tg-row-value--warn {
+  color: var(--status-warn);
+}
+
+.tg-row-value--destructive {
+  color: var(--destructive);
+}
+
+.tg-row-value--accent {
+  color: var(--accent);
+}
+
+.tg-chevron {
+  width: 8px;
+  height: 13px;
+  color: var(--hint);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+:root[data-platform="material"] .tg-chevron {
+  opacity: 0.4;
+}
+
+/* ==========================================================================
+   Native Telegram Icon Badges
+   ========================================================================== */
+
+.tg-icon-badge {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #ffffff;
+}
+
+.tg-icon-badge svg {
+  width: 17px;
+  height: 17px;
+  display: block;
+}
+
+.tg-icon-badge--blue {
+  background: #007aff;
+}
+.tg-icon-badge--purple {
+  background: #af52de;
+}
+.tg-icon-badge--indigo {
+  background: #5856d6;
+}
+.tg-icon-badge--green {
+  background: #34c759;
+}
+.tg-icon-badge--orange {
+  background: #ff9500;
+}
+.tg-icon-badge--teal {
+  background: #30b0c7;
+}
+.tg-icon-badge--gray {
+  background: #8e8e93;
+}
+
+/* Material Android/Desktop style: monochrome icon without colored square */
+:root[data-platform="material"] .tg-icon-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 0;
+  background: transparent;
+  color: var(--hint);
+}
+
+:root[data-platform="material"] .tg-icon-badge svg {
+  width: 21px;
+  height: 21px;
+}
+
+/* ==========================================================================
+   Native Switches (iOS Pill vs Telegram Android Switch)
+   ========================================================================== */
+
+.tg-switch-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.tg-switch {
+  position: relative;
+  display: inline-block;
+  width: 51px;
+  height: 31px;
+  border-radius: 999px;
+  background: var(--switch-track-off);
+  transition: background-color 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  flex-shrink: 0;
+}
+
+.tg-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 27px;
+  height: 27px;
+  border-radius: 50%;
+  background: var(--switch-thumb);
+  box-shadow:
+    0 3px 8px rgba(0, 0, 0, 0.16),
+    0 1px 1px rgba(0, 0, 0, 0.1);
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.tg-switch-input:checked + .tg-switch {
+  background: var(--switch-track-on-ios);
+}
+
+.tg-switch-input:checked + .tg-switch::after {
+  transform: translateX(20px);
+}
+
+:root[data-platform="material"] .tg-switch {
+  width: 38px;
+  height: 18px;
+  background: color-mix(in srgb, var(--hint) 42%, transparent);
+}
+
+:root[data-platform="material"] .tg-switch::after {
+  top: -2px;
+  left: -1px;
+  width: 22px;
+  height: 22px;
+  background: var(--section-bg);
+  border: 2px solid var(--hint);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+}
+
+:root[data-platform="material"] .tg-switch-input:checked + .tg-switch {
+  background: color-mix(in srgb, var(--button) 45%, transparent);
+}
+
+:root[data-platform="material"] .tg-switch-input:checked + .tg-switch::after {
+  transform: translateX(18px);
+  background: var(--button);
+  border-color: var(--button);
+}
+
+/* ==========================================================================
+   Inline Inputs, Textarea, Stepper, Checkmark, Chips & Action Rows
+   ========================================================================== */
+
+.tg-inline-input-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-inline-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  text-align: right;
+  font-size: 16px;
+  color: var(--accent);
+  outline: none;
+  padding: 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-inline-input--left {
+  text-align: left;
+  color: var(--text);
+}
+
+.tg-inline-input--mono {
+  font-family: var(--font-mono);
+  font-size: 15px;
+}
+
+.tg-inline-input--error {
+  color: var(--destructive);
+}
+
+.tg-inline-input::placeholder {
+  color: var(--hint);
+  opacity: 0.75;
+}
+
+.tg-input-unit {
+  font-size: 14px;
+  color: var(--subtitle);
+  flex-shrink: 0;
+}
+
+.tg-stepper {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--hint) 15%, transparent);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+:root[data-platform="material"] .tg-stepper {
+  background: transparent;
+  border: 1px solid var(--separator);
+}
+
+.tg-stepper-btn {
+  width: 38px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tg-stepper-btn:active:not(:disabled) {
+  background: var(--row-active-bg);
+}
+
+.tg-stepper-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.tg-stepper-val {
+  min-width: 42px;
+  padding: 0 6px;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.tg-checkmark {
+  width: 19px;
+  height: 19px;
+  color: var(--accent);
+  opacity: 0;
+  transition: opacity 120ms ease;
+  flex-shrink: 0;
+}
+
+.tg-checkmark--visible {
+  opacity: 1;
+}
+
+.tg-row--action {
+  justify-content: center;
+  font-size: 16.5px;
+  font-weight: 400;
+}
+
+:root[data-platform="material"] .tg-row--action {
+  justify-content: flex-start;
+  font-size: 16px;
+}
+
+.tg-row--accent {
+  color: var(--accent);
+}
+
+.tg-row--destructive {
+  color: var(--destructive);
+}
+
+.tg-row:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Textarea Editor */
+.tg-textarea-wrap {
+  padding: 12px 16px;
+}
+
+.tg-textarea {
+  width: 100%;
+  min-height: 180px;
+  max-height: 45vh;
+  resize: vertical;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 16px;
+  line-height: 1.45;
+  outline: none;
+  padding: 0;
+}
+
+.tg-textarea::placeholder {
+  color: var(--hint);
+}
+
+.tg-textarea-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 16px;
+  border-top: 0.5px solid var(--separator);
+  font-size: 13px;
+  color: var(--subtitle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-text-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 14px;
+  font-weight: 500;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tg-text-btn--destructive {
+  color: var(--destructive);
+}
+
+.tg-text-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Quick Preset Chips */
+.tg-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+}
+
+.tg-chip {
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--hint) 15%, transparent);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.tg-chip--active {
+  background: var(--button);
+  color: var(--button-text);
+}
+
+/* Context Budget Bar */
+.tg-budget-card {
+  padding: 14px 16px;
+}
+
+.tg-budget-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--hint) 22%, transparent);
+  display: flex;
+  overflow: hidden;
+  gap: 2px;
+}
+
+.tg-budget-seg--retain {
+  background: var(--button);
+  transition: width 180ms ease;
+}
+
+.tg-budget-seg--summary {
+  background: var(--budget-summary);
+  transition: width 180ms ease;
+}
+
+.tg-budget-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--subtitle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tg-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* Badges & Pills */
+.tg-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.tg-pill--warn {
+  background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+  color: var(--status-warn);
+}
+
+.tg-pill--muted {
+  background: color-mix(in srgb, var(--hint) 16%, transparent);
+  color: var(--subtitle);
+}
+
+/* Read-only text blocks (Core prompt, Archive, Episodes, Recent events) */
+.tg-code-block {
+  padding: 12px 16px;
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tg-code-block--muted {
+  color: var(--subtitle);
+}
+
+.tg-event-item {
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tg-event-item + .tg-event-item {
+  border-top: 0.5px solid var(--separator);
+}
+
+.tg-event-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--subtitle);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-event-body {
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Add Chat ID row */
+.tg-add-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+}
+
+.tg-primary-btn-sm {
+  border: 0;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 14px;
+  font-weight: 600;
+  background: var(--button);
+  color: var(--button-text);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tg-primary-btn-sm:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Footer caption */
+.tg-page-footer {
+  text-align: center;
+  padding: 4px 24px 12px;
+  font-size: 12.5px;
+  color: var(--hint);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   Skeleton Loading, Empty, Unauthorized & Error States
+   ========================================================================== */
+
+.tg-skeleton-bar {
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--shimmer-base) 25%,
+    var(--shimmer-highlight) 50%,
+    var(--shimmer-base) 75%
+  );
+  background-size: 200% 100%;
+  animation: tgShimmer 1.4s ease-in-out infinite;
+}
+
+.tg-skeleton-avatar {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+}
+
+.tg-skeleton-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+@keyframes tgShimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-skeleton-bar {
+    animation: none;
+    background: var(--shimmer-base);
+  }
+}
+
+.tg-state-view {
+  min-height: calc(var(--viewport-height) - 80px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 32px 24px;
+}
+
+.tg-state-icon {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14px;
+  background: color-mix(in srgb, var(--hint) 16%, transparent);
+  color: var(--hint);
+}
+
+.tg-state-icon--danger {
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+  color: var(--destructive);
+}
+
+.tg-state-icon--accent {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.tg-state-icon svg {
+  width: 28px;
+  height: 28px;
+}
+
+.tg-state-title {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.tg-state-desc {
+  margin: 0;
+  max-width: 300px;
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--subtitle);
+}
+
+.tg-state-btn {
+  margin-top: 20px;
+  border: 0;
+  border-radius: 10px;
+  height: 44px;
+  padding: 0 24px;
+  font-size: 16px;
+  font-weight: 600;
+  background: var(--button);
+  color: var(--button-text);
+  cursor: pointer;
+}
+
+.tg-empty-inline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 40px 24px;
+}
+
+.tg-empty-inline svg {
+  width: 44px;
+  height: 44px;
+  color: var(--hint);
+  opacity: 0.7;
+  margin-bottom: 10px;
+}
+
+/* Transient Toast Pill */
+.tg-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--safe-bottom) + var(--content-safe-bottom) + 20px);
+  transform: translateX(-50%);
+  padding: 9px 18px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 88%, var(--bg));
+  color: var(--bg);
+  font-size: 14px;
+  font-weight: 500;
+  z-index: 100;
+  pointer-events: none;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+  animation: tgFadeIn 150ms ease-out both;
+}
+
+.tg-toast[hidden] {
+  display: none;
+}
+
+/* Browser fallback Save bar (ONLY visible when Telegram MainButton is unavailable) */
+.tg-fallback-save {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: calc(var(--safe-bottom) + 14px);
+  max-width: 648px;
+  margin: 0 auto;
+  height: 48px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--button);
+  color: var(--button-text);
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  z-index: 90;
+}
+
+.tg-fallback-save:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
