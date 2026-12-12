@@ -37,10 +37,17 @@ export interface Agent {
   summarize(request: AgentSummarizeRequest): Promise<string>;
 }
 
+interface AgentLiveSettings {
+  model: string;
+  compactionModel?: string | null | undefined;
+  customInstructions?: string | undefined;
+}
+
 export interface AgentConfig {
   apiKey: string;
   model: string;
   compactionModel?: string | undefined;
+  getSettings?: (() => AgentLiveSettings) | undefined;
 }
 
 type AgentInputMessage =
@@ -71,7 +78,7 @@ const SUMMARY_INSTRUCTIONS: Record<SummaryMode, string> = {
 
 const VISION_REJECTION_STATUS_CODES = new Set([400, 413, 422]);
 
-function buildInstructions(botUsername?: string): string {
+export function getCoreSystemInstructions(botUsername?: string): string {
   const identity = botUsername
     ? `You are @${botUsername}, a participant in a Telegram group chat.`
     : "You are a participant in a Telegram group chat.";
@@ -84,6 +91,18 @@ function buildInstructions(botUsername?: string): string {
     "Respond naturally and concisely in the same language as the conversation using prior context.",
     "Never prefix your reply with your own name, username, or labels like `Bot:`.",
   ].join(" ");
+}
+
+function buildInstructions(
+  botUsername?: string,
+  customInstructions?: string,
+): string {
+  const core = getCoreSystemInstructions(botUsername);
+  const trimmedCustom = customInstructions?.trim();
+  if (!trimmedCustom) {
+    return core;
+  }
+  return `${core}\n\nAdditional instructions from the bot owner:\n${trimmedCustom}`;
 }
 
 function toInputContent(
@@ -146,11 +165,31 @@ export function createAgent(
   config: AgentConfig,
   client: ModelClient = new OpenRouter({ apiKey: config.apiKey }),
 ): Agent {
-  const compactionModel = config.compactionModel ?? config.model;
+  const getLiveSettings = (): {
+    model: string;
+    compactionModel: string;
+    customInstructions: string | undefined;
+  } => {
+    const live = config.getSettings?.();
+    const model = live?.model ?? config.model;
+    const compactionModel =
+      live !== undefined
+        ? (live.compactionModel ?? model)
+        : (config.compactionModel ?? model);
+    return {
+      model,
+      compactionModel,
+      customInstructions: live?.customInstructions,
+    };
+  };
 
   return {
     async reply(request: AgentReplyRequest): Promise<string> {
-      const instructions = buildInstructions(request.botUsername);
+      const { model, customInstructions } = getLiveSettings();
+      const instructions = buildInstructions(
+        request.botUsername,
+        customInstructions,
+      );
       const input: AgentInputMessage[] = request.messages.map((message) => ({
         type: "message",
         role: message.role,
@@ -159,7 +198,7 @@ export function createAgent(
 
       try {
         const result = client.callModel({
-          model: config.model,
+          model,
           instructions,
           input,
           sessionId: request.sessionId,
@@ -180,7 +219,7 @@ export function createAgent(
             `Model rejected image payload (status ${statusCode}); retrying without images.`,
           );
           const fallbackResult = client.callModel({
-            model: config.model,
+            model,
             instructions,
             input: stripImageParts(input),
             sessionId: request.sessionId,
@@ -195,6 +234,7 @@ export function createAgent(
     },
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {
+      const { compactionModel } = getLiveSettings();
       const result = client.callModel({
         model: compactionModel,
         instructions: SUMMARY_INSTRUCTIONS[request.mode],

@@ -21,6 +21,53 @@ export interface ChatThreadStoreOptions {
   maxRecentSummaries?: number | undefined;
   maxActiveImages?: number | undefined;
   imageContextCharWeight?: number | undefined;
+  getBudgets?: (() => Omit<ChatThreadStoreOptions, "getBudgets">) | undefined;
+}
+
+export interface StoreStats {
+  threadCount: number;
+  eventCount: number;
+  attachmentCount: number;
+  activeCompactionCount: number;
+}
+
+export interface ThreadSummary {
+  threadKey: string;
+  chatId: number;
+  topicId: number | null;
+  chatTitle: string | null;
+  epoch: number;
+  startSeq: number;
+  updatedAt: number;
+  totalEvents: number;
+  activeEvents: number;
+  activeChars: number;
+  maxContextChars: number;
+  contextUsagePercent: number;
+  activeImages: number;
+  hasArchive: boolean;
+  activeEpisodeCount: number;
+}
+
+interface ThreadRecentEvent {
+  seq: number;
+  kind: ChatEventKind;
+  role: ChatEventRole;
+  senderName: string | null;
+  content: string;
+  attachmentCount: number;
+  createdAt: number;
+}
+
+export interface ThreadDetail extends ThreadSummary {
+  activeArchive: StoredCompaction | null;
+  activeEpisodes: StoredCompaction[];
+  recentEvents: ThreadRecentEvent[];
+}
+
+export interface ClearThreadResult {
+  cleared: boolean;
+  epoch: number;
 }
 
 export interface AppendChatAttachmentInput {
@@ -45,6 +92,7 @@ export interface AppendChatEventInput {
   replyToMessageId?: number | undefined;
   senderId?: number | undefined;
   senderName?: string | undefined;
+  chatTitle?: string | undefined;
   createdAt?: number | undefined;
   attachments?: readonly AppendChatAttachmentInput[] | undefined;
 }
@@ -143,6 +191,127 @@ interface ThreadRow {
   start_seq: number;
 }
 
+interface ThreadListRow {
+  thread_key: string;
+  epoch: number;
+  start_seq: number;
+  updated_at: number;
+  chat_title: string | null;
+}
+
+interface RecentEventRow {
+  seq: number;
+  kind: ChatEventKind;
+  role: ChatEventRole;
+  sender_name: string | null;
+  content: string;
+  created_at: number;
+  attachment_count: number;
+}
+
+interface ResolvedStoreBudgets {
+  maxContextChars: number;
+  retainContextChars: number;
+  maxSummaryChars: number;
+  maxRecentSummaries: number;
+  maxActiveImages: number;
+  effectiveImageWeight: number;
+  memoryOverheadChars: number;
+}
+
+function resolveStoreBudgets(
+  options: Omit<ChatThreadStoreOptions, "getBudgets">,
+): ResolvedStoreBudgets {
+  const maxContextChars = options.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS;
+  const retainContextChars =
+    options.retainContextChars ?? Math.floor(maxContextChars * 0.5);
+  const maxRecentSummaries =
+    options.maxRecentSummaries ?? DEFAULT_MAX_RECENT_SUMMARIES;
+  const maxActiveImages = options.maxActiveImages ?? DEFAULT_MAX_ACTIVE_IMAGES;
+  const imageContextCharWeight = options.imageContextCharWeight;
+
+  if (!Number.isFinite(maxContextChars) || maxContextChars <= 0) {
+    throw new Error("maxContextChars must be a positive number.");
+  }
+  if (!Number.isFinite(retainContextChars) || retainContextChars < 0) {
+    throw new Error("retainContextChars must be non-negative.");
+  }
+  if (!Number.isInteger(maxRecentSummaries) || maxRecentSummaries < 1) {
+    throw new Error("maxRecentSummaries must be an integer >= 1.");
+  }
+  if (!Number.isInteger(maxActiveImages) || maxActiveImages < 1) {
+    throw new Error("maxActiveImages must be an integer >= 1.");
+  }
+  if (
+    imageContextCharWeight !== undefined &&
+    (!Number.isFinite(imageContextCharWeight) || imageContextCharWeight < 0)
+  ) {
+    throw new Error("imageContextCharWeight must be non-negative.");
+  }
+
+  const effectiveImageWeight =
+    imageContextCharWeight !== undefined
+      ? imageContextCharWeight
+      : Math.min(
+          DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT,
+          Math.max(
+            1,
+            Math.floor(retainContextChars / Math.max(2, maxActiveImages)),
+          ),
+        );
+
+  const memoryOverheadChars =
+    computeMaxMemoryFormattingOverhead(maxRecentSummaries);
+  const requestedMaxSummaryChars =
+    options.maxSummaryChars ??
+    Math.max(
+      0,
+      Math.min(
+        Math.floor(maxContextChars * 0.25),
+        maxContextChars - retainContextChars - memoryOverheadChars,
+      ),
+    );
+  if (
+    !Number.isFinite(requestedMaxSummaryChars) ||
+    requestedMaxSummaryChars < 0
+  ) {
+    throw new Error("maxSummaryChars must be non-negative.");
+  }
+
+  // Ensure effective summary budget + formatting overhead always leaves room in maxContextChars.
+  const maxSummaryChars =
+    requestedMaxSummaryChars === 0 || maxContextChars <= memoryOverheadChars
+      ? 0
+      : Math.min(
+          requestedMaxSummaryChars,
+          Math.max(0, maxContextChars - memoryOverheadChars - 1),
+        );
+
+  return {
+    maxContextChars,
+    retainContextChars,
+    maxSummaryChars,
+    maxRecentSummaries,
+    maxActiveImages,
+    effectiveImageWeight,
+    memoryOverheadChars,
+  };
+}
+
+function parseThreadKey(threadKey: string): {
+  chatId: number;
+  topicId: number | null;
+} {
+  const colonIndex = threadKey.indexOf(":");
+  if (colonIndex === -1) {
+    return { chatId: Number(threadKey), topicId: null };
+  }
+  return {
+    chatId: Number(threadKey.slice(0, colonIndex)),
+    topicId: Number(threadKey.slice(colonIndex + 1)),
+  };
+}
+
 interface EventRow {
   seq: number;
   role: ChatEventRole;
@@ -187,13 +356,9 @@ export function getThreadKey(message: {
 
 export class ChatThreadStore {
   private readonly db: Database;
-  private readonly maxContextChars: number;
-  private readonly retainContextChars: number;
-  private readonly maxSummaryChars: number;
-  private readonly maxRecentSummaries: number;
-  private readonly maxActiveImages: number;
-  private readonly effectiveImageWeight: number;
-  private readonly memoryOverheadChars: number;
+  private readonly staticBudgets: ResolvedStoreBudgets;
+  private readonly getBudgetsFn:
+    (() => Omit<ChatThreadStoreOptions, "getBudgets">) | undefined;
   private readonly insertEventStmt: Statement<
     never,
     [
@@ -225,7 +390,10 @@ export class ChatThreadStore {
       string | null,
     ]
   >;
-  private readonly upsertThreadStmt: Statement<never, [string, number]>;
+  private readonly upsertThreadStmt: Statement<
+    never,
+    [string, number, string | null]
+  >;
   private readonly selectEventExistsStmt: Statement<
     { found: number },
     [number]
@@ -235,7 +403,17 @@ export class ChatThreadStore {
     [number]
   >;
   private readonly selectThreadStmt: Statement<ThreadRow, [string]>;
+  private readonly selectAllThreadsStmt: Statement<ThreadListRow, []>;
+  private readonly selectThreadMetaStmt: Statement<ThreadListRow, [string]>;
   private readonly selectEventsStmt: Statement<EventRow, [string, number]>;
+  private readonly selectTotalEventCountStmt: Statement<
+    { count: number },
+    [string]
+  >;
+  private readonly selectRecentEventsStmt: Statement<
+    RecentEventRow,
+    [string, number, number]
+  >;
   private readonly selectAttachmentsStmt: Statement<
     AttachmentRow,
     [string, number]
@@ -260,85 +438,26 @@ export class ChatThreadStore {
     never,
     [string, CompactionTier, number, number, string, number, number]
   >;
+  private readonly deleteThreadAttachmentsStmt: Statement<never, [string]>;
+  private readonly deleteThreadEventsStmt: Statement<never, [string]>;
+  private readonly deleteThreadCompactionsStmt: Statement<never, [string]>;
+  private readonly selectMaxSeqStmt: Statement<{ max_seq: number | null }, []>;
+  private readonly selectStatsStmt: Statement<
+    {
+      thread_count: number;
+      event_count: number;
+      attachment_count: number;
+      active_compaction_count: number;
+    },
+    []
+  >;
 
   constructor(
     databasePath = DEFAULT_DATABASE_PATH,
     options: ChatThreadStoreOptions = {},
   ) {
-    const maxContextChars =
-      options.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS;
-    const retainContextChars =
-      options.retainContextChars ?? Math.floor(maxContextChars * 0.5);
-    const maxRecentSummaries =
-      options.maxRecentSummaries ?? DEFAULT_MAX_RECENT_SUMMARIES;
-    const maxActiveImages =
-      options.maxActiveImages ?? DEFAULT_MAX_ACTIVE_IMAGES;
-    const imageContextCharWeight = options.imageContextCharWeight;
-
-    if (!Number.isFinite(maxContextChars) || maxContextChars <= 0) {
-      throw new Error("maxContextChars must be a positive number.");
-    }
-    if (!Number.isFinite(retainContextChars) || retainContextChars < 0) {
-      throw new Error("retainContextChars must be non-negative.");
-    }
-    if (!Number.isInteger(maxRecentSummaries) || maxRecentSummaries < 1) {
-      throw new Error("maxRecentSummaries must be an integer >= 1.");
-    }
-    if (!Number.isInteger(maxActiveImages) || maxActiveImages < 1) {
-      throw new Error("maxActiveImages must be an integer >= 1.");
-    }
-    if (
-      imageContextCharWeight !== undefined &&
-      (!Number.isFinite(imageContextCharWeight) || imageContextCharWeight < 0)
-    ) {
-      throw new Error("imageContextCharWeight must be non-negative.");
-    }
-
-    const effectiveImageWeight =
-      imageContextCharWeight !== undefined
-        ? imageContextCharWeight
-        : Math.min(
-            DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT,
-            Math.max(
-              1,
-              Math.floor(retainContextChars / Math.max(2, maxActiveImages)),
-            ),
-          );
-
-    const memoryOverheadChars =
-      computeMaxMemoryFormattingOverhead(maxRecentSummaries);
-    const requestedMaxSummaryChars =
-      options.maxSummaryChars ??
-      Math.max(
-        0,
-        Math.min(
-          Math.floor(maxContextChars * 0.25),
-          maxContextChars - retainContextChars - memoryOverheadChars,
-        ),
-      );
-    if (
-      !Number.isFinite(requestedMaxSummaryChars) ||
-      requestedMaxSummaryChars < 0
-    ) {
-      throw new Error("maxSummaryChars must be non-negative.");
-    }
-
-    // Ensure effective summary budget + formatting overhead always leaves room in maxContextChars.
-    const maxSummaryChars =
-      requestedMaxSummaryChars === 0 || maxContextChars <= memoryOverheadChars
-        ? 0
-        : Math.min(
-            requestedMaxSummaryChars,
-            Math.max(0, maxContextChars - memoryOverheadChars - 1),
-          );
-
-    this.maxContextChars = maxContextChars;
-    this.retainContextChars = retainContextChars;
-    this.maxSummaryChars = maxSummaryChars;
-    this.maxRecentSummaries = maxRecentSummaries;
-    this.maxActiveImages = maxActiveImages;
-    this.effectiveImageWeight = effectiveImageWeight;
-    this.memoryOverheadChars = memoryOverheadChars;
+    this.staticBudgets = resolveStoreBudgets(options);
+    this.getBudgetsFn = options.getBudgets;
 
     if (
       databasePath !== ":memory:" &&
@@ -356,7 +475,8 @@ export class ChatThreadStore {
         thread_key TEXT PRIMARY KEY,
         epoch INTEGER NOT NULL DEFAULT 1,
         start_seq INTEGER NOT NULL DEFAULT 1,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        chat_title TEXT
       );
 
       CREATE TABLE IF NOT EXISTS chat_events (
@@ -419,6 +539,14 @@ export class ChatThreadStore {
         WHERE tier = 2 AND superseded_epoch IS NULL;
     `);
 
+    // Additive migration for databases created before `chat_title` existed.
+    const threadColumns = this.db
+      .prepare<{ name: string }, []>("PRAGMA table_info(chat_threads)")
+      .all();
+    if (!threadColumns.some((column) => column.name === "chat_title")) {
+      this.db.run("ALTER TABLE chat_threads ADD COLUMN chat_title TEXT;");
+    }
+
     this.insertEventStmt = this.db.prepare(`
       INSERT OR IGNORE INTO chat_events (
         thread_key,
@@ -451,9 +579,11 @@ export class ChatThreadStore {
     `);
 
     this.upsertThreadStmt = this.db.prepare(`
-      INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at)
-      VALUES (?, 1, 1, ?)
-      ON CONFLICT(thread_key) DO UPDATE SET updated_at = excluded.updated_at
+      INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at, chat_title)
+      VALUES (?, 1, 1, ?, ?)
+      ON CONFLICT(thread_key) DO UPDATE SET
+        updated_at = excluded.updated_at,
+        chat_title = COALESCE(excluded.chat_title, chat_threads.chat_title)
     `);
 
     this.selectEventExistsStmt = this.db.prepare(
@@ -468,9 +598,44 @@ export class ChatThreadStore {
       "SELECT epoch, start_seq FROM chat_threads WHERE thread_key = ?",
     );
 
+    this.selectAllThreadsStmt = this.db.prepare(`
+      SELECT thread_key, epoch, start_seq, updated_at, chat_title
+      FROM chat_threads
+      ORDER BY updated_at DESC, thread_key ASC
+    `);
+
+    this.selectThreadMetaStmt = this.db.prepare(`
+      SELECT thread_key, epoch, start_seq, updated_at, chat_title
+      FROM chat_threads
+      WHERE thread_key = ?
+    `);
+
     this.selectEventsStmt = this.db.prepare(
       "SELECT seq, role, content FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
     );
+
+    this.selectTotalEventCountStmt = this.db.prepare(
+      "SELECT COUNT(*) AS count FROM chat_events WHERE thread_key = ?",
+    );
+
+    this.selectRecentEventsStmt = this.db.prepare(`
+      SELECT
+        e.seq,
+        e.kind,
+        e.role,
+        e.sender_name,
+        e.content,
+        e.created_at,
+        (
+          SELECT COUNT(*)
+          FROM chat_event_attachments a
+          WHERE a.event_seq = e.seq
+        ) AS attachment_count
+      FROM chat_events e
+      WHERE e.thread_key = ? AND e.seq >= ?
+      ORDER BY e.seq DESC
+      LIMIT ?
+    `);
 
     this.selectAttachmentsStmt = this.db.prepare(`
       SELECT
@@ -530,6 +695,186 @@ export class ChatThreadStore {
         created_at
       ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
     `);
+
+    this.deleteThreadAttachmentsStmt = this.db.prepare(`
+      DELETE FROM chat_event_attachments
+      WHERE event_seq IN (SELECT seq FROM chat_events WHERE thread_key = ?)
+    `);
+
+    this.deleteThreadEventsStmt = this.db.prepare(
+      "DELETE FROM chat_events WHERE thread_key = ?",
+    );
+
+    this.deleteThreadCompactionsStmt = this.db.prepare(
+      "DELETE FROM chat_compactions WHERE thread_key = ?",
+    );
+
+    this.selectMaxSeqStmt = this.db.prepare(
+      "SELECT MAX(seq) AS max_seq FROM chat_events",
+    );
+
+    this.selectStatsStmt = this.db.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM chat_threads) AS thread_count,
+        (SELECT COUNT(*) FROM chat_events) AS event_count,
+        (SELECT COUNT(*) FROM chat_event_attachments) AS attachment_count,
+        (SELECT COUNT(*) FROM chat_compactions WHERE superseded_epoch IS NULL) AS active_compaction_count
+    `);
+  }
+
+  private getCurrentBudgets(): ResolvedStoreBudgets {
+    if (!this.getBudgetsFn) {
+      return this.staticBudgets;
+    }
+    return resolveStoreBudgets(this.getBudgetsFn());
+  }
+
+  getDatabase(): Database {
+    return this.db;
+  }
+
+  getStats(): StoreStats {
+    const row = this.selectStatsStmt.get();
+    return {
+      threadCount: row?.thread_count ?? 0,
+      eventCount: row?.event_count ?? 0,
+      attachmentCount: row?.attachment_count ?? 0,
+      activeCompactionCount: row?.active_compaction_count ?? 0,
+    };
+  }
+
+  private buildThreadSummary(
+    thread: ThreadListRow,
+    budgets: ResolvedStoreBudgets,
+  ): {
+    summary: ThreadSummary;
+    activeArchive: StoredCompaction | null;
+    activeEpisodes: StoredCompaction[];
+  } {
+    const compactions = this.selectActiveCompactionsStmt
+      .all(thread.thread_key)
+      .map(mapCompactionRow);
+    const { archive: activeArchive, episodes: activeEpisodes } =
+      partitionCompactions(compactions);
+    const rows = this.selectEventsStmt.all(thread.thread_key, thread.start_seq);
+    const attachmentRows = this.selectAttachmentsStmt.all(
+      thread.thread_key,
+      thread.start_seq,
+    );
+    const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
+    const renderedMessages = buildSnapshotMessages(
+      activeArchive,
+      activeEpisodes,
+      rows,
+      attachmentsByEventSeq,
+    );
+
+    let activeChars = 0;
+    for (const message of renderedMessages) {
+      activeChars += message.content.length;
+    }
+    const activeImages = attachmentRows.length;
+    activeChars += activeImages * budgets.effectiveImageWeight;
+
+    const totalEvents =
+      this.selectTotalEventCountStmt.get(thread.thread_key)?.count ?? 0;
+    const { chatId, topicId } = parseThreadKey(thread.thread_key);
+    const contextUsagePercent = Math.min(
+      999,
+      Math.round((activeChars / Math.max(1, budgets.maxContextChars)) * 100),
+    );
+
+    return {
+      summary: {
+        threadKey: thread.thread_key,
+        chatId,
+        topicId,
+        chatTitle: thread.chat_title,
+        epoch: thread.epoch,
+        startSeq: thread.start_seq,
+        updatedAt: thread.updated_at,
+        totalEvents,
+        activeEvents: rows.length,
+        activeChars,
+        maxContextChars: budgets.maxContextChars,
+        contextUsagePercent,
+        activeImages,
+        hasArchive: activeArchive !== null,
+        activeEpisodeCount: activeEpisodes.length,
+      },
+      activeArchive,
+      activeEpisodes,
+    };
+  }
+
+  listThreads(): ThreadSummary[] {
+    const budgets = this.getCurrentBudgets();
+    return this.db.transaction(() => {
+      const threads = this.selectAllThreadsStmt.all();
+      return threads.map(
+        (thread) => this.buildThreadSummary(thread, budgets).summary,
+      );
+    })();
+  }
+
+  getThreadDetail(threadKey: string, recentLimit = 30): ThreadDetail | null {
+    const budgets = this.getCurrentBudgets();
+    return this.db.transaction(() => {
+      const thread = this.selectThreadMetaStmt.get(threadKey);
+      if (!thread) {
+        return null;
+      }
+
+      const { summary, activeArchive, activeEpisodes } =
+        this.buildThreadSummary(thread, budgets);
+      const recentRows = this.selectRecentEventsStmt
+        .all(threadKey, thread.start_seq, Math.max(1, recentLimit))
+        .toReversed();
+
+      return {
+        ...summary,
+        activeArchive,
+        activeEpisodes,
+        recentEvents: recentRows.map((row) => ({
+          seq: row.seq,
+          kind: row.kind,
+          role: row.role,
+          senderName: row.sender_name,
+          content: row.content,
+          attachmentCount: row.attachment_count,
+          createdAt: row.created_at,
+        })),
+      };
+    })();
+  }
+
+  clearThread(threadKey: string): ClearThreadResult {
+    return this.db.transaction(() => {
+      const thread = this.selectThreadStmt.get(threadKey);
+      if (!thread) {
+        return { cleared: false, epoch: 1 };
+      }
+
+      this.deleteThreadAttachmentsStmt.run(threadKey);
+      this.deleteThreadEventsStmt.run(threadKey);
+      this.deleteThreadCompactionsStmt.run(threadKey);
+
+      const maxSeqRow = this.selectMaxSeqStmt.get();
+      const nextStartSeq = Math.max(
+        thread.start_seq,
+        (maxSeqRow?.max_seq ?? 0) + 1,
+      );
+      const nextEpoch = thread.epoch + 1;
+
+      this.updateThreadCompactionStmt.run(
+        nextEpoch,
+        nextStartSeq,
+        Date.now(),
+        threadKey,
+      );
+
+      return { cleared: true, epoch: nextEpoch };
+    })();
   }
 
   appendEvent(input: AppendChatEventInput): AppendChatEventResult {
@@ -556,7 +901,11 @@ export class ChatThreadStore {
         this.insertAttachments(seq, input.attachments);
       }
 
-      this.upsertThreadStmt.run(input.threadKey, createdAt);
+      this.upsertThreadStmt.run(
+        input.threadKey,
+        createdAt,
+        input.chatTitle?.trim() || null,
+      );
       return { inserted: true, seq };
     })();
   }
@@ -654,6 +1003,7 @@ export class ChatThreadStore {
   }
 
   planCompaction(threadKey: string): CompactionPlan | null {
+    const budgets = this.getCurrentBudgets();
     return this.db.transaction(() => {
       const thread = this.selectThreadStmt.get(threadKey);
       if (!thread) {
@@ -687,7 +1037,7 @@ export class ChatThreadStore {
       for (const row of rows) {
         totalActiveImages += attachmentsByEventSeq.get(row.seq)?.length ?? 0;
       }
-      totalChars += totalActiveImages * this.effectiveImageWeight;
+      totalChars += totalActiveImages * budgets.effectiveImageWeight;
 
       let activeSummaryChars = activeArchive?.content.length ?? 0;
       for (const episode of activeEpisodes) {
@@ -697,19 +1047,19 @@ export class ChatThreadStore {
       const hasActiveSummaries =
         activeArchive !== null || activeEpisodes.length > 0;
       const needsRawCompaction =
-        (totalChars > this.maxContextChars ||
-          totalActiveImages > this.maxActiveImages) &&
+        (totalChars > budgets.maxContextChars ||
+          totalActiveImages > budgets.maxActiveImages) &&
         rows.length > 1;
       const canFoldArchive =
         activeEpisodes.length >= 2 ||
         (activeEpisodes.length === 1 &&
           activeArchive !== null &&
-          activeSummaryChars > this.maxSummaryChars);
+          activeSummaryChars > budgets.maxSummaryChars);
       const needsArchiveFold =
-        this.maxSummaryChars === 0
+        budgets.maxSummaryChars === 0
           ? hasActiveSummaries
-          : (activeEpisodes.length > this.maxRecentSummaries ||
-              activeSummaryChars > this.maxSummaryChars) &&
+          : (activeEpisodes.length > budgets.maxRecentSummaries ||
+              activeSummaryChars > budgets.maxSummaryChars) &&
             canFoldArchive;
 
       if (!needsRawCompaction && !needsArchiveFold) {
@@ -721,27 +1071,27 @@ export class ChatThreadStore {
 
       if (needsRawCompaction) {
         const retainTarget =
-          this.maxSummaryChars === 0
-            ? Math.min(this.retainContextChars, this.maxContextChars)
+          budgets.maxSummaryChars === 0
+            ? Math.min(budgets.retainContextChars, budgets.maxContextChars)
             : Math.min(
-                this.retainContextChars,
+                budgets.retainContextChars,
                 Math.max(
                   0,
-                  this.maxContextChars -
-                    this.maxSummaryChars -
-                    this.memoryOverheadChars,
+                  budgets.maxContextChars -
+                    budgets.maxSummaryChars -
+                    budgets.memoryOverheadChars,
                 ),
               );
         const retainImageTarget = Math.max(
           1,
-          Math.floor(this.maxActiveImages * 0.5),
+          Math.floor(budgets.maxActiveImages * 0.5),
         );
         const cutIndex = findCompactionCutIndex(
           rows,
           attachmentsByEventSeq,
           retainTarget,
           retainImageTarget,
-          this.effectiveImageWeight,
+          budgets.effectiveImageWeight,
         );
         evictedEvents = rows.slice(0, cutIndex);
         nextStartSeq = rows[cutIndex]!.seq;
@@ -756,10 +1106,10 @@ export class ChatThreadStore {
         activeArchive,
         activeEpisodes,
         budgets: {
-          maxContextChars: this.maxContextChars,
-          retainContextChars: this.retainContextChars,
-          maxSummaryChars: this.maxSummaryChars,
-          maxRecentSummaries: this.maxRecentSummaries,
+          maxContextChars: budgets.maxContextChars,
+          retainContextChars: budgets.retainContextChars,
+          maxSummaryChars: budgets.maxSummaryChars,
+          maxRecentSummaries: budgets.maxRecentSummaries,
         },
       };
     })();

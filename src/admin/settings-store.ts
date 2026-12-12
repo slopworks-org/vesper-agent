@@ -1,0 +1,721 @@
+import type { Database, Statement } from "bun:sqlite";
+import { type AgentImageDetail, DEFAULT_MODEL } from "../agent.ts";
+import {
+  DEFAULT_MAX_IMAGE_BYTES,
+  DEFAULT_MAX_IMAGES_PER_REQUEST,
+  DEFAULT_MAX_PHOTO_DIMENSION,
+  DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST,
+} from "../telegram-media.ts";
+import {
+  type ChatThreadStoreOptions,
+  DEFAULT_MAX_CONTEXT_CHARS,
+  DEFAULT_MAX_RECENT_SUMMARIES,
+} from "../thread-store.ts";
+
+const DEFAULT_RETAIN_CONTEXT_PERCENT = 50;
+const DEFAULT_MAX_SUMMARY_PERCENT = 25;
+const DEFAULT_MAX_ACTIVE_IMAGES = 10;
+const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
+const DEFAULT_MEDIA_GROUP_DEBOUNCE_MS = 600;
+const DEFAULT_MEDIA_GROUP_MAX_WAIT_MS = 2_500;
+const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 4_000;
+
+export interface RuntimeSettings {
+  // AI & Model
+  model: string;
+  compactionModel: string | null;
+  customInstructions: string;
+
+  // Bot Behavior & Access
+  repliesEnabled: boolean;
+  allowedChatIds: number[];
+
+  // Context & Semantic Compaction
+  maxContextChars: number;
+  retainContextPercent: number;
+  maxSummaryPercent: number;
+  maxRecentSummaries: number;
+  maxActiveImages: number;
+  imageContextCharWeight: number;
+
+  // Media, Vision & Album Buffering
+  imagesEnabled: boolean;
+  imageDetail: AgentImageDetail;
+  maxImagesPerRequest: number;
+  maxImageBytes: number;
+  maxTotalImageBytesPerRequest: number;
+  maxPhotoDimension: number;
+  mediaGroupDebounceMs: number;
+  mediaGroupMaxWaitMs: number;
+}
+
+export type RuntimeSettingKey = keyof RuntimeSettings;
+
+export interface RuntimeSettingsDefaultsInput {
+  model?: string | undefined;
+  compactionModel?: string | null | undefined;
+  maxContextChars?: number | undefined;
+}
+
+export interface RuntimeSettingsSnapshot {
+  settings: RuntimeSettings;
+  defaults: RuntimeSettings;
+  overriddenKeys: RuntimeSettingKey[];
+}
+
+export class SettingsValidationError extends Error {
+  readonly fieldErrors: Record<string, string>;
+
+  constructor(message: string, fieldErrors: Record<string, string>) {
+    super(message);
+    this.name = "SettingsValidationError";
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+const VALID_IMAGE_DETAILS = new Set<AgentImageDetail>([
+  "auto",
+  "low",
+  "high",
+  "original",
+]);
+
+const SETTING_KEYS: readonly RuntimeSettingKey[] = [
+  "model",
+  "compactionModel",
+  "customInstructions",
+  "repliesEnabled",
+  "allowedChatIds",
+  "maxContextChars",
+  "retainContextPercent",
+  "maxSummaryPercent",
+  "maxRecentSummaries",
+  "maxActiveImages",
+  "imageContextCharWeight",
+  "imagesEnabled",
+  "imageDetail",
+  "maxImagesPerRequest",
+  "maxImageBytes",
+  "maxTotalImageBytesPerRequest",
+  "maxPhotoDimension",
+  "mediaGroupDebounceMs",
+  "mediaGroupMaxWaitMs",
+];
+
+const SETTING_KEY_SET = new Set<string>(SETTING_KEYS);
+
+interface SettingRow {
+  key: string;
+  value_json: string;
+}
+
+function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
+  return {
+    model: input.model?.trim() || DEFAULT_MODEL,
+    compactionModel:
+      input.compactionModel === undefined
+        ? null
+        : input.compactionModel === null
+          ? null
+          : input.compactionModel.trim() || null,
+    customInstructions: "",
+    repliesEnabled: true,
+    allowedChatIds: [],
+    maxContextChars: input.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS,
+    retainContextPercent: DEFAULT_RETAIN_CONTEXT_PERCENT,
+    maxSummaryPercent: DEFAULT_MAX_SUMMARY_PERCENT,
+    maxRecentSummaries: DEFAULT_MAX_RECENT_SUMMARIES,
+    maxActiveImages: DEFAULT_MAX_ACTIVE_IMAGES,
+    imageContextCharWeight: DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT,
+    imagesEnabled: true,
+    imageDetail: "auto",
+    maxImagesPerRequest: DEFAULT_MAX_IMAGES_PER_REQUEST,
+    maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
+    maxTotalImageBytesPerRequest: DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST,
+    maxPhotoDimension: DEFAULT_MAX_PHOTO_DIMENSION,
+    mediaGroupDebounceMs: DEFAULT_MEDIA_GROUP_DEBOUNCE_MS,
+    mediaGroupMaxWaitMs: DEFAULT_MEDIA_GROUP_MAX_WAIT_MS,
+  };
+}
+
+function cloneSettings(settings: RuntimeSettings): RuntimeSettings {
+  return {
+    ...settings,
+    allowedChatIds: [...settings.allowedChatIds],
+  };
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return (
+      a.length === b.length && a.every((value, index) => value === b[index])
+    );
+  }
+  return a === b;
+}
+
+function validateModelSlug(value: unknown, field: string): string | null {
+  if (typeof value !== "string") {
+    return `${field} must be a string.`;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 200) {
+    return "Model ID must be between 1 and 200 characters.";
+  }
+  if (/\s/.test(trimmed)) {
+    return "Model ID must not contain whitespace.";
+  }
+  return null;
+}
+
+function validateIntegerRange(
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+): string | null {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    return `${label} must be a whole number.`;
+  }
+  if (value < min || value > max) {
+    return `${label} must be between ${min.toLocaleString("en-US")} and ${max.toLocaleString("en-US")}.`;
+  }
+  return null;
+}
+
+function validateRuntimeSettingsPatch(
+  current: RuntimeSettings,
+  patch: unknown,
+): { next: RuntimeSettings; fieldErrors: Record<string, string> } {
+  if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
+    throw new SettingsValidationError(
+      "Settings payload must be a JSON object.",
+      {
+        _root: "Expected a JSON object.",
+      },
+    );
+  }
+
+  const record = patch as Record<string, unknown>;
+  const fieldErrors: Record<string, string> = {};
+  const next = cloneSettings(current);
+
+  for (const [key, rawValue] of Object.entries(record)) {
+    if (!SETTING_KEY_SET.has(key)) {
+      fieldErrors[key] = `Unknown setting key "${key}".`;
+      continue;
+    }
+
+    switch (key as RuntimeSettingKey) {
+      case "model": {
+        const error = validateModelSlug(rawValue, "model");
+        if (error) {
+          fieldErrors.model = error;
+        } else {
+          next.model = (rawValue as string).trim();
+        }
+        break;
+      }
+
+      case "compactionModel": {
+        if (rawValue === null || rawValue === "") {
+          next.compactionModel = null;
+        } else {
+          const error = validateModelSlug(rawValue, "compactionModel");
+          if (error) {
+            fieldErrors.compactionModel = error;
+          } else {
+            next.compactionModel = (rawValue as string).trim();
+          }
+        }
+        break;
+      }
+
+      case "customInstructions": {
+        if (typeof rawValue !== "string") {
+          fieldErrors.customInstructions = "Custom instructions must be text.";
+        } else {
+          const trimmed = rawValue.trim();
+          if (trimmed.length > MAX_CUSTOM_INSTRUCTIONS_LENGTH) {
+            fieldErrors.customInstructions = `Custom instructions must be at most ${MAX_CUSTOM_INSTRUCTIONS_LENGTH} characters.`;
+          } else {
+            next.customInstructions = trimmed;
+          }
+        }
+        break;
+      }
+
+      case "repliesEnabled": {
+        if (typeof rawValue !== "boolean") {
+          fieldErrors.repliesEnabled = "Must be true or false.";
+        } else {
+          next.repliesEnabled = rawValue;
+        }
+        break;
+      }
+
+      case "allowedChatIds": {
+        if (!Array.isArray(rawValue)) {
+          fieldErrors.allowedChatIds =
+            "Allowed chats must be a list of chat IDs.";
+          break;
+        }
+        if (rawValue.length > 500) {
+          fieldErrors.allowedChatIds =
+            "At most 500 allowed chat IDs are supported.";
+          break;
+        }
+        const unique: number[] = [];
+        const seen = new Set<number>();
+        let invalidMessage: string | null = null;
+        for (const item of rawValue) {
+          if (
+            typeof item !== "number" ||
+            !Number.isSafeInteger(item) ||
+            item >= 0
+          ) {
+            invalidMessage =
+              "Telegram group chat IDs must be negative integers (e.g. -1001234567890).";
+            break;
+          }
+          if (!seen.has(item)) {
+            seen.add(item);
+            unique.push(item);
+          }
+        }
+        if (invalidMessage) {
+          fieldErrors.allowedChatIds = invalidMessage;
+        } else {
+          next.allowedChatIds = unique;
+        }
+        break;
+      }
+
+      case "maxContextChars": {
+        const error = validateIntegerRange(
+          rawValue,
+          4_000,
+          1_000_000,
+          "Max context budget",
+        );
+        if (error) {
+          fieldErrors.maxContextChars = error;
+        } else {
+          next.maxContextChars = rawValue as number;
+        }
+        break;
+      }
+
+      case "retainContextPercent": {
+        const error = validateIntegerRange(
+          rawValue,
+          15,
+          80,
+          "Verbatim retention percentage",
+        );
+        if (error) {
+          fieldErrors.retainContextPercent = error;
+        } else {
+          next.retainContextPercent = rawValue as number;
+        }
+        break;
+      }
+
+      case "maxSummaryPercent": {
+        const error = validateIntegerRange(
+          rawValue,
+          0,
+          50,
+          "Summary budget percentage",
+        );
+        if (error) {
+          fieldErrors.maxSummaryPercent = error;
+        } else {
+          next.maxSummaryPercent = rawValue as number;
+        }
+        break;
+      }
+
+      case "maxRecentSummaries": {
+        const error = validateIntegerRange(
+          rawValue,
+          1,
+          12,
+          "Max recent episodes",
+        );
+        if (error) {
+          fieldErrors.maxRecentSummaries = error;
+        } else {
+          next.maxRecentSummaries = rawValue as number;
+        }
+        break;
+      }
+
+      case "maxActiveImages": {
+        const error = validateIntegerRange(
+          rawValue,
+          1,
+          30,
+          "Max active images",
+        );
+        if (error) {
+          fieldErrors.maxActiveImages = error;
+        } else {
+          next.maxActiveImages = rawValue as number;
+        }
+        break;
+      }
+
+      case "imageContextCharWeight": {
+        const error = validateIntegerRange(
+          rawValue,
+          0,
+          20_000,
+          "Image context weight",
+        );
+        if (error) {
+          fieldErrors.imageContextCharWeight = error;
+        } else {
+          next.imageContextCharWeight = rawValue as number;
+        }
+        break;
+      }
+
+      case "imagesEnabled": {
+        if (typeof rawValue !== "boolean") {
+          fieldErrors.imagesEnabled = "Must be true or false.";
+        } else {
+          next.imagesEnabled = rawValue;
+        }
+        break;
+      }
+
+      case "imageDetail": {
+        if (
+          typeof rawValue !== "string" ||
+          !VALID_IMAGE_DETAILS.has(rawValue as AgentImageDetail)
+        ) {
+          fieldErrors.imageDetail =
+            "Image detail must be one of: auto, low, high, original.";
+        } else {
+          next.imageDetail = rawValue as AgentImageDetail;
+        }
+        break;
+      }
+
+      case "maxImagesPerRequest": {
+        const error = validateIntegerRange(
+          rawValue,
+          1,
+          20,
+          "Max images per request",
+        );
+        if (error) {
+          fieldErrors.maxImagesPerRequest = error;
+        } else {
+          next.maxImagesPerRequest = rawValue as number;
+        }
+        break;
+      }
+
+      case "maxImageBytes": {
+        const error = validateIntegerRange(
+          rawValue,
+          262_144,
+          20_971_520,
+          "Max single image size",
+        );
+        if (error) {
+          fieldErrors.maxImageBytes = error;
+        } else {
+          next.maxImageBytes = rawValue as number;
+        }
+        break;
+      }
+
+      case "maxTotalImageBytesPerRequest": {
+        const error = validateIntegerRange(
+          rawValue,
+          262_144,
+          52_428_800,
+          "Max total image payload",
+        );
+        if (error) {
+          fieldErrors.maxTotalImageBytesPerRequest = error;
+        } else {
+          next.maxTotalImageBytesPerRequest = rawValue as number;
+        }
+        break;
+      }
+
+      case "maxPhotoDimension": {
+        const error = validateIntegerRange(
+          rawValue,
+          320,
+          4_096,
+          "Max photo dimension",
+        );
+        if (error) {
+          fieldErrors.maxPhotoDimension = error;
+        } else {
+          next.maxPhotoDimension = rawValue as number;
+        }
+        break;
+      }
+
+      case "mediaGroupDebounceMs": {
+        const error = validateIntegerRange(
+          rawValue,
+          100,
+          5_000,
+          "Album debounce delay",
+        );
+        if (error) {
+          fieldErrors.mediaGroupDebounceMs = error;
+        } else {
+          next.mediaGroupDebounceMs = rawValue as number;
+        }
+        break;
+      }
+
+      case "mediaGroupMaxWaitMs": {
+        const error = validateIntegerRange(
+          rawValue,
+          500,
+          15_000,
+          "Album max wait time",
+        );
+        if (error) {
+          fieldErrors.mediaGroupMaxWaitMs = error;
+        } else {
+          next.mediaGroupMaxWaitMs = rawValue as number;
+        }
+        break;
+      }
+    }
+  }
+
+  // Cross-field invariants
+  if (
+    !fieldErrors.retainContextPercent &&
+    !fieldErrors.maxSummaryPercent &&
+    next.retainContextPercent + next.maxSummaryPercent > 90
+  ) {
+    fieldErrors.maxSummaryPercent =
+      "Retention % + Summary % must not exceed 90% to leave headroom before compaction.";
+  }
+
+  if (
+    !fieldErrors.maxImageBytes &&
+    !fieldErrors.maxTotalImageBytesPerRequest &&
+    next.maxTotalImageBytesPerRequest < next.maxImageBytes
+  ) {
+    fieldErrors.maxTotalImageBytesPerRequest =
+      "Total image payload limit must be at least the single image limit.";
+  }
+
+  if (
+    !fieldErrors.mediaGroupDebounceMs &&
+    !fieldErrors.mediaGroupMaxWaitMs &&
+    next.mediaGroupMaxWaitMs < next.mediaGroupDebounceMs
+  ) {
+    fieldErrors.mediaGroupMaxWaitMs =
+      "Max album wait time must be at least the debounce delay.";
+  }
+
+  return { next, fieldErrors };
+}
+
+export function resolveThreadStoreBudgets(
+  settings: Pick<
+    RuntimeSettings,
+    | "maxContextChars"
+    | "retainContextPercent"
+    | "maxSummaryPercent"
+    | "maxRecentSummaries"
+    | "maxActiveImages"
+    | "imageContextCharWeight"
+  >,
+): ChatThreadStoreOptions {
+  const retainContextChars = Math.floor(
+    (settings.maxContextChars * settings.retainContextPercent) / 100,
+  );
+  const maxSummaryChars =
+    settings.maxSummaryPercent === 0
+      ? 0
+      : Math.floor(
+          (settings.maxContextChars * settings.maxSummaryPercent) / 100,
+        );
+
+  return {
+    maxContextChars: settings.maxContextChars,
+    retainContextChars,
+    maxSummaryChars,
+    maxRecentSummaries: settings.maxRecentSummaries,
+    maxActiveImages: settings.maxActiveImages,
+    imageContextCharWeight: settings.imageContextCharWeight,
+  };
+}
+
+export class RuntimeSettingsStore {
+  private readonly db: Database;
+  private readonly defaults: RuntimeSettings;
+  private current: RuntimeSettings;
+  private overriddenKeys = new Set<RuntimeSettingKey>();
+
+  private readonly selectAllStmt: Statement<SettingRow, []>;
+  private readonly upsertStmt: Statement<never, [string, string, number]>;
+  private readonly deleteStmt: Statement<never, [string]>;
+  private readonly deleteAllStmt: Statement<never, []>;
+
+  constructor(db: Database, defaultsInput: RuntimeSettingsDefaultsInput = {}) {
+    this.db = db;
+    this.defaults = buildDefaults(defaultsInput);
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS bot_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    this.selectAllStmt = this.db.prepare(
+      "SELECT key, value_json FROM bot_settings",
+    );
+    this.upsertStmt = this.db.prepare(`
+      INSERT INTO bot_settings (key, value_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value_json = excluded.value_json,
+        updated_at = excluded.updated_at
+    `);
+    this.deleteStmt = this.db.prepare("DELETE FROM bot_settings WHERE key = ?");
+    this.deleteAllStmt = this.db.prepare("DELETE FROM bot_settings");
+
+    this.current = cloneSettings(this.defaults);
+    this.reloadFromDb();
+  }
+
+  private reloadFromDb(): void {
+    const rows = this.selectAllStmt.all();
+    const rawPatch: Record<string, unknown> = {};
+    for (const row of rows) {
+      if (!SETTING_KEY_SET.has(row.key)) {
+        continue;
+      }
+      try {
+        rawPatch[row.key] = JSON.parse(row.value_json);
+      } catch {
+        // Ignore corrupted JSON rows safely and fall back to default.
+      }
+    }
+
+    const { next, fieldErrors } = validateRuntimeSettingsPatch(
+      this.defaults,
+      rawPatch,
+    );
+
+    if (Object.keys(fieldErrors).length === 0) {
+      this.current = next;
+    } else {
+      // Apply valid keys individually so a single stale override cannot break boot.
+      let merged = cloneSettings(this.defaults);
+      for (const [key, value] of Object.entries(rawPatch)) {
+        if (fieldErrors[key]) {
+          continue;
+        }
+        const single = validateRuntimeSettingsPatch(merged, { [key]: value });
+        if (Object.keys(single.fieldErrors).length === 0) {
+          merged = single.next;
+        }
+      }
+      this.current = merged;
+    }
+
+    this.recomputeOverriddenKeys();
+  }
+
+  private recomputeOverriddenKeys(): void {
+    const nextOverrides = new Set<RuntimeSettingKey>();
+    for (const key of SETTING_KEYS) {
+      if (!valuesEqual(this.current[key], this.defaults[key])) {
+        nextOverrides.add(key);
+      }
+    }
+    this.overriddenKeys = nextOverrides;
+  }
+
+  get(): RuntimeSettings {
+    return this.current;
+  }
+
+  getDefaults(): RuntimeSettings {
+    return cloneSettings(this.defaults);
+  }
+
+  getSnapshot(): RuntimeSettingsSnapshot {
+    return {
+      settings: cloneSettings(this.current),
+      defaults: cloneSettings(this.defaults),
+      overriddenKeys: [...this.overriddenKeys],
+    };
+  }
+
+  update(patch: unknown): RuntimeSettingsSnapshot {
+    const { next, fieldErrors } = validateRuntimeSettingsPatch(
+      this.current,
+      patch,
+    );
+    if (Object.keys(fieldErrors).length > 0) {
+      throw new SettingsValidationError(
+        "Invalid settings values.",
+        fieldErrors,
+      );
+    }
+
+    const now = Date.now();
+    this.db.transaction(() => {
+      for (const key of SETTING_KEYS) {
+        const nextVal = next[key];
+        const defaultVal = this.defaults[key];
+        if (valuesEqual(nextVal, defaultVal)) {
+          this.deleteStmt.run(key);
+        } else {
+          this.upsertStmt.run(key, JSON.stringify(nextVal), now);
+        }
+      }
+    })();
+
+    this.current = next;
+    this.recomputeOverriddenKeys();
+    return this.getSnapshot();
+  }
+
+  reset(keys?: readonly string[]): RuntimeSettingsSnapshot {
+    if (keys === undefined || keys.length === 0) {
+      this.db.transaction(() => {
+        this.deleteAllStmt.run();
+      })();
+      this.current = cloneSettings(this.defaults);
+      this.overriddenKeys.clear();
+      return this.getSnapshot();
+    }
+
+    const patch: Record<string, unknown> = {};
+    for (const key of keys) {
+      if (!SETTING_KEY_SET.has(key)) {
+        throw new SettingsValidationError(`Unknown setting key "${key}".`, {
+          [key]: `Unknown setting key "${key}".`,
+        });
+      }
+      const typedKey = key as RuntimeSettingKey;
+      const defaultVal = this.defaults[typedKey];
+      patch[typedKey] = Array.isArray(defaultVal)
+        ? [...defaultVal]
+        : defaultVal;
+    }
+
+    return this.update(patch);
+  }
+}

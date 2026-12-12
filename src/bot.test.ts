@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { Bot } from "grammy";
 import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
+import { RuntimeSettingsStore } from "./admin/settings-store.ts";
 import type {
   Agent,
   AgentReplyRequest,
@@ -1792,6 +1793,191 @@ describe("createBot", () => {
           },
         ]);
       }
+    } finally {
+      store.close();
+    }
+  });
+
+  test("serves owner-only private /admin web_app button, configures owner menu, and ignores non-owners", async () => {
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          return "unused";
+        },
+      },
+      {
+        botOptions: {
+          admin: {
+            ownerId: 555,
+            webAppUrl: "https://admin.example.com",
+          },
+        },
+      },
+    );
+
+    try {
+      // Non-owner private /admin is silently ignored
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          chatId: 999,
+          chatType: "private",
+          from: { id: 999, first_name: "Stranger" },
+          text: "/admin",
+        }),
+      );
+      expect(calls).toHaveLength(0);
+
+      // Owner private /admin sends web_app button and sets owner menu + command
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          chatId: 555,
+          chatType: "private",
+          from: { id: 555, first_name: "Owner" },
+          text: "/admin",
+        }),
+      );
+
+      const menuCall = calls.find((c) => c.method === "setChatMenuButton");
+      expect(menuCall?.payload).toEqual({
+        chat_id: 555,
+        menu_button: {
+          type: "web_app",
+          text: "Admin",
+          web_app: { url: "https://admin.example.com" },
+        },
+      });
+
+      const sendCall = calls.find((c) => c.method === "sendMessage");
+      expect(sendCall?.payload.chat_id).toBe(555);
+      expect(sendCall?.payload.reply_markup).toEqual({
+        inline_keyboard: [
+          [
+            {
+              text: "Open Admin Panel",
+              web_app: { url: "https://admin.example.com" },
+            },
+          ],
+        ],
+      });
+
+      // Private /admin never pollutes group thread store
+      expect(store.listThreads()).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("applies live repliesEnabled, allowedChatIds, and imagesEnabled settings without restart", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    const calls: Array<{ method: string; payload: Record<string, unknown> }> =
+      [];
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "live reply";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        async downloadImage(att) {
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 100,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+
+    bot.api.config.use(async (_prev, method, payload) => {
+      calls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "sendMessage") {
+        return {
+          ok: true,
+          result: {
+            message_id: 500 + calls.length,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            text: String((payload as { text?: string }).text ?? ""),
+          },
+        } as Awaited<ReturnType<typeof _prev>>;
+      }
+      return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+    });
+
+    try {
+      // 1. Pause replies: passive message stored, mention does not call agent
+      settingsStore.update({ repliesEnabled: false });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          chatId: -1001,
+          text: "@vesper_agent_bot hello while paused",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(requests).toHaveLength(0);
+      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(1);
+
+      // 2. Restrict allowedChatIds to [-1001] and re-enable replies
+      settingsStore.update({
+        repliesEnabled: true,
+        allowedChatIds: [-1001],
+        imagesEnabled: false,
+      });
+
+      // Unlisted group -2002 is silently ignored (neither stored nor replied to)
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          chatId: -2002,
+          text: "@vesper_agent_bot blocked group",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(requests).toHaveLength(0);
+      expect(store.getPromptSnapshot("-2002").messages).toHaveLength(0);
+
+      // Allowed group -1001 with photo & imagesEnabled=false sends text-only content
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 3,
+          date: 1_700_000_003,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "p-disabled",
+              file_unique_id: "u-disabled",
+              width: 400,
+              height: 300,
+            },
+          ],
+          caption: "@vesper_agent_bot check this",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      expect(requests).toHaveLength(1);
+      expect(typeof requests[0]!.messages[0]!.content).toBe("string");
+      expect(store.listThreads()[0]?.chatTitle).toBe("Allowed Group");
     } finally {
       store.close();
     }

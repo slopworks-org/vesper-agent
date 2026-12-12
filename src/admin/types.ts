@@ -1,0 +1,81 @@
+import type { CompactThreadResult } from "../compaction.ts";
+import type {
+  StoreStats,
+  ThreadDetail,
+  ThreadSummary,
+} from "../thread-store.ts";
+import type { RuntimeSettingKey, RuntimeSettings } from "./settings-store.ts";
+
+export interface AdminBotInfo {
+  id: number | null;
+  username: string | null;
+  firstName: string | null;
+  canJoinGroups: boolean | null;
+  canReadAllGroupMessages: boolean | null;
+}
+
+export interface AdminStatus {
+  appVersion: string;
+  bunVersion: string;
+  startedAt: number;
+  uptimeSeconds: number;
+  ownerId: number;
+  webAppUrl: string;
+  databasePath: string;
+  dbSizeBytes: number | null;
+  bot: AdminBotInfo;
+  stats: StoreStats;
+}
+
+export interface AdminThreadSummary extends ThreadSummary {
+  isAllowed: boolean;
+}
+
+export interface AdminThreadDetail extends ThreadDetail {
+  isAllowed: boolean;
+}
+
+export interface AdminStateResponse {
+  status: AdminStatus;
+  settings: RuntimeSettings;
+  defaults: RuntimeSettings;
+  overriddenKeys: RuntimeSettingKey[];
+  coreInstructions: string;
+  threads: AdminThreadSummary[];
+}
+
+export interface AdminSettingsResponse {
+  settings: RuntimeSettings;
+  defaults: RuntimeSettings;
+  overriddenKeys: RuntimeSettingKey[];
+}
+
+export interface AdminThreadsResponse {
+  threads: AdminThreadSummary[];
+}
+
+export interface AdminThreadDetailResponse {
+  thread: AdminThreadDetail;
+}
+
+export interface AdminCompactThreadResponse {
+  result: CompactThreadResult;
+  thread: AdminThreadDetail | null;
+}
+
+export interface AdminClearThreadResponse {
+  cleared: boolean;
+  epoch: number;
+  thread: AdminThreadDetail | null;
+}
+
+export interface AdminReapplyGroupSettingsResponse {
+  updated: boolean;
+  bot: AdminBotInfo;
+}
+
+export interface AdminErrorResponse {
+  error: string;
+  code?: string | undefined;
+  fieldErrors?: Record<string, string> | undefined;
+}

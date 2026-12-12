@@ -5,7 +5,11 @@ import type {
   Sticker,
   Video,
 } from "grammy/types";
-import type { AgentContentPart, AgentMessage } from "./agent.ts";
+import type {
+  AgentContentPart,
+  AgentImageDetail,
+  AgentMessage,
+} from "./agent.ts";
 import type {
   AppendChatAttachmentInput,
   ImageAttachmentKind,
@@ -90,7 +94,7 @@ export interface TelegramImageDownloaderOptions {
   token: string;
   apiRoot?: string | undefined;
   fetchImpl?: FetchLike | undefined;
-  maxImageBytes?: number | undefined;
+  maxImageBytes?: number | (() => number) | undefined;
   timeoutMs?: number | undefined;
   cacheMaxEntries?: number | undefined;
   cacheMaxBytes?: number | undefined;
@@ -117,6 +121,8 @@ export interface ResolvePromptMessagesOptions {
   pinnedTelegramMessageId?: number | undefined;
   maxImagesPerRequest?: number | undefined;
   maxTotalImageBytesPerRequest?: number | undefined;
+  imagesEnabled?: boolean | undefined;
+  imageDetail?: AgentImageDetail | undefined;
 }
 
 interface CachedImageEntry {
@@ -550,7 +556,10 @@ export function createTelegramImageDownloader(
     "",
   );
   const fetchImpl = options.fetchImpl ?? fetch;
-  const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
+  const getMaxImageBytes = (): number =>
+    typeof options.maxImageBytes === "function"
+      ? options.maxImageBytes()
+      : (options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES);
   const timeoutMs = options.timeoutMs ?? DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS;
   const cacheMaxEntries =
     options.cacheMaxEntries ?? DEFAULT_IMAGE_CACHE_MAX_ENTRIES;
@@ -622,6 +631,8 @@ export function createTelegramImageDownloader(
     if (!filePath) {
       return { ok: false, reason: "missing file path" };
     }
+
+    const maxImageBytes = getMaxImageBytes();
 
     if (fileSize !== undefined && fileSize > maxImageBytes) {
       return { ok: false, reason: "file too large" };
@@ -709,8 +720,9 @@ export function createTelegramImageDownloader(
   };
 
   return async (attachment) => {
+    const maxImageBytes = getMaxImageBytes();
     const cached = getCached(attachment.fileUniqueId);
-    if (cached) {
+    if (cached && cached.byteLength <= maxImageBytes) {
       return { ok: true, ...cached };
     }
 
@@ -750,11 +762,19 @@ export async function resolvePromptMessagesForAgent(
   messages: readonly PromptMessage[],
   options: ResolvePromptMessagesOptions,
 ): Promise<AgentMessage[]> {
+  if (options.imagesEnabled === false) {
+    return messages.map((message) => ({
+      role: message.role,
+      content: message.content,
+    }));
+  }
+
   const maxImages =
     options.maxImagesPerRequest ?? DEFAULT_MAX_IMAGES_PER_REQUEST;
   const maxTotalBytes =
     options.maxTotalImageBytesPerRequest ??
     DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST;
+  const imageDetail: AgentImageDetail = options.imageDetail ?? "auto";
 
   const allImages: ImagePartRef[] = [];
   for (const [msgIndex, message] of messages.entries()) {
@@ -876,7 +896,7 @@ export async function resolvePromptMessagesForAgent(
         parts.push({
           type: "image",
           imageUrl: outcome.dataUrl,
-          detail: "auto",
+          detail: imageDetail,
         });
       } else {
         appendMergedTextPart(parts, outcome?.placeholder ?? "[image omitted]");

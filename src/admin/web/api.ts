@@ -1,0 +1,134 @@
+import type { RuntimeSettings } from "../settings-store.ts";
+import type {
+  AdminClearThreadResponse,
+  AdminCompactThreadResponse,
+  AdminErrorResponse,
+  AdminReapplyGroupSettingsResponse,
+  AdminSettingsResponse,
+  AdminStateResponse,
+  AdminThreadDetailResponse,
+  AdminThreadsResponse,
+} from "../types.ts";
+import { getTelegramInitData } from "./tg.ts";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+  readonly fieldErrors: Record<string, string> | undefined;
+
+  constructor(
+    status: number,
+    message: string,
+    code?: string,
+    fieldErrors?: Record<string, string>,
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  init: { method?: string; body?: unknown } = {},
+): Promise<T> {
+  const initData = getTelegramInitData();
+  if (!initData) {
+    throw new ApiError(
+      401,
+      "This admin panel must be launched from the Vesper Agent bot inside Telegram.",
+      "missing_init_data",
+    );
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `tma ${initData}`,
+  };
+  const requestInit: RequestInit = {
+    method: init.method ?? "GET",
+    headers,
+  };
+  if (init.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    requestInit.body = JSON.stringify(init.body);
+  }
+
+  const response = await fetch(path, requestInit);
+
+  let parsed: unknown = null;
+  try {
+    parsed = await response.json();
+  } catch {
+    // Non-JSON error body
+  }
+
+  if (!response.ok) {
+    const errBody =
+      typeof parsed === "object" && parsed !== null
+        ? (parsed as Partial<AdminErrorResponse>)
+        : {};
+    throw new ApiError(
+      response.status,
+      errBody.error ?? `Request failed with status ${response.status}.`,
+      errBody.code,
+      errBody.fieldErrors,
+    );
+  }
+
+  return parsed as T;
+}
+
+export const adminApi = {
+  getState(): Promise<AdminStateResponse> {
+    return requestJson<AdminStateResponse>("./api/state");
+  },
+
+  updateSettings(
+    patch: Partial<RuntimeSettings>,
+  ): Promise<AdminSettingsResponse> {
+    return requestJson<AdminSettingsResponse>("./api/settings", {
+      method: "PATCH",
+      body: patch,
+    });
+  },
+
+  resetSettings(keys?: readonly string[]): Promise<AdminSettingsResponse> {
+    return requestJson<AdminSettingsResponse>("./api/settings/reset", {
+      method: "POST",
+      body: keys ? { keys } : {},
+    });
+  },
+
+  listThreads(): Promise<AdminThreadsResponse> {
+    return requestJson<AdminThreadsResponse>("./api/threads");
+  },
+
+  getThreadDetail(threadKey: string): Promise<AdminThreadDetailResponse> {
+    return requestJson<AdminThreadDetailResponse>(
+      `./api/threads/${encodeURIComponent(threadKey)}`,
+    );
+  },
+
+  compactThread(threadKey: string): Promise<AdminCompactThreadResponse> {
+    return requestJson<AdminCompactThreadResponse>(
+      `./api/threads/${encodeURIComponent(threadKey)}/compact`,
+      { method: "POST" },
+    );
+  },
+
+  clearThread(threadKey: string): Promise<AdminClearThreadResponse> {
+    return requestJson<AdminClearThreadResponse>(
+      `./api/threads/${encodeURIComponent(threadKey)}/clear`,
+      { method: "POST" },
+    );
+  },
+
+  reapplyGroupSettings(): Promise<AdminReapplyGroupSettingsResponse> {
+    return requestJson<AdminReapplyGroupSettingsResponse>(
+      "./api/bot/reapply-group-settings",
+      { method: "POST" },
+    );
+  },
+};

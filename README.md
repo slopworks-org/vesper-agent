@@ -42,6 +42,21 @@ Optional environment variables:
 - `DATABASE_PATH` — SQLite file path (default `./data/vesper.sqlite`)
 - `MAX_CONTEXT_CHARS` — prompt character budget before compaction triggers (default `120000`)
 
+### Telegram Mini App Admin Panel (Optional)
+
+You can enable an owner-only web admin panel that opens inside Telegram's built-in Mini App browser:
+
+- `ADMIN_OWNER_ID` — Telegram numeric user ID of the sole bot owner (set once via env, immutable at runtime)
+- `ADMIN_WEBAPP_URL` — public `https://` URL pointing to the admin server (via reverse proxy, Cloudflare Tunnel, Tailscale Funnel, etc.)
+- `ADMIN_HOST` — local bind address (default `127.0.0.1`)
+- `ADMIN_PORT` — local HTTP port (default `8787`)
+
+Both `ADMIN_OWNER_ID` and `ADMIN_WEBAPP_URL` must be set together to enable the panel. When enabled:
+
+- The owner can open the panel from a private chat with the bot via `/admin` (or `/start`) or the owner-scoped **Admin** chat menu button.
+- Every API request verifies Telegram's signed `initData` (HMAC-SHA256 with `TELEGRAM_BOT_TOKEN`) and strictly restricts access to `ADMIN_OWNER_ID`.
+- Runtime overrides (model, compaction model, custom instructions, reply pause switch, group allowlist, context/compaction budgets, media & album limits) are stored in SQLite (`bot_settings`) and take effect immediately without restarting the bot.
+
 3. Start the bot:
 
 ```bash
