@@ -152,6 +152,34 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
   const mainButtonHandlers = new Set();
   const backButtonHandlers = new Set();
   let demoMainBtnEl = null;
+  let demoBackBarEl = null;
+
+  const syncDemoBackBar = (visible) => {
+    if (!visible) {
+      if (demoBackBarEl) {
+        demoBackBarEl.remove();
+        demoBackBarEl = null;
+      }
+      rootStyle.setProperty("--tg-content-safe-area-inset-top", "0px");
+      return;
+    }
+    if (!demoBackBarEl) {
+      demoBackBarEl = document.createElement("div");
+      demoBackBarEl.style.cssText =
+        "position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;padding:0 12px;z-index:95;background:var(--header-bg);border-bottom:0.5px solid var(--separator);";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "‹ Back";
+      btn.style.cssText =
+        "border:0;background:transparent;color:var(--accent);font:inherit;font-size:17px;font-weight:500;padding:6px 8px;cursor:pointer;";
+      btn.addEventListener("click", () => {
+        for (const fn of backButtonHandlers) fn();
+      });
+      demoBackBarEl.appendChild(btn);
+      document.body.appendChild(demoBackBarEl);
+    }
+    rootStyle.setProperty("--tg-content-safe-area-inset-top", "44px");
+  };
 
   const syncDemoMainBtn = (state) => {
     if (!state.isVisible) {
@@ -245,8 +273,8 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
       },
       BackButton: {
         isVisible: false,
-        show() { this.isVisible = true; },
-        hide() { this.isVisible = false; },
+        show() { this.isVisible = true; syncDemoBackBar(true); },
+        hide() { this.isVisible = false; syncDemoBackBar(false); },
         onClick(fn) { backButtonHandlers.add(fn); },
         offClick(fn) { backButtonHandlers.delete(fn); },
       },
