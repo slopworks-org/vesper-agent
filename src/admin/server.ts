@@ -62,6 +62,7 @@ export interface AdminServerOptions {
     | undefined;
   startedAt?: number | undefined;
   nowSec?: (() => number) | undefined;
+  demoShimScript?: (() => string) | undefined;
 }
 
 export interface AdminServerHandle {
@@ -502,12 +503,33 @@ export async function createAdminServer(
           (pathname === "/" || pathname === "/index.html")
         ) {
           const assets = await getWebAssets();
-          return new Response(assets.html, {
+          const html = options.demoShimScript
+            ? assets.html.replace(
+                '<script src="https://telegram.org/js/telegram-web-app.js"></script>',
+                '<script src="./assets/demo-shim.js"></script>',
+              )
+            : assets.html;
+          return new Response(html, {
             status: 200,
             headers: {
               "Content-Type": "text/html; charset=utf-8",
               "Content-Security-Policy": WEB_CSP,
               "Cache-Control": "no-cache",
+              ...BASE_SECURITY_HEADERS,
+            },
+          });
+        }
+
+        if (
+          options.demoShimScript &&
+          method === "GET" &&
+          pathname === "/assets/demo-shim.js"
+        ) {
+          return new Response(options.demoShimScript(), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/javascript; charset=utf-8",
+              "Cache-Control": "no-store",
               ...BASE_SECURITY_HEADERS,
             },
           });

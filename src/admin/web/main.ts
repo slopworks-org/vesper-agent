@@ -551,6 +551,38 @@ function renderCurrentScreen(
   appEl.replaceChildren(screen);
 }
 
+function applyInitialRouteFromQuery(): void {
+  const params = new URLSearchParams(window.location.search);
+  const screen = params.get("screen");
+  if (!screen || screen === "home") {
+    return;
+  }
+
+  switch (screen) {
+    case "model":
+    case "prompt":
+    case "access":
+    case "context":
+    case "media":
+    case "threads":
+    case "diagnostics":
+      navStack.push({ route: { name: screen }, scrollY: 0 });
+      return;
+    case "thread-detail": {
+      const threadKey = params.get("thread") ?? data?.threads[0]?.threadKey;
+      if (threadKey) {
+        navStack.push({ route: { name: "threads" }, scrollY: 0 });
+        navStack.push({
+          route: { name: "thread-detail", threadKey },
+          scrollY: 0,
+        });
+        void handleLoadThreadDetail(threadKey);
+      }
+      return;
+    }
+  }
+}
+
 async function boot(): Promise<void> {
   renderSkeleton();
   try {
@@ -566,6 +598,7 @@ async function boot(): Promise<void> {
       threadDetails: new Map(),
     };
     serverErrors = {};
+    applyInitialRouteFromQuery();
     renderCurrentScreen("fade");
     syncChrome();
   } catch (error) {

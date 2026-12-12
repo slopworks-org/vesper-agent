@@ -1,0 +1,65 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  DEMO_PRIMARY_THREAD_KEY,
+  type DemoAdminServerHandle,
+  startDemoAdminServer,
+} from "./demo.ts";
+
+let demoHandle: DemoAdminServerHandle | undefined;
+
+afterEach(async () => {
+  await demoHandle?.stop();
+  demoHandle = undefined;
+});
+
+describe("startDemoAdminServer", () => {
+  test("serves demo HTML with local Telegram shim and seeded realistic threads/settings", async () => {
+    demoHandle = await startDemoAdminServer({ port: 0 });
+    const baseUrl = demoHandle.server.url;
+
+    const htmlRes = await fetch(`${baseUrl}/`);
+    expect(htmlRes.status).toBe(200);
+    const html = await htmlRes.text();
+    expect(html).toContain("./assets/demo-shim.js");
+    expect(html).not.toContain("https://telegram.org/js/telegram-web-app.js");
+
+    const shimRes = await fetch(`${baseUrl}/assets/demo-shim.js`);
+    expect(shimRes.status).toBe(200);
+    const shim = await shimRes.text();
+    expect(shim).toContain("window.Telegram");
+    expect(shim).toContain("initData");
+
+    const initDataMatch = /initData:\s*"([^"]+)"/.exec(shim);
+    expect(initDataMatch).not.toBeNull();
+    const demoInitData = initDataMatch![1]!;
+
+    const stateRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as {
+      threads: Array<{ threadKey: string; isAllowed: boolean }>;
+      overriddenKeys: string[];
+    };
+    expect(state.threads.length).toBe(4);
+    expect(
+      state.threads.some((t) => t.threadKey === DEMO_PRIMARY_THREAD_KEY),
+    ).toBe(true);
+    expect(state.threads.some((t) => !t.isAllowed)).toBe(true);
+    expect(state.overriddenKeys.length).toBeGreaterThan(0);
+
+    const detailRes = await fetch(
+      `${baseUrl}/api/threads/${encodeURIComponent(DEMO_PRIMARY_THREAD_KEY)}`,
+      { headers: { Authorization: `tma ${demoInitData}` } },
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as {
+      thread: {
+        activeArchive: { content: string } | null;
+        activeEpisodes: unknown[];
+      };
+    };
+    expect(detail.thread.activeArchive).not.toBeNull();
+    expect(detail.thread.activeEpisodes.length).toBeGreaterThan(0);
+  });
+});
