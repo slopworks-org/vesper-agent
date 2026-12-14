@@ -999,7 +999,17 @@ export function createBot(
   config?: BotConfig<Context>,
   options: CreateBotOptions = {},
 ): Bot {
-  const bot = config ? new Bot(token, config) : new Bot(token);
+  // Route grammY through Bun's native fetch so HTTP_PROXY / HTTPS_PROXY /
+  // NO_PROXY apply to Telegram Bot API requests (grammY's Node shim defaults
+  // to node-fetch, which ignores proxy environment variables).
+  const botConfig: BotConfig<Context> = {
+    ...config,
+    client: {
+      fetch,
+      ...config?.client,
+    },
+  };
+  const bot = new Bot(token, botConfig);
   const { trackTask, hasActiveTasks, drainActiveTasks } = createTaskTracker();
   const downloader =
     options.downloadImage ??
