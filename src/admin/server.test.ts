@@ -395,4 +395,14 @@ describe("createAdminServer", () => {
     });
     expect(subApiRes.status).toBe(200);
   });
+
+  test("reports 503 on /health when the SQLite store is closed", async () => {
+    const { handle, store } = await startTestAdminServer();
+    store.close();
+    activeStore = undefined;
+
+    const healthRes = await fetch(`${handle.url}/health`);
+    expect(healthRes.status).toBe(503);
+    expect(await healthRes.json()).toEqual({ ok: false });
+  });
 });

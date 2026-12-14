@@ -6,6 +6,7 @@ import { isChatAllowed } from "../access-control.ts";
 import { type Agent, getCoreSystemInstructions } from "../agent.ts";
 import type { ThreadLockRunner } from "../bot.ts";
 import { compactThreadIfNeeded } from "../compaction.ts";
+import { type Logger, serializeError } from "../log.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
 import {
@@ -63,6 +64,8 @@ export interface AdminServerOptions {
     | undefined;
   startedAt?: number | undefined;
   nowSec?: (() => number) | undefined;
+  checkHealth?: (() => boolean) | undefined;
+  logger?: Logger | undefined;
   demoShimScript?: (() => string) | undefined;
 }
 
@@ -486,7 +489,10 @@ export async function createAdminServer(
         }
 
         if (method === "GET" && pathname === "/health") {
-          return jsonResponse({ ok: true });
+          const ok = options.checkHealth
+            ? options.checkHealth()
+            : options.store.ping();
+          return jsonResponse({ ok }, ok ? 200 : 503);
         }
 
         if (pathname.startsWith("/api/")) {
@@ -556,7 +562,11 @@ export async function createAdminServer(
 
         return errorResponse(404, "Not found.");
       } catch (error) {
-        console.error("Unhandled admin server error:", error);
+        if (options.logger) {
+          options.logger.error("admin_server_error", serializeError(error));
+        } else {
+          console.error("Unhandled admin server error:", error);
+        }
         return errorResponse(500, "Internal server error.");
       }
     },

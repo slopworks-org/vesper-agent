@@ -7,6 +7,7 @@ import {
 import type { RuntimeSettingsStore } from "./admin/settings-store.ts";
 import type { Agent, AgentImageDetail } from "./agent.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
+import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
 import {
   createTelegramImageDownloader,
@@ -44,6 +45,7 @@ export interface CreateBotOptions {
   settingsStore?: RuntimeSettingsStore | undefined;
   admin?: BotAdminOptions | undefined;
   withThreadLock?: ThreadLockRunner | undefined;
+  logger?: Logger | undefined;
 }
 
 interface BufferedMediaGroupItem {
@@ -467,13 +469,27 @@ async function generateAndSendReply(
   try {
     await ctx.replyWithChatAction("typing");
   } catch (error) {
-    console.warn("Failed to send typing chat action:", error);
+    if (runtime.options.logger) {
+      runtime.options.logger.warn("typing_action_failed", {
+        threadKey,
+        ...serializeError(error),
+      });
+    } else {
+      console.warn("Failed to send typing chat action:", error);
+    }
   }
 
   try {
     await compactThreadIfNeeded(runtime.store, runtime.agent, threadKey);
   } catch (error) {
-    console.warn("Failed to compact thread context:", error);
+    if (runtime.options.logger) {
+      runtime.options.logger.warn("compaction_failed", {
+        threadKey,
+        ...serializeError(error),
+      });
+    } else {
+      console.warn("Failed to compact thread context:", error);
+    }
   }
 
   // Re-attach the replied-to image if compaction evicted the referenced event from the active window.
@@ -517,7 +533,14 @@ async function generateAndSendReply(
       botUsername: ctx.me.username,
     });
   } catch (error) {
-    console.error("Failed to generate agent response:", error);
+    if (runtime.options.logger) {
+      runtime.options.logger.error("agent_reply_failed", {
+        threadKey,
+        ...serializeError(error),
+      });
+    } else {
+      console.error("Failed to generate agent response:", error);
+    }
     await ctx.reply(ERROR_MESSAGE, replyOptions);
     return;
   }
@@ -997,7 +1020,14 @@ export function createBot(
       ? () => options.settingsStore!.get().mediaGroupMaxWaitMs
       : options.mediaGroupMaxWaitMs,
     onError: (key, error) => {
-      console.error(`Failed to process media group ${key}:`, error);
+      if (options.logger) {
+        options.logger.error("media_group_failed", {
+          mediaGroupKey: key,
+          ...serializeError(error),
+        });
+      } else {
+        console.error(`Failed to process media group ${key}:`, error);
+      }
     },
     onFlush: async (_key, items) => {
       await flushMediaGroup(runtime, items);
@@ -1050,7 +1080,11 @@ export function createBot(
   );
 
   bot.catch((error) => {
-    console.error("Unhandled bot error:", error.error);
+    if (options.logger) {
+      options.logger.error("unhandled_bot_error", serializeError(error.error));
+    } else {
+      console.error("Unhandled bot error:", error.error);
+    }
   });
 
   const drainPendingWork = async (): Promise<void> => {

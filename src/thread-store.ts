@@ -483,6 +483,7 @@ export class ChatThreadStore {
     this.db = new Database(databasePath);
     this.db.run("PRAGMA journal_mode = WAL;");
     this.db.run("PRAGMA synchronous = NORMAL;");
+    this.db.run("PRAGMA busy_timeout = 5000;");
 
     this.db.run(`
       CREATE TABLE IF NOT EXISTS chat_threads (
@@ -1221,6 +1222,15 @@ export class ChatThreadStore {
 
       return { committed: true, epoch: nextEpoch };
     })();
+  }
+
+  ping(): boolean {
+    try {
+      const row = this.db.query<{ ok: number }, []>("SELECT 1 AS ok").get();
+      return row?.ok === 1;
+    } catch {
+      return false;
+    }
   }
 
   close(): void {

@@ -40,8 +40,11 @@ Optional environment variables:
 
 - `OPENROUTER_MODEL` — override the default model (`deepseek/deepseek-v4.1-flash`)
 - `OPENROUTER_COMPACTION_MODEL` — override the model used for semantic compaction summaries (defaults to `OPENROUTER_MODEL`)
-- `DATABASE_PATH` — SQLite file path (default `./data/vesper.sqlite`)
+- `DATABASE_PATH` — SQLite file path (default `./data/vesper.sqlite`, `/data/vesper.sqlite` in Docker)
 - `MAX_CONTEXT_CHARS` — prompt character budget before compaction triggers (default `120000`)
+- `LOG_FORMAT` — `json` or `pretty` (defaults to `json` when `NODE_ENV=production`, `pretty` otherwise)
+- `ADMIN_HOST` / `HOST` — HTTP bind address for `/health` and the optional admin panel (default `127.0.0.1`, `0.0.0.0` in Docker)
+- `ADMIN_PORT` / `PORT` — HTTP port (default `8787`)
 
 ### Telegram Mini App Admin Panel (Optional)
 
@@ -64,11 +67,61 @@ Both `ADMIN_OWNER_ID` and `ADMIN_WEBAPP_URL` must be set together to enable the 
 bun run dev
 ```
 
+## Production Deployment
+
+### Container & CD Pipeline
+
+Every push to `main` runs the full `bun run check` gate and publishes a `linux/amd64` container image to GitHub Container Registry:
+
+- `ghcr.io/slopworks-org/vesper-agent:latest`
+- `ghcr.io/slopworks-org/vesper-agent:sha-<full-sha>` and `:<short-sha>`
+
+Run with Docker Compose (using the published image or a local build) and a persistent SQLite volume at `/data`:
+
+```bash
+cp .env.example .env   # set TELEGRAM_BOT_TOKEN and OPENROUTER_API_KEY
+docker compose up -d
+```
+
+To build locally instead of pulling from GHCR, run `docker compose up -d --build`.
+
+### HTTPS Exposure for the Admin Mini App
+
+Telegram Mini Apps require a public `https://` origin. `docker-compose.yml` binds the HTTP server to `127.0.0.1:${ADMIN_PORT:-8787}` on the host so an external reverse proxy (Caddy, Nginx, Traefik, Cloudflare Tunnel, or Tailscale Funnel) terminates TLS and forwards traffic to the container:
+
+- Set `ADMIN_OWNER_ID` and `ADMIN_WEBAPP_URL` (for example `https://vesper.example.com` or `https://bot.example.com/vesper`) in `.env`.
+- Forward requests to `http://127.0.0.1:8787` (or to container port `8787` on a shared Docker network). Subpath URLs in `ADMIN_WEBAPP_URL` are handled natively with canonical trailing-slash redirects.
+- Keep `/health` available to your orchestrator/proxy liveness checks; all `/api/*` routes remain gated by HMAC-verified Telegram `initData` restricted to `ADMIN_OWNER_ID`.
+
+### Operations
+
+- **Health checks:** `GET /health` is always enabled (even without the admin panel) and verifies SQLite connectivity. It returns `200 {"ok":true}` while healthy and `503 {"ok":false}` during shutdown or if the database is unavailable. The `Dockerfile` includes a built-in `HEALTHCHECK` against this endpoint.
+- **Structured logging:** Set `LOG_FORMAT=json` (default in Docker via `NODE_ENV=production`) for JSON-line logs on stdout (`info`/`debug`) and stderr (`warn`/`error`), or `LOG_FORMAT=pretty` for local development. Startup logs include the built `GIT_COMMIT` when available.
+- **Graceful shutdown:** On `SIGINT` or `SIGTERM`, `/health` flips to `503`, polling stops, buffered media albums and in-flight thread tasks drain, the HTTP server stops, and SQLite closes cleanly. `docker-compose.yml` sets `stop_grace_period: 30s` and `restart: unless-stopped`.
+- **Online SQLite backups:** Because the database runs in `WAL` mode, avoid raw file copies while live. Run the built-in backup command, which uses SQLite `VACUUM INTO` and verifies the snapshot with `PRAGMA integrity_check`:
+
+  ```bash
+  docker compose exec vesper-agent bun run db:backup
+  # or specify a target path:
+  docker compose exec vesper-agent bun run db:backup /data/backups/vesper-manual.sqlite
+  ```
+
+  To restore, stop the container, replace `/data/vesper.sqlite` (removing any stale `-wal`/`-shm` sidecars), and start the container again. Schedule periodic backups with host `cron` or a systemd timer and retain backups off-host.
+
+### Long Polling vs. Webhook Mode
+
+Production deployments use **long polling** (`drop_pending_updates: false`):
+
+- `vesper-agent` is a single-instance service backed by embedded SQLite, so horizontal multi-replica webhook fan-out does not apply.
+- Long polling requires no public inbound port for Telegram updates (only the optional admin Mini App needs HTTPS ingress), works behind NAT/homelab setups, reconnects automatically via grammY, and avoids dropping updates during reverse-proxy restarts or TLS renewals.
+- Keeping `drop_pending_updates: false` ensures group messages sent during brief container redeploys are still captured into thread history.
+
 ## Scripts
 
 - `bun run start` — run the bot
 - `bun run dev` — run the bot in watch mode
 - `bun run admin:demo` — start the admin Mini App locally with seeded demo data (supports `?theme=light|dark` and `?screen=home|model|context|threads|thread-detail|...` for UI previews and screenshots)
+- `bun run db:backup [output-path]` — create and integrity-check an online SQLite backup snapshot via `VACUUM INTO`
 - `bun run check` — run typecheck, lint, format check, unused-code check, and unit tests
 - `bun run e2e:auth` — authorize a dedicated Telegram test user and save local E2E credentials to `~/.config/vesper-agent/e2e.env`
 - `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter (if `TELEGRAM_TEST_CHAT_ID` is unset, automatically finds or creates a dedicated `Vesper E2E (@<bot_username>)` group with the bot and saves `TELEGRAM_TEST_CHAT_ID` to `~/.config/vesper-agent/e2e.env`)

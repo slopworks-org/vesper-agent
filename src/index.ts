@@ -13,6 +13,11 @@ import {
   ensureOwnerAdminMenu,
 } from "./bot.ts";
 import { loadConfig } from "./config.ts";
+import {
+  createHealthServer,
+  type HealthServerHandle,
+} from "./health-server.ts";
+import { createLogger, resolveLogFormat, serializeError } from "./log.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
 function toAdminBotInfo(botInfo?: BotFullInfo): AdminBotInfo {
@@ -27,6 +32,21 @@ function toAdminBotInfo(botInfo?: BotFullInfo): AdminBotInfo {
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  const logger = createLogger(config.logFormat);
+  const gitCommit = Bun.env.GIT_COMMIT?.trim() || undefined;
+
+  logger.info("startup", {
+    commit: gitCommit,
+    logFormat: config.logFormat,
+    databasePath: config.databasePath,
+    model: config.openRouterModel,
+    compactionModel: config.openRouterCompactionModel,
+    adminEnabled: Boolean(config.admin),
+    httpHost: config.http.host,
+    httpPort: config.http.port,
+    updateMode: "long-polling",
+  });
+
   let settingsStore: RuntimeSettingsStore | undefined;
 
   const store = new ChatThreadStore(config.databasePath, {
@@ -70,38 +90,62 @@ async function main(): Promise<void> {
         }
       : undefined,
     withThreadLock,
+    logger,
   });
 
   let latestBotInfo: BotFullInfo | undefined;
-  let adminServer: AdminServerHandle | undefined;
+  let httpServer: AdminServerHandle | HealthServerHandle | undefined;
 
   let shuttingDown = false;
   let stopPromise: Promise<void> | undefined;
-  const shutdown = (): void => {
+
+  const stopResources = (): Promise<void> => {
+    if (!stopPromise) {
+      stopPromise = (async () => {
+        try {
+          await bot.stop();
+        } catch (error) {
+          logger.error("bot_stop_failed", serializeError(error));
+        }
+        try {
+          await httpServer?.stop();
+        } catch (error) {
+          logger.error("http_server_stop_failed", serializeError(error));
+        }
+      })();
+    }
+    return stopPromise;
+  };
+
+  const shutdown = (signal: NodeJS.Signals): void => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
-    stopPromise = Promise.allSettled([
-      bot.stop(),
-      adminServer?.stop() ?? Promise.resolve(),
-    ]).then(() => {});
+    logger.info("shutdown_started", { signal });
+    void stopResources();
   };
 
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
+  const onSigint = (): void => shutdown("SIGINT");
+  const onSigterm = (): void => shutdown("SIGTERM");
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
+
+  const checkHealth = (): boolean => !shuttingDown && store.ping();
 
   try {
     const settings = await ensureGroupBotSettings(bot);
     latestBotInfo = settings.botInfo;
     if (settings.updated) {
-      console.log(
-        "Configured bot group settings via setMySettings (can_join_groups=true, can_read_all_group_messages=true). Note: existing groups joined before Privacy Mode was disabled require removing and re-adding the bot or granting it admin rights.",
-      );
+      logger.info("group_settings_updated", {
+        canJoinGroups: true,
+        canReadAllGroupMessages: true,
+        note: "Existing groups joined before Privacy Mode was disabled require removing and re-adding the bot or granting it admin rights.",
+      });
     }
 
     if (config.admin) {
-      adminServer = await createAdminServer({
+      httpServer = await createAdminServer({
         host: config.admin.host,
         port: config.admin.port,
         botToken: config.telegramBotToken,
@@ -112,6 +156,8 @@ async function main(): Promise<void> {
         settingsStore,
         agent,
         withThreadLock,
+        checkHealth,
+        logger,
         getBotInfo: () => toAdminBotInfo(latestBotInfo),
         reapplyGroupSettings: async () => {
           const result = await ensureGroupBotSettings(bot);
@@ -122,49 +168,72 @@ async function main(): Promise<void> {
           };
         },
       });
-      console.log(
-        `Admin Mini App server listening on ${adminServer.url} (public URL: ${config.admin.webAppUrl}, owner: ${config.admin.ownerId})`,
-      );
+      logger.info("http_server_listening", {
+        mode: "admin",
+        url: httpServer.url,
+        publicUrl: config.admin.webAppUrl,
+        ownerId: config.admin.ownerId,
+      });
 
       await ensureOwnerAdminMenu(bot, {
         ownerId: config.admin.ownerId,
         webAppUrl: config.admin.webAppUrl,
       });
+    } else {
+      httpServer = createHealthServer({
+        host: config.http.host,
+        port: config.http.port,
+        checkHealth,
+        logger,
+      });
+      logger.info("http_server_listening", {
+        mode: "health",
+        url: httpServer.url,
+      });
     }
 
     await bot.start({
+      drop_pending_updates: false,
       onStart: (botInfo) => {
         latestBotInfo = botInfo;
         const label = botInfo.username
           ? `@${botInfo.username}`
           : botInfo.first_name;
-        console.log(`Bot ${label} is running`);
+        logger.info("bot_started", {
+          bot: label,
+          botId: botInfo.id,
+          updateMode: "long-polling",
+        });
 
         if (!botInfo.can_read_all_group_messages) {
-          console.warn(
-            "Warning: BotFather Privacy Mode is enabled (can_read_all_group_messages=false). Passive group messages will not be delivered unless Privacy Mode is disabled or the bot is made a group admin (existing groups need remove + re-add after disabling).",
-          );
+          logger.warn("privacy_mode_enabled", {
+            canReadAllGroupMessages: false,
+            hint: "Passive group messages will not be delivered unless Privacy Mode is disabled or the bot is made a group admin (existing groups need remove + re-add after disabling).",
+          });
         }
       },
     });
   } finally {
-    if (stopPromise) {
-      await stopPromise;
-    }
-    try {
-      await adminServer?.stop();
-    } catch (error) {
-      console.error("Failed to stop admin server:", error);
-    }
-    try {
-      await bot.stop();
-    } catch (error) {
-      console.error("Failed to stop bot:", error);
-    }
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+    shuttingDown = true;
+    await stopResources();
     store.close();
+    logger.info("shutdown_complete");
   }
 }
 
 if (import.meta.main) {
-  await main();
+  try {
+    await main();
+  } catch (error) {
+    let format: "json" | "pretty" = "pretty";
+    try {
+      format = resolveLogFormat(Bun.env);
+    } catch {
+      format = Bun.env.NODE_ENV?.trim() === "production" ? "json" : "pretty";
+    }
+    createLogger(format).error("fatal", serializeError(error));
+    process.exitCode = 1;
+  }
 }
