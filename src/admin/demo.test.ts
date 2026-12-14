@@ -39,6 +39,15 @@ describe("startDemoAdminServer", () => {
     expect(stateRes.status).toBe(200);
     const state = (await stateRes.json()) as {
       threads: Array<{ threadKey: string; isAllowed: boolean }>;
+      knownUsers: Array<{
+        userId: number;
+        senderName: string | null;
+        lastSeenAt: number;
+      }>;
+      settings: {
+        allowedChatIds: number[];
+        allowedUserIds: number[];
+      };
       overriddenKeys: string[];
     };
     expect(state.threads.length).toBe(4);
@@ -46,6 +55,14 @@ describe("startDemoAdminServer", () => {
       state.threads.some((t) => t.threadKey === DEMO_PRIMARY_THREAD_KEY),
     ).toBe(true);
     expect(state.threads.some((t) => !t.isAllowed)).toBe(true);
+    expect(state.knownUsers.length).toBe(5);
+    expect(state.settings.allowedUserIds.length).toBeGreaterThan(0);
+    expect(
+      state.knownUsers.some(
+        (u) => !state.settings.allowedUserIds.includes(u.userId),
+      ),
+    ).toBe(true);
+    expect(state.overriddenKeys).toContain("allowedUserIds");
     expect(state.overriddenKeys.length).toBeGreaterThan(0);
 
     const detailRes = await fetch(

@@ -1,5 +1,6 @@
 import type { CompactThreadResult } from "../compaction.ts";
 import type {
+  KnownUserSummary,
   StoreStats,
   ThreadDetail,
   ThreadSummary,
@@ -42,6 +43,7 @@ export interface AdminStateResponse {
   overriddenKeys: RuntimeSettingKey[];
   coreInstructions: string;
   threads: AdminThreadSummary[];
+  knownUsers: KnownUserSummary[];
 }
 
 export interface AdminSettingsResponse {

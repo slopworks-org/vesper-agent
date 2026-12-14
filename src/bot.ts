@@ -1,5 +1,9 @@
 import { Bot, type BotConfig, type Context } from "grammy";
 import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
+import {
+  isAccessAllowed,
+  resolveVerifiedSenderUserId,
+} from "./access-control.ts";
 import type { RuntimeSettingsStore } from "./admin/settings-store.ts";
 import type { Agent, AgentImageDetail } from "./agent.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
@@ -102,12 +106,11 @@ function getEffectiveMediaSettings(options: CreateBotOptions): {
   };
 }
 
-function isChatAllowed(options: CreateBotOptions, chatId: number): boolean {
-  const allowed = options.settingsStore?.get().allowedChatIds;
-  if (!allowed || allowed.length === 0) {
-    return true;
-  }
-  return allowed.includes(chatId);
+function isMessageAllowed(
+  options: CreateBotOptions,
+  message: Message,
+): boolean {
+  return isAccessAllowed(options.settingsStore?.get(), message);
 }
 
 function areRepliesEnabled(options: CreateBotOptions): boolean {
@@ -628,7 +631,14 @@ async function flushMediaGroup(
   const threadKey = first.threadKey;
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
-      const total = items.length;
+      const allowedItems = items.filter((item) =>
+        isMessageAllowed(runtime.options, item.message),
+      );
+      if (allowedItems.length === 0) {
+        return;
+      }
+
+      const total = allowedItems.length;
       const seenRefKeys = new Set<string>();
       let triggerTarget:
         | {
@@ -639,7 +649,7 @@ async function flushMediaGroup(
         | undefined;
 
       const mediaSettings = getEffectiveMediaSettings(runtime.options);
-      for (const [index, item] of items.entries()) {
+      for (const [index, item] of allowedItems.entries()) {
         const mediaCues = formatMediaCues(item.media, {
           index: index + 1,
           total,
@@ -670,7 +680,7 @@ async function flushMediaGroup(
           content,
           telegramMessageId: item.message.message_id,
           replyToMessageId: item.replyToMessageId,
-          senderId: item.message.from?.id,
+          senderId: resolveVerifiedSenderUserId(item.message),
           senderName: item.senderName,
           chatTitle: getChatTitle(item.message.chat),
           createdAt: item.message.date * 1000,
@@ -755,7 +765,7 @@ async function handleIncomingMessage(
     return;
   }
 
-  if (!isChatAllowed(runtime.options, message.chat.id)) {
+  if (!isMessageAllowed(runtime.options, message)) {
     return;
   }
 
@@ -787,6 +797,9 @@ async function handleIncomingMessage(
     if (runtime.mediaGroupBuffer.wasRecentlyFlushed(groupKey)) {
       await runtime.trackTask(
         runtime.withThreadLock(threadKey, async () => {
+          if (!isMessageAllowed(runtime.options, message)) {
+            return;
+          }
           const body = composeMessageBody(formatMediaCues(media), text);
           if (!body.trim() && media.attachments.length === 0) {
             return;
@@ -804,7 +817,7 @@ async function handleIncomingMessage(
             content,
             telegramMessageId: message.message_id,
             replyToMessageId,
-            senderId: message.from?.id,
+            senderId: resolveVerifiedSenderUserId(message),
             senderName,
             chatTitle,
             createdAt: message.date * 1000,
@@ -845,6 +858,9 @@ async function handleIncomingMessage(
 
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
+      if (!isMessageAllowed(runtime.options, message)) {
+        return;
+      }
       const mediaCues = formatMediaCues(media);
       const ref = collectReferencedAttachments(
         runtime.store,
@@ -866,7 +882,7 @@ async function handleIncomingMessage(
         content,
         telegramMessageId: message.message_id,
         replyToMessageId,
-        senderId: message.from?.id,
+        senderId: resolveVerifiedSenderUserId(message),
         senderName,
         chatTitle,
         createdAt: message.date * 1000,
@@ -904,7 +920,7 @@ async function handleEditedMessage(
     return;
   }
 
-  if (!isChatAllowed(runtime.options, message.chat.id)) {
+  if (!isMessageAllowed(runtime.options, message)) {
     return;
   }
 
@@ -933,6 +949,9 @@ async function handleEditedMessage(
 
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
+      if (!isMessageAllowed(runtime.options, message)) {
+        return;
+      }
       runtime.store.appendEvent({
         threadKey,
         kind: "edit",
@@ -940,7 +959,7 @@ async function handleEditedMessage(
         content: `${senderName} (edited): ${body}`,
         telegramMessageId: message.message_id,
         replyToMessageId,
-        senderId: message.from?.id,
+        senderId: resolveVerifiedSenderUserId(message),
         senderName,
         chatTitle,
         createdAt: (message.edit_date ?? message.date) * 1000,

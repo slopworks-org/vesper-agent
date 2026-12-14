@@ -1,6 +1,7 @@
 import { Database, type Statement } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { SYNTHETIC_TELEGRAM_SENDER_IDS } from "./access-control.ts";
 
 export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
 export const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
@@ -68,6 +69,12 @@ export interface ThreadDetail extends ThreadSummary {
 export interface ClearThreadResult {
   cleared: boolean;
   epoch: number;
+}
+
+export interface KnownUserSummary {
+  userId: number;
+  senderName: string | null;
+  lastSeenAt: number;
 }
 
 export interface AppendChatAttachmentInput {
@@ -207,6 +214,12 @@ interface RecentEventRow {
   content: string;
   created_at: number;
   attachment_count: number;
+}
+
+interface KnownUserRow {
+  user_id: number;
+  sender_name: string | null;
+  last_seen_at: number;
 }
 
 interface ResolvedStoreBudgets {
@@ -451,6 +464,7 @@ export class ChatThreadStore {
     },
     []
   >;
+  private readonly selectKnownUsersStmt: Statement<KnownUserRow, number[]>;
 
   constructor(
     databasePath = DEFAULT_DATABASE_PATH,
@@ -498,6 +512,10 @@ export class ChatThreadStore {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_events_dedup_message
         ON chat_events (thread_key, telegram_message_id)
         WHERE kind = 'message' AND telegram_message_id IS NOT NULL;
+
+      CREATE INDEX IF NOT EXISTS idx_chat_events_known_users
+        ON chat_events (sender_id, created_at DESC)
+        WHERE role = 'user' AND sender_id IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS chat_event_attachments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -720,6 +738,37 @@ export class ChatThreadStore {
         (SELECT COUNT(*) FROM chat_event_attachments) AS attachment_count,
         (SELECT COUNT(*) FROM chat_compactions WHERE superseded_epoch IS NULL) AS active_compaction_count
     `);
+
+    const syntheticIds = [...SYNTHETIC_TELEGRAM_SENDER_IDS];
+    const syntheticPlaceholders = syntheticIds.map(() => "?").join(", ");
+    const syntheticFilter =
+      syntheticIds.length > 0
+        ? `AND e1.sender_id NOT IN (${syntheticPlaceholders})`
+        : "";
+
+    this.selectKnownUsersStmt = this.db.prepare(`
+      SELECT
+        e1.sender_id AS user_id,
+        (
+          SELECT e2.sender_name
+          FROM chat_events e2
+          WHERE e2.role = 'user'
+            AND e2.sender_id = e1.sender_id
+            AND e2.sender_name IS NOT NULL
+            AND TRIM(e2.sender_name) != ''
+          ORDER BY e2.created_at DESC, e2.seq DESC
+          LIMIT 1
+        ) AS sender_name,
+        MAX(e1.created_at) AS last_seen_at
+      FROM chat_events e1
+      WHERE e1.role = 'user'
+        AND e1.sender_id IS NOT NULL
+        AND e1.sender_id > 0
+        ${syntheticFilter}
+      GROUP BY e1.sender_id
+      ORDER BY last_seen_at DESC, user_id ASC
+      LIMIT ?
+    `);
   }
 
   private getCurrentBudgets(): ResolvedStoreBudgets {
@@ -815,6 +864,24 @@ export class ChatThreadStore {
         (thread) => this.buildThreadSummary(thread, budgets).summary,
       );
     })();
+  }
+
+  listKnownUsers(limit = 200): KnownUserSummary[] {
+    const safeLimit = Math.max(1, Math.floor(limit));
+    const syntheticIds = [...SYNTHETIC_TELEGRAM_SENDER_IDS];
+    const rows = this.selectKnownUsersStmt.all(...syntheticIds, safeLimit);
+    return rows
+      .filter(
+        (row) =>
+          Number.isSafeInteger(row.user_id) &&
+          row.user_id > 0 &&
+          !SYNTHETIC_TELEGRAM_SENDER_IDS.has(row.user_id),
+      )
+      .map((row) => ({
+        userId: row.user_id,
+        senderName: row.sender_name,
+        lastSeenAt: row.last_seen_at,
+      }));
   }
 
   getThreadDetail(threadKey: string, recentLimit = 30): ThreadDetail | null {

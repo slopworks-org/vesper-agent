@@ -144,7 +144,9 @@ describe("createAdminServer", () => {
     const jsRes = await fetch(`${handle.url}/assets/app.js`);
     expect(jsRes.status).toBe(200);
     expect(jsRes.headers.get("content-type")).toContain("javascript");
-    expect((await jsRes.text()).length).toBeGreaterThan(500);
+    const jsText = await jsRes.text();
+    expect(jsText.length).toBeGreaterThan(500);
+    expect(jsText).toContain("Access Control");
 
     const cssRes = await fetch(`${handle.url}/assets/app.css`);
     expect(cssRes.status).toBe(200);
@@ -170,7 +172,29 @@ describe("createAdminServer", () => {
   });
 
   test("reads state, validates & updates settings live, and resets overrides", async () => {
-    const { handle, settingsStore, ownerAuth } = await startTestAdminServer();
+    const { handle, store, settingsStore, ownerAuth } =
+      await startTestAdminServer();
+
+    store.appendEvent({
+      threadKey: "-1001",
+      kind: "message",
+      role: "user",
+      content: "Alice: Hello",
+      telegramMessageId: 1,
+      senderId: 424_242,
+      senderName: "Alice",
+      createdAt: 1_750_000_000_000,
+    });
+    store.appendEvent({
+      threadKey: "-1001",
+      kind: "message",
+      role: "user",
+      content: "Anon: Hidden",
+      telegramMessageId: 2,
+      senderId: 1_087_968_824,
+      senderName: "GroupAnonymousBot",
+      createdAt: 1_750_000_001_000,
+    });
 
     const stateRes = await fetch(`${handle.url}/api/state`, {
       headers: { Authorization: ownerAuth },
@@ -182,6 +206,14 @@ describe("createAdminServer", () => {
     expect(state.status.ownerId).toBe(OWNER_ID);
     expect(state.status.bot.username).toBe("vesper_test_bot");
     expect(state.overriddenKeys).toEqual([]);
+    expect(state.settings.allowedUserIds).toEqual([]);
+    expect(state.knownUsers).toEqual([
+      {
+        userId: 424_242,
+        senderName: "Alice",
+        lastSeenAt: 1_750_000_000_000,
+      },
+    ]);
 
     // Validation error returns 400 + fieldErrors
     const badPatch = await fetch(`${handle.url}/api/settings`, {
@@ -190,13 +222,17 @@ describe("createAdminServer", () => {
         Authorization: ownerAuth,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ maxContextChars: 100 }),
+      body: JSON.stringify({
+        maxContextChars: 100,
+        allowedUserIds: [-1001],
+      }),
     });
     expect(badPatch.status).toBe(400);
     const badPayload = (await badPatch.json()) as {
       fieldErrors?: Record<string, string>;
     };
     expect(badPayload.fieldErrors?.maxContextChars).toBeDefined();
+    expect(badPayload.fieldErrors?.allowedUserIds).toBeDefined();
 
     // Oversized body rejected with 413
     const hugePatch = await fetch(`${handle.url}/api/settings`, {
@@ -231,13 +267,32 @@ describe("createAdminServer", () => {
         model: "anthropic/claude-sonnet-4",
         repliesEnabled: false,
         allowedChatIds: [-100555],
+        allowedUserIds: [424_242, 987_654],
       }),
     });
     expect(patchRes.status).toBe(200);
     const patched = (await patchRes.json()) as AdminSettingsResponse;
     expect(patched.settings.model).toBe("anthropic/claude-sonnet-4");
     expect(patched.settings.repliesEnabled).toBe(false);
+    expect(patched.settings.allowedChatIds).toEqual([-100555]);
+    expect(patched.settings.allowedUserIds).toEqual([424_242, 987_654]);
     expect(settingsStore.get().model).toBe("anthropic/claude-sonnet-4");
+    expect(settingsStore.get().allowedUserIds).toEqual([424_242, 987_654]);
+
+    // Partial reset of allowedUserIds
+    const partialResetRes = await fetch(`${handle.url}/api/settings/reset`, {
+      method: "POST",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ keys: ["allowedUserIds"] }),
+    });
+    expect(partialResetRes.status).toBe(200);
+    const partialResetBody =
+      (await partialResetRes.json()) as AdminSettingsResponse;
+    expect(partialResetBody.settings.allowedUserIds).toEqual([]);
+    expect(partialResetBody.settings.allowedChatIds).toEqual([-100555]);
 
     // Reset all settings
     const resetRes = await fetch(`${handle.url}/api/settings/reset`, {
@@ -248,6 +303,7 @@ describe("createAdminServer", () => {
     const resetBody = (await resetRes.json()) as AdminSettingsResponse;
     expect(resetBody.overriddenKeys).toEqual([]);
     expect(settingsStore.get().repliesEnabled).toBe(true);
+    expect(settingsStore.get().allowedUserIds).toEqual([]);
   });
 
   test("inspects threads, compacts on demand, clears thread memory with epoch rotation, and reapplies group settings", async () => {

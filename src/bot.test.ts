@@ -1982,6 +1982,538 @@ describe("createBot", () => {
       store.close();
     }
   });
+
+  test("enforces combined chat + user allowlists across messages, replies, edits, and live settings updates", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    const calls: Array<{ method: string; payload: Record<string, unknown> }> =
+      [];
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "allowlist reply";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        admin: {
+          ownerId: 555,
+          webAppUrl: "https://admin.example.com",
+        },
+      },
+    );
+
+    let nextMsgId = 800;
+    bot.api.config.use(async (_prev, method, payload) => {
+      calls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "sendMessage") {
+        const p = payload as Record<string, unknown>;
+        return {
+          ok: true,
+          result: {
+            message_id: nextMsgId++,
+            date: 1_700_000_000,
+            chat: { id: p.chat_id, type: "supergroup", title: "Test Group" },
+            text: String(p.text ?? ""),
+          },
+        } as unknown as Awaited<ReturnType<typeof _prev>>;
+      }
+      return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+    });
+
+    const mentionEntity: MessageEntity = {
+      type: "mention",
+      offset: 0,
+      length: 17,
+    };
+
+    try {
+      // 1. Both lists empty: allows all chats, users, and anonymous/channel senders
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          chatId: -1001,
+          from: { id: 1087968824, first_name: "Group" },
+          senderChat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          text: "@vesper_agent_bot anon open",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(1);
+
+      // 2. Only allowedUserIds non-empty: allows listed user across any group, blocks unlisted & synthetic senders
+      settingsStore.update({
+        allowedChatIds: [],
+        allowedUserIds: [101],
+      });
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          chatId: -2002,
+          from: { id: 101, first_name: "Alice" },
+          text: "@vesper_agent_bot user-only allowed",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(2);
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          chatId: -2002,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot user-only blocked",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(2);
+
+      // 3. Both allowedChatIds & allowedUserIds non-empty (AND rule)
+      settingsStore.update({
+        allowedChatIds: [-1001],
+        allowedUserIds: [101, 777000, 136817688, 1087968824],
+      });
+
+      // Allowed user in unlisted chat -> blocked
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 4,
+          chatId: -2002,
+          from: { id: 101, first_name: "Alice" },
+          text: "@vesper_agent_bot wrong chat",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(2);
+
+      // Unlisted user in allowed chat -> blocked
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 5,
+          chatId: -1001,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot wrong user",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(2);
+
+      // Synthetic / sender_chat / missing `from` -> ALL blocked even though synthetic IDs were added
+      const syntheticUpdates: Update[] = [
+        createGroupTextUpdate({
+          updateId: 6,
+          messageId: 6,
+          chatId: -1001,
+          from: { id: 1087968824, first_name: "Group" },
+          senderChat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          text: "@vesper_agent_bot anon admin",
+          entities: [mentionEntity],
+        }),
+        createGroupTextUpdate({
+          updateId: 7,
+          messageId: 7,
+          chatId: -1001,
+          from: { id: 777000, first_name: "Telegram" },
+          senderChat: { id: -9001, type: "channel", title: "Linked Channel" },
+          text: "@vesper_agent_bot linked channel",
+          entities: [mentionEntity],
+        }),
+        createGroupTextUpdate({
+          updateId: 8,
+          messageId: 8,
+          chatId: -1001,
+          from: { id: 136817688, first_name: "Channel" },
+          senderChat: { id: -9002, type: "channel", title: "Send As Channel" },
+          text: "@vesper_agent_bot channel bot",
+          entities: [mentionEntity],
+        }),
+        {
+          update_id: 9,
+          message: {
+            message_id: 9,
+            date: 1_700_000_009,
+            chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+            text: "@vesper_agent_bot missing from",
+            entities: [mentionEntity],
+          } as unknown as NonNullable<Update["message"]>,
+        },
+      ];
+      for (const update of syntheticUpdates) {
+        await bot.handleUpdate(update);
+      }
+      expect(requests).toHaveLength(2);
+      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(2);
+      expect(store.getPromptSnapshot("-2002").messages).toHaveLength(2);
+
+      // Allowed user in allowed chat -> stored & replied
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 10,
+          messageId: 10,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "@vesper_agent_bot hello from allowed user",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(3);
+
+      // Replies: disallowed user replying to bot is blocked
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 11,
+          messageId: 11,
+          chatId: -1001,
+          from: { id: 202, first_name: "Bob" },
+          text: "follow up from disallowed user",
+          replyToMessage: {
+            message_id: 801,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+            from: {
+              id: BOT_INFO.id,
+              is_bot: true,
+              first_name: "Vesper",
+              username: "vesper_agent_bot",
+            },
+            text: "allowlist reply",
+          },
+        }),
+      );
+      expect(requests).toHaveLength(3);
+
+      // Replies: allowed user replying to bot is answered
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 12,
+          messageId: 12,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "follow up from allowed user",
+          replyToMessage: {
+            message_id: 801,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+            from: {
+              id: BOT_INFO.id,
+              is_bot: true,
+              first_name: "Vesper",
+              username: "vesper_agent_bot",
+            },
+            text: "allowlist reply",
+          },
+        }),
+      );
+      expect(requests).toHaveLength(4);
+
+      // Replies: allowed user replying to disallowed user's message with @bot is answered
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 13,
+          messageId: 13,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "@vesper_agent_bot explain Bob's question",
+          entities: [mentionEntity],
+          replyToMessage: {
+            message_id: 5,
+            date: 1_700_000_005,
+            chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+            from: { id: 202, is_bot: false, first_name: "Bob" },
+            text: "unlisted user question",
+          },
+        }),
+      );
+      expect(requests).toHaveLength(5);
+
+      // Edits: disallowed user edit blocked, allowed user edit stored
+      await bot.handleUpdate({
+        update_id: 14,
+        edited_message: {
+          message_id: 14,
+          date: 1_700_000_010,
+          edit_date: 1_700_000_011,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 202, is_bot: false, first_name: "Bob" },
+          text: "blocked edit",
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 15,
+        edited_message: {
+          message_id: 15,
+          date: 1_700_000_010,
+          edit_date: 1_700_000_012,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          text: "allowed edit",
+        },
+      });
+      const snapshotAfterEdits = store.getPromptSnapshot("-1001");
+      const allText = snapshotAfterEdits.messages
+        .map((m) => m.content)
+        .join("\n");
+      expect(allText).not.toContain("blocked edit");
+      expect(allText).toContain("Alice (edited): allowed edit");
+
+      // Private /admin and /start by ownerId (555) still work even when ownerId is NOT in allowedUserIds
+      const sendCallsBeforeAdmin = calls.filter(
+        (c) => c.method === "sendMessage",
+      ).length;
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 16,
+          messageId: 16,
+          chatId: 555,
+          chatType: "private",
+          from: { id: 555, first_name: "Owner" },
+          text: "/admin",
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 17,
+          messageId: 17,
+          chatId: 555,
+          chatType: "private",
+          from: { id: 555, first_name: "Owner" },
+          text: "/start",
+        }),
+      );
+      const sendCallsAfterAdmin = calls.filter(
+        (c) => c.method === "sendMessage",
+      );
+      expect(sendCallsAfterAdmin).toHaveLength(sendCallsBeforeAdmin + 2);
+      expect(sendCallsAfterAdmin.at(-1)?.payload.chat_id).toBe(555);
+
+      // Resetting settings restores access immediately without restart
+      settingsStore.reset();
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 18,
+          messageId: 18,
+          chatId: -2002,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot open again after reset",
+          entities: [mentionEntity],
+        }),
+      );
+      expect(requests).toHaveLength(6);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("blocks disallowed media albums on arrival and enforces live user revocation while buffered", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({
+      allowedChatIds: [-1001],
+      allowedUserIds: [101],
+      mediaGroupDebounceMs: 100,
+      mediaGroupMaxWaitMs: 500,
+    });
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "album reply";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        async downloadImage(att) {
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 100,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+
+    bot.api.config.use(async (_prev, method, payload) => {
+      if (method === "sendMessage") {
+        return {
+          ok: true,
+          result: {
+            message_id: 900,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+            text: String((payload as { text?: string }).text ?? ""),
+          },
+        } as Awaited<ReturnType<typeof _prev>>;
+      }
+      return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+    });
+
+    try {
+      // 1. Disallowed user album is blocked immediately on arrival
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 202, is_bot: false, first_name: "Bob" },
+          media_group_id: "album-blocked",
+          photo: [
+            {
+              file_id: "f-blocked",
+              file_unique_id: "u-blocked",
+              width: 400,
+              height: 300,
+            },
+          ],
+          caption: "@vesper_agent_bot blocked album",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      // 2. Allowed user buffers an album, then user 101 is revoked before flush
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 2,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          media_group_id: "album-revoked",
+          photo: [
+            {
+              file_id: "f-revoked",
+              file_unique_id: "u-revoked",
+              width: 400,
+              height: 300,
+            },
+          ],
+          caption: "@vesper_agent_bot revoked album",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      // Revoke user 101 while the album is still buffered
+      settingsStore.update({ allowedUserIds: [303] });
+
+      await bot.stop();
+
+      expect(requests).toHaveLength(0);
+      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("does not store unverified sender_chat senderId or pollute knownUsers when user allowlist is empty", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    const bot = createBot(
+      "test-token",
+      {
+        async reply() {
+          return "unused";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      { settingsStore },
+    );
+
+    try {
+      // Real user message populates knownUsers
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "hello as real user",
+        }),
+      );
+
+      // sender_chat message with a positive non-synthetic from.id (e.g. proxy or user-attributed sender_chat)
+      // must be stored in history without attributing senderId to user 101 or polluting knownUsers
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 2,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          sender_chat: {
+            id: -1009999,
+            type: "channel",
+            title: "Announcement Channel",
+          },
+          text: "channel post from proxy",
+        },
+      });
+
+      // Another sender_chat message with an unseen positive from.id must not enter knownUsers
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 3,
+          date: 1_700_000_003,
+          chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+          from: { id: 999999, is_bot: true, first_name: "ProxyBot" },
+          sender_chat: {
+            id: -1001,
+            type: "supergroup",
+            title: "Allowed Group",
+          },
+          text: "anonymous admin post",
+        },
+      });
+
+      const detail = store.getThreadDetail("-1001");
+      expect(detail?.recentEvents).toHaveLength(3);
+      const coalesced = store.getPromptSnapshot("-1001").messages[0]?.content;
+      expect(coalesced).toContain("Alice: hello as real user");
+      expect(coalesced).toContain(
+        "Announcement Channel: channel post from proxy",
+      );
+      expect(coalesced).toContain("Allowed Group: anonymous admin post");
+
+      const knownUsers = store.listKnownUsers();
+      expect(knownUsers).toEqual([
+        {
+          userId: 101,
+          senderName: "Alice",
+          lastSeenAt: 1_700_000_000 * 1000,
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
 });
 
 function createSettingsTestBot(initial: BotFullInfo) {

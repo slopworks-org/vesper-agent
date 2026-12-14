@@ -1,7 +1,10 @@
 import type { RuntimeSettings } from "../settings-store.ts";
 import { adminApi, ApiError } from "./api.ts";
 import { createIconSvg, createSection, el } from "./components.ts";
-import { renderAccessScreen } from "./screens/access.ts";
+import {
+  renderAccessScreen,
+  resetAccessScreenState,
+} from "./screens/access.ts";
 import { renderContextScreen } from "./screens/context.ts";
 import type { ScreenContext } from "./screens/context-types.ts";
 import {
@@ -288,6 +291,7 @@ async function handleResetAllSettings(): Promise<void> {
     data.defaults = cloneRuntimeSettings(updated.defaults);
     data.overriddenKeys = updated.overriddenKeys;
     serverErrors = {};
+    resetAccessScreenState();
     haptics.success();
     renderCurrentScreen("none");
     syncChrome();
@@ -447,6 +451,9 @@ function navigate(route: Route): void {
   if (top) {
     top.scrollY = window.scrollY;
   }
+  if (route.name === "access" || top?.route.name === "access") {
+    resetAccessScreenState();
+  }
   navStack.push({ route, scrollY: 0 });
   renderCurrentScreen("push");
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -458,7 +465,10 @@ function goBack(): void {
     return;
   }
   haptics.impactLight();
-  navStack.pop();
+  const popped = navStack.pop();
+  if (popped?.route.name === "access") {
+    resetAccessScreenState();
+  }
   const target = navStack.at(-1);
   renderCurrentScreen("pop");
   if (target) {
@@ -595,6 +605,7 @@ async function boot(): Promise<void> {
       overriddenKeys: res.overriddenKeys,
       coreInstructions: res.coreInstructions,
       threads: res.threads,
+      knownUsers: res.knownUsers,
       threadDetails: new Map(),
     };
     serverErrors = {};

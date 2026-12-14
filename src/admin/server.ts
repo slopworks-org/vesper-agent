@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Server } from "bun";
 import pkg from "../../package.json";
+import { isChatAllowed } from "../access-control.ts";
 import { type Agent, getCoreSystemInstructions } from "../agent.ts";
 import type { ThreadLockRunner } from "../bot.ts";
 import { compactThreadIfNeeded } from "../compaction.ts";
@@ -203,13 +204,6 @@ async function readJsonBody(
   }
 }
 
-function isChatAllowedByList(
-  allowedChatIds: readonly number[],
-  chatId: number,
-): boolean {
-  return allowedChatIds.length === 0 || allowedChatIds.includes(chatId);
-}
-
 function decodeThreadKeyParam(raw: string): string | null {
   try {
     const decoded = decodeURIComponent(raw);
@@ -247,7 +241,7 @@ export async function createAdminServer(
     const allowedChatIds = options.settingsStore.get().allowedChatIds;
     return options.store.listThreads().map((thread) => ({
       ...thread,
-      isAllowed: isChatAllowedByList(allowedChatIds, thread.chatId),
+      isAllowed: isChatAllowed(allowedChatIds, thread.chatId),
     }));
   };
 
@@ -259,7 +253,7 @@ export async function createAdminServer(
     const allowedChatIds = options.settingsStore.get().allowedChatIds;
     return {
       ...detail,
-      isAllowed: isChatAllowedByList(allowedChatIds, detail.chatId),
+      isAllowed: isChatAllowed(allowedChatIds, detail.chatId),
     };
   };
 
@@ -304,6 +298,7 @@ export async function createAdminServer(
           botInfo.username ?? undefined,
         ),
         threads: buildThreadSummaries(),
+        knownUsers: options.store.listKnownUsers(),
       };
       return jsonResponse(payload);
     }

@@ -9,6 +9,7 @@ Group-chat-only Telegram bot built with [grammY](https://grammy.dev/), [`@openro
 - Every group message (`text` and `caption`) and edit (`edited_message`) is appended to an append-only SQLite thread store (`chat_threads` + `chat_events`).
 - Passive messages are stored silently without calling the model.
 - The bot replies only when mentioned (`@bot_username`, `text_mention`, or `/cmd@bot_username`) or directly replied to in the group/topic.
+- **Access Control:** Optional runtime group (`allowedChatIds`) and user (`allowedUserIds`) allowlists can restrict which groups and Telegram users the bot reads or replies to. Empty lists allow all groups/users; when both are non-empty, both must match (anonymous admins and channel posts cannot match a non-empty user allowlist). Private `/admin` and `/start` access for `ADMIN_OWNER_ID` is never restricted by these allowlists.
 - **Automatic Group & Privacy Configuration:** On startup, the bot checks `getMe()` and declaratively calls Telegram's `setMySettings` to set `can_join_groups: true` and `can_read_all_group_messages: true` (disabling Privacy Mode). Per Telegram's rules, groups that already contained the bot before Privacy Mode was disabled still require removing and re-adding the bot (or granting it group admin rights) to receive unmentioned messages.
 
 ## Prompt-Cache Architecture
@@ -55,7 +56,7 @@ Both `ADMIN_OWNER_ID` and `ADMIN_WEBAPP_URL` must be set together to enable the 
 
 - The owner can open the panel from a private chat with the bot via `/admin` (or `/start`) or the owner-scoped **Admin** chat menu button.
 - Every API request verifies Telegram's signed `initData` (HMAC-SHA256 with `TELEGRAM_BOT_TOKEN`) and strictly restricts access to `ADMIN_OWNER_ID`.
-- Runtime overrides (model, compaction model, custom instructions, reply pause switch, group allowlist, context/compaction budgets, media & album limits) are stored in SQLite (`bot_settings`) and take effect immediately without restarting the bot.
+- Runtime overrides (model, compaction model, custom instructions, reply pause switch, combined group and user allowlists, context/compaction budgets, media & album limits) are stored in SQLite (`bot_settings`) and take effect immediately without restarting the bot.
 
 3. Start the bot:
 
