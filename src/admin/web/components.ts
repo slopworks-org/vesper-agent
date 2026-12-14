@@ -75,9 +75,6 @@ export function createSection(options: SectionOptions): HTMLElement {
   }
 
   const card = el("div", "tg-section");
-  if (options.header) {
-    card.appendChild(el("div", "tg-section-header--material", options.header));
-  }
   for (const row of options.rows) {
     card.appendChild(row);
   }

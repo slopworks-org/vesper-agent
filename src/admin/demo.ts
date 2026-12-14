@@ -53,96 +53,53 @@ function signDemoInitData(botToken: string, ownerId: number): string {
 
 /**
  * Generates a browser-side Telegram WebApp shim for local demo preview & screenshots.
- * Supports `?platform=ios|android|macos|tdesktop` and `?theme=light|dark`.
+ * Supports `?theme=light|dark`.
  */
 function buildDemoShimScript(botToken: string, ownerId: number): string {
   const signedInitData = signDemoInitData(botToken, ownerId);
 
   return `(() => {
   const params = new URLSearchParams(window.location.search);
-  const rawPlatform = (params.get("platform") || "ios").toLowerCase();
-  const platform = ["ios", "macos", "android", "tdesktop", "web"].includes(rawPlatform)
-    ? rawPlatform
-    : "ios";
   const colorScheme = params.get("theme") === "dark" ? "dark" : "light";
 
   const PALETTES = {
-    ios: {
-      light: {
-        bg_color: "#ffffff",
-        secondary_bg_color: "#efeff4",
-        section_bg_color: "#ffffff",
-        header_bg_color: "#efeff4",
-        bottom_bar_bg_color: "#efeff4",
-        text_color: "#000000",
-        hint_color: "#8e8e93",
-        subtitle_text_color: "#8e8e93",
-        section_header_text_color: "#6d6d72",
-        link_color: "#007aff",
-        accent_text_color: "#007aff",
-        button_color: "#007aff",
-        button_text_color: "#ffffff",
-        destructive_text_color: "#ff3b30",
-        section_separator_color: "#c8c7cc",
-      },
-      dark: {
-        bg_color: "#1c1c1e",
-        secondary_bg_color: "#000000",
-        section_bg_color: "#1c1c1e",
-        header_bg_color: "#000000",
-        bottom_bar_bg_color: "#000000",
-        text_color: "#ffffff",
-        hint_color: "#8e8e93",
-        subtitle_text_color: "#98989f",
-        section_header_text_color: "#8e8e93",
-        link_color: "#0a84ff",
-        accent_text_color: "#0a84ff",
-        button_color: "#0a84ff",
-        button_text_color: "#ffffff",
-        destructive_text_color: "#ff453a",
-        section_separator_color: "#38383a",
-      },
+    light: {
+      bg_color: "#ffffff",
+      secondary_bg_color: "#efeff4",
+      section_bg_color: "#ffffff",
+      header_bg_color: "#efeff4",
+      bottom_bar_bg_color: "#efeff4",
+      text_color: "#000000",
+      hint_color: "#8e8e93",
+      subtitle_text_color: "#8e8e93",
+      section_header_text_color: "#6d6d72",
+      link_color: "#007aff",
+      accent_text_color: "#007aff",
+      button_color: "#007aff",
+      button_text_color: "#ffffff",
+      destructive_text_color: "#ff3b30",
+      section_separator_color: "#c8c7cc",
     },
-    android: {
-      light: {
-        bg_color: "#ffffff",
-        secondary_bg_color: "#f0f0f0",
-        section_bg_color: "#ffffff",
-        header_bg_color: "#ffffff",
-        bottom_bar_bg_color: "#f0f0f0",
-        text_color: "#222222",
-        hint_color: "#8a8a8e",
-        subtitle_text_color: "#8a8a8e",
-        section_header_text_color: "#3a95d5",
-        link_color: "#168acd",
-        accent_text_color: "#1c93e3",
-        button_color: "#40a7e3",
-        button_text_color: "#ffffff",
-        destructive_text_color: "#d14e4e",
-        section_separator_color: "#d9d9d9",
-      },
-      dark: {
-        bg_color: "#212d3b",
-        secondary_bg_color: "#151e27",
-        section_bg_color: "#1d2733",
-        header_bg_color: "#212d3b",
-        bottom_bar_bg_color: "#151e27",
-        text_color: "#ffffff",
-        hint_color: "#7d8b99",
-        subtitle_text_color: "#7d8b99",
-        section_header_text_color: "#6ab3f3",
-        link_color: "#6ab3f3",
-        accent_text_color: "#6ab3f3",
-        button_color: "#5288c1",
-        button_text_color: "#ffffff",
-        destructive_text_color: "#ec3942",
-        section_separator_color: "#10171f",
-      },
+    dark: {
+      bg_color: "#1c1c1e",
+      secondary_bg_color: "#000000",
+      section_bg_color: "#1c1c1e",
+      header_bg_color: "#000000",
+      bottom_bar_bg_color: "#000000",
+      text_color: "#ffffff",
+      hint_color: "#8e8e93",
+      subtitle_text_color: "#98989f",
+      section_header_text_color: "#8e8e93",
+      link_color: "#0a84ff",
+      accent_text_color: "#0a84ff",
+      button_color: "#0a84ff",
+      button_text_color: "#ffffff",
+      destructive_text_color: "#ff453a",
+      section_separator_color: "#38383a",
     },
   };
 
-  const family = platform === "ios" || platform === "macos" ? "ios" : "android";
-  const themeParams = PALETTES[family][colorScheme];
+  const themeParams = PALETTES[colorScheme];
   const rootStyle = document.documentElement.style;
   for (const [key, value] of Object.entries(themeParams)) {
     rootStyle.setProperty("--tg-theme-" + key.replace(/_/g, "-"), value);
@@ -219,7 +176,6 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
     WebApp: {
       initData: ${JSON.stringify(signedInitData)},
       version: "8.0",
-      platform,
       colorScheme,
       themeParams,
       ready() {},
@@ -577,12 +533,10 @@ async function main(): Promise<void> {
   const handle = await startDemoAdminServer({ host, port });
   const base = handle.server.url;
   console.log(`Vesper Agent Admin Demo running at ${base}`);
-  console.log(`  iOS Light:     ${base}/?platform=ios&theme=light`);
-  console.log(`  iOS Dark:      ${base}/?platform=ios&theme=dark`);
-  console.log(`  Android Light: ${base}/?platform=android&theme=light`);
-  console.log(`  Android Dark:  ${base}/?platform=android&theme=dark`);
+  console.log(`  Light:     ${base}/?theme=light`);
+  console.log(`  Dark:      ${base}/?theme=dark`);
   console.log(
-    `  Deep link:     ${base}/?platform=ios&theme=dark&screen=thread-detail&thread=${DEMO_PRIMARY_THREAD_KEY}`,
+    `  Deep link: ${base}/?theme=dark&screen=thread-detail&thread=${DEMO_PRIMARY_THREAD_KEY}`,
   );
 
   const shutdown = (): void => {

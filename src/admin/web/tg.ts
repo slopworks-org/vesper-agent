@@ -54,7 +54,6 @@ interface TelegramPopupButton {
 interface TelegramWebApp {
   initData: string;
   version: string;
-  platform: string;
   colorScheme: "light" | "dark";
   themeParams: TelegramThemeParams;
   MainButton: TelegramMainButton;
@@ -91,8 +90,6 @@ declare global {
   }
 }
 
-type UiPlatform = "apple" | "material";
-
 function getWebApp(): TelegramWebApp | undefined {
   return window.Telegram?.WebApp;
 }
@@ -111,23 +108,9 @@ export function hasNativeMainButton(): boolean {
   return isRealTelegramClient(getWebApp());
 }
 
-function detectUiPlatform(): UiPlatform {
-  const platform = getWebApp()?.platform?.toLowerCase() ?? "";
-  if (platform === "ios" || platform === "macos") {
-    return "apple";
-  }
-  if (platform && platform !== "unknown") {
-    return "material";
-  }
-  return /iPhone|iPad|iPod|Macintosh/i.test(navigator.userAgent)
-    ? "apple"
-    : "material";
-}
-
 function syncThemeToDocument(): void {
   const tg = getWebApp();
   const root = document.documentElement;
-  root.dataset.platform = detectUiPlatform();
 
   const colorScheme =
     tg?.colorScheme ??
