@@ -73,6 +73,10 @@ bun run dev
 - `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter (if `TELEGRAM_TEST_CHAT_ID` is unset, automatically finds or creates a dedicated `Vesper E2E (@<bot_username>)` group with the bot and saves `TELEGRAM_TEST_CHAT_ID` to `~/.config/vesper-agent/e2e.env`)
 - `bun run e2e:chat [--external] [--chat <id>] "<message 1>" ...` — send real message(s) through Telegram to a group chat (auto-provisions/reuses the E2E group when `--chat` and `TELEGRAM_TEST_CHAT_ID` are unset) and print bot replies
 
+## Roadmap
+
+See [ROADMAP.md](ROADMAP.md) for planned milestones and tracked GitHub issues.
+
 ## License
 
 [AGPL-3.0-or-later](LICENSE)
