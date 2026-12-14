@@ -24,7 +24,52 @@ describe("loadConfig", () => {
       openRouterCompactionModel: DEFAULT_MODEL,
       databasePath: DEFAULT_DATABASE_PATH,
       maxContextChars: DEFAULT_MAX_CONTEXT_CHARS,
+      logFormat: "pretty",
+      http: {
+        host: DEFAULT_ADMIN_HOST,
+        port: DEFAULT_ADMIN_PORT,
+      },
     });
+  });
+
+  test("resolves HTTP bind settings from HOST/PORT fallbacks and LOG_FORMAT from NODE_ENV", () => {
+    const prod = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      NODE_ENV: "production",
+      HOST: "0.0.0.0",
+      PORT: "8080",
+    });
+    expect(prod.logFormat).toBe("json");
+    expect(prod.http).toEqual({ host: "0.0.0.0", port: 8080 });
+
+    const override = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      HOST: "0.0.0.0",
+      PORT: "8080",
+      ADMIN_HOST: "127.0.0.1",
+      ADMIN_PORT: "9090",
+      LOG_FORMAT: "json",
+    });
+    expect(override.logFormat).toBe("json");
+    expect(override.http).toEqual({ host: "127.0.0.1", port: 9090 });
+
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        PORT: "70000",
+      }),
+    ).toThrow("PORT");
+
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        LOG_FORMAT: "yaml",
+      }),
+    ).toThrow("LOG_FORMAT");
   });
 
   test("uses trimmed DATABASE_PATH when provided and falls back when blank", () => {

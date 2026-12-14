@@ -1,13 +1,13 @@
+# Everything a pull request runs. Building and shipping the Docker image lives
+# in release.yml, which pull requests do not trigger.
 name: CI
 
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -15,31 +15,4 @@ permissions:
 
 jobs:
   check:
-    name: Type check & tests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Type check
-        run: bun run typecheck
-
-      - name: Lint
-        run: bun run lint
-
-      - name: Format
-        run: bun run format:check
-
-      - name: Unused code
-        run: bun run knip
-
-      - name: Run tests
-        run: bun run test
+    uses: ./.github/workflows/check.yml

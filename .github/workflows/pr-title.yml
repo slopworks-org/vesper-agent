@@ -19,6 +19,8 @@ jobs:
       scopes: |
         agent
         deps
+        docker
         github
+        release
         repo
         telegram

@@ -1,4 +1,5 @@
 import { DEFAULT_MODEL } from "./agent.ts";
+import { type LogFormat, resolveLogFormat } from "./log.ts";
 import {
   DEFAULT_DATABASE_PATH,
   DEFAULT_MAX_CONTEXT_CHARS,
@@ -7,11 +8,14 @@ import {
 export const DEFAULT_ADMIN_HOST = "127.0.0.1";
 export const DEFAULT_ADMIN_PORT = 8787;
 
-interface AdminConfig {
-  ownerId: number;
-  webAppUrl: string;
+interface HttpConfig {
   host: string;
   port: number;
+}
+
+interface AdminConfig extends HttpConfig {
+  ownerId: number;
+  webAppUrl: string;
 }
 
 export interface Config {
@@ -21,6 +25,8 @@ export interface Config {
   openRouterCompactionModel: string;
   databasePath: string;
   maxContextChars: number;
+  logFormat: LogFormat;
+  http: HttpConfig;
   admin?: AdminConfig | undefined;
 }
 
@@ -90,8 +96,27 @@ function parseAdminWebAppUrl(raw: string): string {
     : normalized;
 }
 
+function loadHttpConfig(env: Record<string, string | undefined>): HttpConfig {
+  const host = env.ADMIN_HOST?.trim() || env.HOST?.trim() || DEFAULT_ADMIN_HOST;
+  const rawAdminPort = env.ADMIN_PORT?.trim();
+  const rawPort = env.PORT?.trim();
+  const portEnvName = rawAdminPort ? "ADMIN_PORT" : "PORT";
+  const port = rawAdminPort
+    ? parsePositiveSafeInt(rawAdminPort, "ADMIN_PORT")
+    : rawPort
+      ? parsePositiveSafeInt(rawPort, "PORT")
+      : DEFAULT_ADMIN_PORT;
+  if (port > 65_535) {
+    throw new Error(
+      `Invalid ${portEnvName}: expected an integer between 1 and 65535, got "${port}".`,
+    );
+  }
+  return { host, port };
+}
+
 function loadAdminConfig(
   env: Record<string, string | undefined>,
+  http: HttpConfig,
 ): AdminConfig | undefined {
   const rawOwnerId = env.ADMIN_OWNER_ID?.trim();
   const rawWebAppUrl = env.ADMIN_WEBAPP_URL?.trim();
@@ -114,23 +139,12 @@ function loadAdminConfig(
 
   const ownerId = parsePositiveSafeInt(rawOwnerId, "ADMIN_OWNER_ID");
   const webAppUrl = parseAdminWebAppUrl(rawWebAppUrl);
-  const host = env.ADMIN_HOST?.trim() || DEFAULT_ADMIN_HOST;
-  const port = readOptionalPositiveIntEnv(
-    env,
-    "ADMIN_PORT",
-    DEFAULT_ADMIN_PORT,
-  );
-  if (port > 65_535) {
-    throw new Error(
-      `Invalid ADMIN_PORT: expected an integer between 1 and 65535, got "${port}".`,
-    );
-  }
 
   return {
     ownerId,
     webAppUrl,
-    host,
-    port,
+    host: http.host,
+    port: http.port,
   };
 }
 
@@ -148,7 +162,9 @@ export function loadConfig(
     "MAX_CONTEXT_CHARS",
     DEFAULT_MAX_CONTEXT_CHARS,
   );
-  const admin = loadAdminConfig(env);
+  const logFormat = resolveLogFormat(env);
+  const http = loadHttpConfig(env);
+  const admin = loadAdminConfig(env, http);
 
   const config: Config = {
     telegramBotToken,
@@ -157,6 +173,8 @@ export function loadConfig(
     openRouterCompactionModel,
     databasePath,
     maxContextChars,
+    logFormat,
+    http,
   };
 
   if (admin !== undefined) {

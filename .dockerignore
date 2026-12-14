@@ -1,0 +1,45 @@
+.git
+.github
+.gitignore
+
+# dependencies (installed fresh inside the image)
+node_modules
+
+# env files (must be provided at runtime, never baked in)
+.env
+.env.*
+!.env.example
+
+# local database files
+data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# live e2e harness (dev-only)
+e2e
+
+# build / cache / logs
+out
+dist
+coverage
+*.tgz
+*.lcov
+*.log
+logs
+.cache
+*.tsbuildinfo
+
+# editor / OS
+.idea
+.vscode
+*.swp
+.DS_Store
+
+# docker / docs (not needed in the image)
+Dockerfile
+.dockerignore
+docker-compose.yml
+README.md
+ROADMAP.md
+AGENTS.md

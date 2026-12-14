@@ -1,0 +1,20 @@
+services:
+  vesper-agent:
+    image: ghcr.io/slopworks-org/vesper-agent:latest
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_PATH: /data/vesper.sqlite
+      ADMIN_HOST: 0.0.0.0
+      ADMIN_PORT: ${ADMIN_PORT:-8787}
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-8787}:${ADMIN_PORT:-8787}"
+    volumes:
+      - vesper_data:/data
+
+volumes:
+  vesper_data:
