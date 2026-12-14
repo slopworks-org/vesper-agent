@@ -1,6 +1,6 @@
 /* ==========================================================================
    Vesper Agent — Native Telegram Mini App Settings Stylesheet
-   Adapts automatically to Telegram theme variables + Apple / Material clients
+   Adapts automatically to Telegram theme variables (light & dark)
    ========================================================================== */
 
 :root {
@@ -28,7 +28,7 @@
   /* Semantic derived tokens */
   --row-active-bg: color-mix(in srgb, var(--text) 7%, transparent);
   --switch-track-off: color-mix(in srgb, var(--hint) 32%, transparent);
-  --switch-track-on-ios: #34c759;
+  --switch-track-on: #34c759;
   --switch-thumb: #ffffff;
   --status-ok: #34c759;
   --status-warn: #ff9500;
@@ -72,13 +72,9 @@
   --destructive: var(--tg-theme-destructive-text-color, #ff453a);
   --separator: var(--tg-theme-section-separator-color, rgba(84, 84, 88, 0.55));
   --row-active-bg: color-mix(in srgb, var(--text) 10%, transparent);
-  --switch-track-on-ios: #30d158;
+  --switch-track-on: #30d158;
   --status-ok: #30d158;
   --status-warn: #ff9f0a;
-}
-
-:root[data-platform="material"] {
-  --font-sans: "Roboto", "Segoe UI", -apple-system, system-ui, sans-serif;
 }
 
 *,
@@ -254,22 +250,12 @@ textarea {
   color: var(--text);
 }
 
-:root[data-platform="material"] .tg-subscreen-heading {
-  padding: 6px 16px 10px;
-  font-size: 20px;
-  font-weight: 600;
-}
-
 /* ==========================================================================
-   Grouped Sections (Apple Inset Grouped vs Material Flat Full-Width)
+   Grouped Sections (Inset Grouped Cards)
    ========================================================================== */
 
 .tg-group {
   margin-bottom: 22px;
-}
-
-:root[data-platform="material"] .tg-group {
-  margin-bottom: 12px;
 }
 
 .tg-section-header {
@@ -283,37 +269,11 @@ textarea {
   color: var(--section-header);
 }
 
-:root[data-platform="material"] .tg-section-header {
-  display: none;
-}
-
-.tg-section-header--material {
-  display: none;
-}
-
-:root[data-platform="material"] .tg-section-header--material {
-  display: block;
-  margin: 0;
-  padding: 14px 16px 6px;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.3;
-  color: var(--accent);
-}
-
 .tg-section {
   background: var(--section-bg);
   margin: 0 16px;
   border-radius: 12px;
   overflow: hidden;
-}
-
-:root[data-platform="material"] .tg-section {
-  margin: 0;
-  border-radius: 0;
-  box-shadow:
-    0 -0.5px 0 var(--separator),
-    0 0.5px 0 var(--separator);
 }
 
 .tg-section-footer {
@@ -326,10 +286,6 @@ textarea {
 
 .tg-section-footer--error {
   color: var(--destructive);
-}
-
-:root[data-platform="material"] .tg-section-footer {
-  padding: 8px 16px 4px;
 }
 
 /* ==========================================================================
@@ -350,11 +306,6 @@ textarea {
   color: var(--text);
   cursor: default;
   transition: background-color 140ms ease;
-}
-
-:root[data-platform="material"] .tg-row {
-  min-height: 50px;
-  padding: 12px 16px;
 }
 
 .tg-row--interactive {
@@ -416,10 +367,6 @@ textarea {
   overflow-wrap: anywhere;
 }
 
-:root[data-platform="material"] .tg-row-label {
-  font-size: 16px;
-}
-
 .tg-row-subtitle {
   font-size: 13px;
   line-height: 1.32;
@@ -451,10 +398,6 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
-:root[data-platform="material"] .tg-row-value {
-  font-size: 15px;
-}
-
 .tg-row-value--mono {
   font-family: var(--font-mono);
   font-size: 13.5px;
@@ -482,10 +425,6 @@ textarea {
   color: var(--hint);
   opacity: 0.55;
   flex-shrink: 0;
-}
-
-:root[data-platform="material"] .tg-chevron {
-  opacity: 0.4;
 }
 
 /* ==========================================================================
@@ -531,22 +470,8 @@ textarea {
   background: #8e8e93;
 }
 
-/* Material Android/Desktop style: monochrome icon without colored square */
-:root[data-platform="material"] .tg-icon-badge {
-  width: 24px;
-  height: 24px;
-  border-radius: 0;
-  background: transparent;
-  color: var(--hint);
-}
-
-:root[data-platform="material"] .tg-icon-badge svg {
-  width: 21px;
-  height: 21px;
-}
-
 /* ==========================================================================
-   Native Switches (iOS Pill vs Telegram Android Switch)
+   Native Switches
    ========================================================================== */
 
 .tg-switch-input {
@@ -584,37 +509,11 @@ textarea {
 }
 
 .tg-switch-input:checked + .tg-switch {
-  background: var(--switch-track-on-ios);
+  background: var(--switch-track-on);
 }
 
 .tg-switch-input:checked + .tg-switch::after {
   transform: translateX(20px);
-}
-
-:root[data-platform="material"] .tg-switch {
-  width: 38px;
-  height: 18px;
-  background: color-mix(in srgb, var(--hint) 42%, transparent);
-}
-
-:root[data-platform="material"] .tg-switch::after {
-  top: -2px;
-  left: -1px;
-  width: 22px;
-  height: 22px;
-  background: var(--section-bg);
-  border: 2px solid var(--hint);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
-}
-
-:root[data-platform="material"] .tg-switch-input:checked + .tg-switch {
-  background: color-mix(in srgb, var(--button) 45%, transparent);
-}
-
-:root[data-platform="material"] .tg-switch-input:checked + .tg-switch::after {
-  transform: translateX(18px);
-  background: var(--button);
-  border-color: var(--button);
 }
 
 /* ==========================================================================
@@ -678,11 +577,6 @@ textarea {
   flex-shrink: 0;
 }
 
-:root[data-platform="material"] .tg-stepper {
-  background: transparent;
-  border: 1px solid var(--separator);
-}
-
 .tg-stepper-btn {
   width: 38px;
   height: 100%;
@@ -734,11 +628,6 @@ textarea {
   justify-content: center;
   font-size: 16.5px;
   font-weight: 400;
-}
-
-:root[data-platform="material"] .tg-row--action {
-  justify-content: flex-start;
-  font-size: 16px;
 }
 
 .tg-row--accent {

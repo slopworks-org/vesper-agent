@@ -68,7 +68,7 @@ bun run dev
 
 - `bun run start` — run the bot
 - `bun run dev` — run the bot in watch mode
-- `bun run admin:demo` — start the admin Mini App locally with seeded demo data (supports `?platform=ios|android`, `?theme=light|dark`, and `?screen=home|model|context|threads|thread-detail|...` for UI previews and screenshots)
+- `bun run admin:demo` — start the admin Mini App locally with seeded demo data (supports `?theme=light|dark` and `?screen=home|model|context|threads|thread-detail|...` for UI previews and screenshots)
 - `bun run check` — run typecheck, lint, format check, unused-code check, and unit tests
 - `bun run e2e:auth` — authorize a dedicated Telegram test user and save local E2E credentials to `~/.config/vesper-agent/e2e.env`
 - `bun run test:e2e` — run live end-to-end tests against real Telegram and OpenRouter (if `TELEGRAM_TEST_CHAT_ID` is unset, automatically finds or creates a dedicated `Vesper E2E (@<bot_username>)` group with the bot and saves `TELEGRAM_TEST_CHAT_ID` to `~/.config/vesper-agent/e2e.env`)
