@@ -99,10 +99,16 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
 
   // Section 3: Access & System
   const privacyWarning = status.bot.canReadAllGroupMessages === false;
+  const chatCount = draft.allowedChatIds.length;
+  const userCount = draft.allowedUserIds.length;
   const allowedLabel =
-    draft.allowedChatIds.length === 0
-      ? "All Groups"
-      : `${draft.allowedChatIds.length} ${draft.allowedChatIds.length === 1 ? "group" : "groups"}`;
+    chatCount === 0 && userCount === 0
+      ? "All Chats & Users"
+      : chatCount > 0 && userCount > 0
+        ? `${chatCount} grp · ${userCount} usr`
+        : chatCount > 0
+          ? `${chatCount} ${chatCount === 1 ? "group" : "groups"}`
+          : `${userCount} ${userCount === 1 ? "user" : "users"}`;
 
   container.appendChild(
     createSection({
@@ -110,7 +116,7 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
       rows: [
         createNavRow({
           icon: { name: "shield", tone: "teal" },
-          label: "Allowed Groups",
+          label: "Access Control",
           value: allowedLabel,
           onClick: () => ctx.navigate({ name: "access" }),
         }),

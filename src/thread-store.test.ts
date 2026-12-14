@@ -985,4 +985,128 @@ describe("ChatThreadStore", () => {
       store.close();
     }
   });
+
+  test("listKnownUsers deduplicates users, uses latest non-null name, excludes synthetic IDs and assistant rows, and respects limit", () => {
+    const store = new ChatThreadStore(":memory:");
+    try {
+      // User 101: earlier name, then newer name, then newer message with null name
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: first",
+        telegramMessageId: 1,
+        senderId: 101,
+        senderName: "Alice Old",
+        createdAt: 1_000,
+      });
+      store.appendEvent({
+        threadKey: "-1002",
+        kind: "message",
+        role: "user",
+        content: "Alice New: second",
+        telegramMessageId: 2,
+        senderId: 101,
+        senderName: "Alice New",
+        createdAt: 2_000,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "edit",
+        role: "user",
+        content: "Alice New (edited): edit",
+        telegramMessageId: 1,
+        senderId: 101,
+        createdAt: 5_000,
+      });
+
+      // User 202: seen between 2000 and 5000
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Bob: hi",
+        telegramMessageId: 3,
+        senderId: 202,
+        senderName: "Bob",
+        createdAt: 3_500,
+      });
+
+      // User 303: no senderName ever provided
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "User: anon name",
+        telegramMessageId: 4,
+        senderId: 303,
+        createdAt: 1_500,
+      });
+
+      // Synthetic Telegram IDs, null/non-positive senderId, and assistant events must be excluded
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Channel: auto",
+        telegramMessageId: 5,
+        senderId: 777_000,
+        senderName: "Telegram",
+        createdAt: 9_000,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Channel Bot: post",
+        telegramMessageId: 6,
+        senderId: 136_817_688,
+        senderName: "Channel",
+        createdAt: 9_100,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Admin: anon",
+        telegramMessageId: 7,
+        senderId: 1_087_968_824,
+        senderName: "GroupAnonymousBot",
+        createdAt: 9_200,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "NoId: test",
+        telegramMessageId: 8,
+        senderId: 0,
+        senderName: "Zero",
+        createdAt: 9_300,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Assistant reply",
+        telegramMessageId: 9,
+        senderId: 999,
+        senderName: "Vesper",
+        createdAt: 9_400,
+      });
+
+      expect(store.listKnownUsers()).toEqual([
+        { userId: 101, senderName: "Alice New", lastSeenAt: 5_000 },
+        { userId: 202, senderName: "Bob", lastSeenAt: 3_500 },
+        { userId: 303, senderName: null, lastSeenAt: 1_500 },
+      ]);
+
+      expect(store.listKnownUsers(2)).toEqual([
+        { userId: 101, senderName: "Alice New", lastSeenAt: 5_000 },
+        { userId: 202, senderName: "Bob", lastSeenAt: 3_500 },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
 });

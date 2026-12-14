@@ -1,3 +1,4 @@
+import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
   AdminStatus,
@@ -24,6 +25,7 @@ export interface AppData {
   overriddenKeys: RuntimeSettingKey[];
   coreInstructions: string;
   threads: AdminThreadSummary[];
+  knownUsers: KnownUserSummary[];
   threadDetails: Map<string, AdminThreadDetail>;
 }
 
@@ -33,6 +35,7 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "customInstructions",
   "repliesEnabled",
   "allowedChatIds",
+  "allowedUserIds",
   "maxContextChars",
   "retainContextPercent",
   "maxSummaryPercent",
@@ -82,6 +85,7 @@ export function cloneRuntimeSettings(
   return {
     ...settings,
     allowedChatIds: [...settings.allowedChatIds],
+    allowedUserIds: [...settings.allowedUserIds],
   };
 }
 
@@ -117,6 +121,33 @@ export function isSettingsDirty(
   return Object.keys(computeSettingsDiff(saved, draft)).length > 0;
 }
 
+function validateIdArray(
+  ids: unknown,
+  options: {
+    nonArrayMessage: string;
+    maxItemsMessage: string;
+    invalidItemMessage: string;
+    isValidId: (value: number) => boolean;
+  },
+): string | undefined {
+  if (!Array.isArray(ids)) {
+    return options.nonArrayMessage;
+  }
+  if (ids.length > 500) {
+    return options.maxItemsMessage;
+  }
+  for (const item of ids) {
+    if (
+      typeof item !== "number" ||
+      !Number.isSafeInteger(item) ||
+      !options.isValidId(item)
+    ) {
+      return options.invalidItemMessage;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Client-side validation mirroring server rules in `src/admin/settings-store.ts`.
  */
@@ -124,6 +155,28 @@ export function validateDraftSettings(
   draft: RuntimeSettings,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
+
+  const allowedChatIdsError = validateIdArray(draft.allowedChatIds, {
+    nonArrayMessage: "Allowed chats must be a list of chat IDs.",
+    maxItemsMessage: "At most 500 allowed chat IDs are supported.",
+    invalidItemMessage:
+      "Telegram group chat IDs must be negative integers (e.g. -1001234567890).",
+    isValidId: (id) => id < 0,
+  });
+  if (allowedChatIdsError) {
+    errors.allowedChatIds = allowedChatIdsError;
+  }
+
+  const allowedUserIdsError = validateIdArray(draft.allowedUserIds, {
+    nonArrayMessage: "Allowed users must be a list of user IDs.",
+    maxItemsMessage: "At most 500 allowed user IDs are supported.",
+    invalidItemMessage:
+      "Telegram user IDs must be positive integers (e.g. 123456789).",
+    isValidId: (id) => id > 0,
+  });
+  if (allowedUserIdsError) {
+    errors.allowedUserIds = allowedUserIdsError;
+  }
 
   const model = draft.model.trim();
   if (model.length === 0 || model.length > 200 || /\s/.test(model)) {

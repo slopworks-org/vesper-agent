@@ -31,6 +31,7 @@ describe("RuntimeSettingsStore", () => {
     expect(snapshot.settings.maxContextChars).toBe(80_000);
     expect(snapshot.settings.repliesEnabled).toBe(true);
     expect(snapshot.settings.allowedChatIds).toEqual([]);
+    expect(snapshot.settings.allowedUserIds).toEqual([]);
     expect(snapshot.overriddenKeys).toEqual([]);
     db.close();
   });
@@ -44,6 +45,7 @@ describe("RuntimeSettingsStore", () => {
       customInstructions: "  Keep replies concise and friendly.  ",
       repliesEnabled: false,
       allowedChatIds: [-1001, -1002, -1001],
+      allowedUserIds: [202, 101, 202, 303],
       maxContextChars: 64_000,
     });
 
@@ -53,11 +55,13 @@ describe("RuntimeSettingsStore", () => {
     );
     expect(updated.settings.repliesEnabled).toBe(false);
     expect(updated.settings.allowedChatIds).toEqual([-1001, -1002]);
+    expect(updated.settings.allowedUserIds).toEqual([202, 101, 303]);
     expect(updated.overriddenKeys).toEqual([
       "model",
       "customInstructions",
       "repliesEnabled",
       "allowedChatIds",
+      "allowedUserIds",
       "maxContextChars",
     ]);
 
@@ -141,6 +145,46 @@ describe("RuntimeSettingsStore", () => {
       ).toBeDefined();
     }
 
+    // Invalid allowedUserIds rejected (non-array, > 500, zero, negative, float, unsafe)
+    for (const invalidAllowedUsers of [
+      "12345",
+      Array.from({ length: 501 }, (_, idx) => idx + 1),
+      [0],
+      [-1001],
+      [12.5],
+      [Number.MAX_SAFE_INTEGER + 1],
+    ]) {
+      try {
+        store.update({ allowedUserIds: invalidAllowedUsers });
+        throw new Error("Expected validation failure");
+      } catch (error) {
+        expect(error).toBeInstanceOf(SettingsValidationError);
+        expect(
+          (error as SettingsValidationError).fieldErrors.allowedUserIds,
+        ).toBeDefined();
+      }
+    }
+
+    db.close();
+  });
+
+  test("falls back gracefully on corrupt allowedUserIds DB rows while preserving valid overrides", () => {
+    const db = new Database(":memory:");
+    const store1 = new RuntimeSettingsStore(db);
+    store1.update({
+      model: "openai/gpt-4.1-mini",
+      allowedChatIds: [-1001],
+    });
+
+    // Inject invalid JSON / invalid array value directly into bot_settings
+    db.prepare(
+      "INSERT OR REPLACE INTO bot_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+    ).run("allowedUserIds", JSON.stringify([-10, 0]), Date.now());
+
+    const store2 = new RuntimeSettingsStore(db);
+    expect(store2.get().model).toBe("openai/gpt-4.1-mini");
+    expect(store2.get().allowedChatIds).toEqual([-1001]);
+    expect(store2.get().allowedUserIds).toEqual([]);
     db.close();
   });
 
@@ -152,10 +196,12 @@ describe("RuntimeSettingsStore", () => {
       model: "openai/gpt-4.1-mini",
       imagesEnabled: false,
       imageDetail: "high",
+      allowedUserIds: [111, 222],
     });
 
-    const partial = store.reset(["model"]);
+    const partial = store.reset(["model", "allowedUserIds"]);
     expect(partial.settings.model).toBe(DEFAULT_MODEL);
+    expect(partial.settings.allowedUserIds).toEqual([]);
     expect(partial.settings.imagesEnabled).toBe(false);
     expect(partial.overriddenKeys).toEqual(["imagesEnabled", "imageDetail"]);
 
@@ -208,14 +254,25 @@ describe("admin web state helpers", () => {
 
     draft.model = "anthropic/claude-sonnet-4";
     draft.allowedChatIds = [-100999];
+    draft.allowedUserIds = [101, 202];
+    expect(saved.allowedUserIds).toEqual([]);
     expect(isSettingsDirty(saved, draft)).toBe(true);
     expect(computeSettingsDiff(saved, draft)).toEqual({
       model: "anthropic/claude-sonnet-4",
       allowedChatIds: [-100999],
+      allowedUserIds: [101, 202],
     });
 
     expect(validateDraftSettings(draft)).toEqual({});
 
+    draft.allowedChatIds = [123];
+    draft.allowedUserIds = [-5];
+    const allowlistErrors = validateDraftSettings(draft);
+    expect(allowlistErrors.allowedChatIds).toBeDefined();
+    expect(allowlistErrors.allowedUserIds).toBeDefined();
+
+    draft.allowedChatIds = [-100999];
+    draft.allowedUserIds = [101, 202];
     draft.retainContextPercent = 70;
     draft.maxSummaryPercent = 30;
     expect(validateDraftSettings(draft).maxSummaryPercent).toBeDefined();

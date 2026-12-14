@@ -29,6 +29,7 @@ export interface RuntimeSettings {
   // Bot Behavior & Access
   repliesEnabled: boolean;
   allowedChatIds: number[];
+  allowedUserIds: number[];
 
   // Context & Semantic Compaction
   maxContextChars: number;
@@ -86,6 +87,7 @@ const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "customInstructions",
   "repliesEnabled",
   "allowedChatIds",
+  "allowedUserIds",
   "maxContextChars",
   "retainContextPercent",
   "maxSummaryPercent",
@@ -121,6 +123,7 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],
+    allowedUserIds: [],
     maxContextChars: input.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS,
     retainContextPercent: DEFAULT_RETAIN_CONTEXT_PERCENT,
     maxSummaryPercent: DEFAULT_MAX_SUMMARY_PERCENT,
@@ -142,6 +145,7 @@ function cloneSettings(settings: RuntimeSettings): RuntimeSettings {
   return {
     ...settings,
     allowedChatIds: [...settings.allowedChatIds],
+    allowedUserIds: [...settings.allowedUserIds],
   };
 }
 
@@ -181,6 +185,39 @@ function validateIntegerRange(
     return `${label} must be between ${min.toLocaleString("en-US")} and ${max.toLocaleString("en-US")}.`;
   }
   return null;
+}
+
+function validateTelegramIdList(
+  rawValue: unknown,
+  options: {
+    nonArrayMessage: string;
+    maxItemsMessage: string;
+    invalidItemMessage: string;
+    isValidId: (value: number) => boolean;
+  },
+): { values?: number[]; error?: string } {
+  if (!Array.isArray(rawValue)) {
+    return { error: options.nonArrayMessage };
+  }
+  if (rawValue.length > 500) {
+    return { error: options.maxItemsMessage };
+  }
+  const unique: number[] = [];
+  const seen = new Set<number>();
+  for (const item of rawValue) {
+    if (
+      typeof item !== "number" ||
+      !Number.isSafeInteger(item) ||
+      !options.isValidId(item)
+    ) {
+      return { error: options.invalidItemMessage };
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      unique.push(item);
+    }
+  }
+  return { values: unique };
 }
 
 function validateRuntimeSettingsPatch(
@@ -255,38 +292,33 @@ function validateRuntimeSettingsPatch(
       }
 
       case "allowedChatIds": {
-        if (!Array.isArray(rawValue)) {
-          fieldErrors.allowedChatIds =
-            "Allowed chats must be a list of chat IDs.";
-          break;
+        const result = validateTelegramIdList(rawValue, {
+          nonArrayMessage: "Allowed chats must be a list of chat IDs.",
+          maxItemsMessage: "At most 500 allowed chat IDs are supported.",
+          invalidItemMessage:
+            "Telegram group chat IDs must be negative integers (e.g. -1001234567890).",
+          isValidId: (item) => item < 0,
+        });
+        if (result.error) {
+          fieldErrors.allowedChatIds = result.error;
+        } else if (result.values) {
+          next.allowedChatIds = result.values;
         }
-        if (rawValue.length > 500) {
-          fieldErrors.allowedChatIds =
-            "At most 500 allowed chat IDs are supported.";
-          break;
-        }
-        const unique: number[] = [];
-        const seen = new Set<number>();
-        let invalidMessage: string | null = null;
-        for (const item of rawValue) {
-          if (
-            typeof item !== "number" ||
-            !Number.isSafeInteger(item) ||
-            item >= 0
-          ) {
-            invalidMessage =
-              "Telegram group chat IDs must be negative integers (e.g. -1001234567890).";
-            break;
-          }
-          if (!seen.has(item)) {
-            seen.add(item);
-            unique.push(item);
-          }
-        }
-        if (invalidMessage) {
-          fieldErrors.allowedChatIds = invalidMessage;
-        } else {
-          next.allowedChatIds = unique;
+        break;
+      }
+
+      case "allowedUserIds": {
+        const result = validateTelegramIdList(rawValue, {
+          nonArrayMessage: "Allowed users must be a list of user IDs.",
+          maxItemsMessage: "At most 500 allowed user IDs are supported.",
+          invalidItemMessage:
+            "Telegram user IDs must be positive integers (e.g. 123456789).",
+          isValidId: (item) => item > 0,
+        });
+        if (result.error) {
+          fieldErrors.allowedUserIds = result.error;
+        } else if (result.values) {
+          next.allowedUserIds = result.values;
         }
         break;
       }

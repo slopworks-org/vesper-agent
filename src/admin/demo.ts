@@ -293,13 +293,23 @@ function seedDemoData(
     customInstructions:
       "Keep replies crisp, direct, and grounded in what the group actually discussed. Use concise bullet points when summarizing action items.",
     allowedChatIds: [-1002145980112, -1002145980205],
+    allowedUserIds: [201_100_001, 201_100_002, 201_100_003],
   });
+
+  const demoUserIds = {
+    Maya: 201_100_001,
+    Liam: 201_100_002,
+    Noah: 201_100_003,
+    Elena: 201_100_004,
+    Sam: 201_100_005,
+  };
 
   // 1. Core Engineering (active thread with compacted Tier 2 archive + Tier 1 episode + recent messages & images)
   const engKey = DEMO_PRIMARY_THREAD_KEY;
   const engMessages: Array<{
     kind: "message" | "assistant";
     role: "user" | "assistant";
+    senderId?: number;
     senderName?: string;
     content: string;
     minutesAgo: number;
@@ -308,6 +318,7 @@ function seedDemoData(
     {
       kind: "message",
       role: "user",
+      senderId: demoUserIds.Maya,
       senderName: "Maya",
       content:
         "Maya: We migrated the staging bot to SQLite WAL mode and p99 latency dropped under 12ms.",
@@ -316,6 +327,7 @@ function seedDemoData(
     {
       kind: "message",
       role: "user",
+      senderId: demoUserIds.Liam,
       senderName: "Liam",
       content:
         "Liam: Nice! Let's keep prompt cache keys tied to thread epochs so OpenRouter hits cache on every turn.",
@@ -331,6 +343,7 @@ function seedDemoData(
     {
       kind: "message",
       role: "user",
+      senderId: demoUserIds.Noah,
       senderName: "Noah",
       content:
         "Noah: [photo] Here is the Telegram Mini App layout on iOS dark mode — spacing matches native Settings.",
@@ -340,6 +353,7 @@ function seedDemoData(
     {
       kind: "message",
       role: "user",
+      senderId: demoUserIds.Maya,
       senderName: "Maya",
       content:
         "Maya: Looks super clean. Can we also add a one-tap toggle for group allowlists?",
@@ -348,6 +362,7 @@ function seedDemoData(
     {
       kind: "message",
       role: "user",
+      senderId: demoUserIds.Liam,
       senderName: "Liam",
       content:
         "Liam: @vesper_agent_bot summarize what's left before we tag v0.2.0.",
@@ -370,6 +385,7 @@ function seedDemoData(
       role: item.role,
       content: item.content,
       telegramMessageId: 100 + idx,
+      senderId: item.senderId,
       senderName: item.senderName,
       chatTitle: "Core Engineering",
       createdAt: now - item.minutesAgo * 60_000,
@@ -428,6 +444,7 @@ function seedDemoData(
     content:
       "Noah: [photo] Comparing iOS inset grouped sections vs Android full-width sections.",
     telegramMessageId: 201,
+    senderId: demoUserIds.Noah,
     senderName: "Noah",
     chatTitle: "Product & Design",
     createdAt: now - 55 * 60_000,
@@ -450,6 +467,7 @@ function seedDemoData(
     content:
       "Elena: Love using Telegram's native MainButton instead of a web Save button.",
     telegramMessageId: 202,
+    senderId: demoUserIds.Elena,
     senderName: "Elena",
     chatTitle: "Product & Design",
     createdAt: now - 31 * 60_000,
@@ -463,6 +481,7 @@ function seedDemoData(
     role: "user",
     content: "Maya: Staging deploy #412 is green, all 103 unit tests passed.",
     telegramMessageId: 301,
+    senderId: demoUserIds.Maya,
     senderName: "Maya",
     chatTitle: "Core Engineering",
     createdAt: now - 3 * 3_600_000,
@@ -476,6 +495,7 @@ function seedDemoData(
     role: "user",
     content: "Sam: Trailhead meetup is 7:30 AM Saturday, bring layers!",
     telegramMessageId: 401,
+    senderId: demoUserIds.Sam,
     senderName: "Sam",
     chatTitle: "Weekend Hiking Crew",
     createdAt: now - 26 * 3_600_000,
