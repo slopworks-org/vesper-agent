@@ -79,4 +79,35 @@ describe("startDemoAdminServer", () => {
     expect(detail.thread.activeArchive).not.toBeNull();
     expect(detail.thread.activeEpisodes.length).toBeGreaterThan(0);
   });
+
+  test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {
+    demoHandle = await startDemoAdminServer({ port: 0, empty: true });
+    const baseUrl = demoHandle.server.url;
+
+    const shimRes = await fetch(`${baseUrl}/assets/demo-shim.js`);
+    expect(shimRes.status).toBe(200);
+    const shim = await shimRes.text();
+    const initDataMatch = /initData:\s*"([^"]+)"/.exec(shim);
+    expect(initDataMatch).not.toBeNull();
+    const demoInitData = initDataMatch![1]!;
+
+    const stateRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as {
+      threads: unknown[];
+      knownUsers: unknown[];
+      settings: {
+        allowedChatIds: number[];
+        allowedUserIds: number[];
+      };
+      overriddenKeys: string[];
+    };
+    expect(state.threads).toEqual([]);
+    expect(state.knownUsers).toEqual([]);
+    expect(state.settings.allowedChatIds).toEqual([]);
+    expect(state.settings.allowedUserIds).toEqual([]);
+    expect(state.overriddenKeys).toEqual([]);
+  });
 });

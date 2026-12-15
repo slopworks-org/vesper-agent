@@ -1,6 +1,5 @@
 import type { KnownUserSummary } from "../../../thread-store.ts";
 import {
-  createActionRow,
   createRadioRow,
   createSection,
   createToggleRow,
@@ -10,16 +9,31 @@ import { formatRelativeTime } from "../state.ts";
 import { haptics } from "../tg.ts";
 import type { ScreenContext } from "./context-types.ts";
 
-let manualChatIdDraft = "";
-let manualChatInputError: string | undefined;
-let manualUserIdDraft = "";
-let manualUserInputError: string | undefined;
+type AccessAxis = "chat" | "user";
+
+interface AxisState {
+  expanded: boolean;
+  manualDraft: string;
+  manualError: string | undefined;
+}
+
+const MAX_ALLOWLIST_ITEMS = 500;
+
+const axisState: Record<AccessAxis, AxisState> = {
+  chat: { expanded: false, manualDraft: "", manualError: undefined },
+  user: { expanded: false, manualDraft: "", manualError: undefined },
+};
+
+let pendingFocusAxis: AccessAxis | null = null;
 
 export function resetAccessScreenState(): void {
-  manualChatIdDraft = "";
-  manualChatInputError = undefined;
-  manualUserIdDraft = "";
-  manualUserInputError = undefined;
+  axisState.chat.expanded = false;
+  axisState.chat.manualDraft = "";
+  axisState.chat.manualError = undefined;
+  axisState.user.expanded = false;
+  axisState.user.manualDraft = "";
+  axisState.user.manualError = undefined;
+  pendingFocusAxis = null;
 }
 
 function toggleAllowlistId(
@@ -33,35 +47,201 @@ function toggleAllowlistId(
   return ids.filter((existing) => existing !== id);
 }
 
-function createManualIdSection(options: {
-  header: string;
+interface KnownAllowlistItem {
+  id: number;
+  label: string;
+  subtitle: string;
+}
+
+interface AccessAxisConfig {
+  axis: AccessAxis;
+  settingsKey: "allowedChatIds" | "allowedUserIds";
+  modeHeader: string;
+  allLabel: string;
+  allowlistHeader: string;
+  emptyText: string;
+  inactiveFooter: string;
+  activeFooter: string | undefined;
   placeholder: string;
   inputMode: "text" | "numeric";
-  draftValue: string;
-  errorFooter: string | undefined;
-  footer: string;
-  onInput: (value: string) => void;
-  onSubmit: (raw: string) => void;
-}): HTMLElement {
-  const addWrap = el("div", "tg-add-row");
+  inputAriaLabel: string;
+  duplicateToast: string;
+  maxLimitError: string;
+  knownItems: readonly KnownAllowlistItem[];
+  parseAndValidate: (raw: string) => { id: number } | { error: string };
+}
+
+function parseGroupId(raw: string): { id: number } | { error: string } {
+  const parsed = Number(raw);
+  if (!/^-\d+$/.test(raw) || parsed >= 0) {
+    return { error: "Enter a negative group ID (e.g. -1001234567890)." };
+  }
+  if (!Number.isSafeInteger(parsed)) {
+    return { error: "Group ID is out of safe integer range." };
+  }
+  return { id: parsed };
+}
+
+function parseUserId(raw: string): { id: number } | { error: string } {
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || parsed <= 0) {
+    return { error: "Enter a positive user ID (e.g. 123456789)." };
+  }
+  if (!Number.isSafeInteger(parsed)) {
+    return { error: "User ID is out of safe integer range." };
+  }
+  return { id: parsed };
+}
+
+function appendAccessAxis(
+  container: HTMLElement,
+  ctx: ScreenContext,
+  config: AccessAxisConfig,
+): void {
+  const state = axisState[config.axis];
+  const draftIds = ctx.data.draft[config.settingsKey];
+  const allowlistMode = draftIds.length > 0 || state.expanded;
+
+  // Mode selection card (compact, no footer)
+  const allowlistSubtitle = !allowlistMode
+    ? undefined
+    : draftIds.length > 0
+      ? `${draftIds.length} allowed`
+      : "Not active yet";
+
+  container.appendChild(
+    createSection({
+      header: config.modeHeader,
+      rows: [
+        createRadioRow({
+          label: config.allLabel,
+          selected: !allowlistMode,
+          onSelect: () => {
+            state.expanded = false;
+            state.manualError = undefined;
+            if (draftIds.length > 0) {
+              ctx.updateDraft(config.settingsKey, [], { rerender: true });
+            } else if (allowlistMode) {
+              ctx.rerender();
+            }
+          },
+        }),
+        createRadioRow({
+          label: "Allowlist Only",
+          subtitle: allowlistSubtitle,
+          selected: allowlistMode,
+          onSelect: () => {
+            if (!allowlistMode) {
+              state.expanded = true;
+              state.manualError = undefined;
+              if (config.knownItems.length === 0) {
+                pendingFocusAxis = config.axis;
+              }
+              ctx.rerender();
+            }
+          },
+        }),
+      ],
+    }),
+  );
+
+  // Progressive disclosure: hide allowlist editor until Allowlist Only is active
+  if (!allowlistMode) {
+    return;
+  }
+
+  let clearBtn: HTMLButtonElement | undefined;
+  if (draftIds.length > 0) {
+    clearBtn = el("button", "tg-text-btn tg-text-btn--destructive", "Clear");
+    clearBtn.type = "button";
+    clearBtn.addEventListener("click", () => {
+      haptics.impactLight();
+      state.expanded = true;
+      state.manualError = undefined;
+      ctx.updateDraft(config.settingsKey, [], { rerender: true });
+    });
+  }
+
+  const rows: HTMLElement[] = [];
+
+  if (config.knownItems.length > 0) {
+    for (const item of config.knownItems) {
+      rows.push(
+        createToggleRow({
+          label: item.label,
+          subtitle: item.subtitle,
+          monospaceSubtitle: true,
+          checked: draftIds.includes(item.id),
+          onChange: (checked) => {
+            const next = toggleAllowlistId(draftIds, item.id, checked);
+            if (next.length === 0) {
+              state.expanded = true;
+            }
+            ctx.updateDraft(config.settingsKey, next, { rerender: true });
+          },
+        }),
+      );
+    }
+  } else {
+    const emptyRow = el("div", "tg-row tg-row--empty");
+    emptyRow.appendChild(el("span", "tg-row-subtitle", config.emptyText));
+    rows.push(emptyRow);
+  }
+
+  const addWrap = el("div", "tg-row tg-add-row");
   const input = el(
     "input",
-    "tg-inline-input tg-inline-input--left tg-inline-input--mono",
+    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
+      state.manualError ? " tg-inline-input--error" : ""
+    }`,
   );
   input.type = "text";
-  input.inputMode = options.inputMode;
-  input.placeholder = options.placeholder;
-  input.value = options.draftValue;
+  input.inputMode = config.inputMode;
+  input.placeholder = config.placeholder;
+  input.value = state.manualDraft;
+  input.autocapitalize = "off";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.setAttribute("aria-label", config.inputAriaLabel);
 
   const addBtn = el("button", "tg-primary-btn-sm", "Add");
   addBtn.type = "button";
 
   const handleSubmit = (): void => {
-    options.onSubmit(input.value);
+    const raw = input.value.trim();
+    const result = config.parseAndValidate(raw);
+    if ("error" in result) {
+      state.manualError = result.error;
+      haptics.error();
+      ctx.rerender();
+      return;
+    }
+    if (draftIds.includes(result.id)) {
+      state.manualDraft = "";
+      state.manualError = undefined;
+      ctx.rerender();
+      ctx.showToast(config.duplicateToast);
+      return;
+    }
+    if (draftIds.length >= MAX_ALLOWLIST_ITEMS) {
+      state.manualError = config.maxLimitError;
+      haptics.error();
+      ctx.rerender();
+      return;
+    }
+    state.manualDraft = "";
+    state.manualError = undefined;
+    haptics.selection();
+    ctx.updateDraft(config.settingsKey, [...draftIds, result.id], {
+      rerender: true,
+    });
   };
 
   input.addEventListener("input", () => {
-    options.onInput(input.value);
+    state.manualDraft = input.value;
+    if (state.manualError) {
+      state.manualError = undefined;
+    }
   });
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -71,62 +251,37 @@ function createManualIdSection(options: {
   });
   addBtn.addEventListener("click", handleSubmit);
   addWrap.append(input, addBtn);
+  rows.push(addWrap);
 
-  return createSection({
-    header: options.header,
-    rows: [addWrap],
-    errorFooter: options.errorFooter,
-    footer: options.footer,
-  });
+  if (pendingFocusAxis === config.axis) {
+    pendingFocusAxis = null;
+    queueMicrotask(() => {
+      input.focus();
+    });
+  }
+
+  const errorFooter = state.manualError ?? ctx.errors[config.settingsKey];
+  const footer =
+    draftIds.length === 0 ? config.inactiveFooter : config.activeFooter;
+
+  container.appendChild(
+    createSection({
+      header: config.allowlistHeader,
+      headerAction: clearBtn,
+      rows,
+      errorFooter,
+      footer,
+    }),
+  );
 }
 
 export function renderAccessScreen(ctx: ScreenContext): HTMLElement {
   const container = el("div", "screen-inner");
   const { draft, threads, knownUsers } = ctx.data;
-  const chatAllowlistActive = draft.allowedChatIds.length > 0;
-  const userAllowlistActive = draft.allowedUserIds.length > 0;
 
   container.appendChild(el("div", "tg-subscreen-heading", "Access Control"));
 
-  // Group Access mode
-  container.appendChild(
-    createSection({
-      header: "Group Access",
-      rows: [
-        createRadioRow({
-          label: "All Groups",
-          subtitle: "Respond in any group chat where the bot is added",
-          selected: !chatAllowlistActive,
-          onSelect: () => {
-            if (chatAllowlistActive) {
-              ctx.updateDraft("allowedChatIds", [], { rerender: true });
-            }
-          },
-        }),
-        createRadioRow({
-          label: "Allowlist Only",
-          subtitle: chatAllowlistActive
-            ? `Restricted to ${draft.allowedChatIds.length} ${draft.allowedChatIds.length === 1 ? "group" : "groups"}`
-            : "Add at least one group below to restrict access",
-          selected: chatAllowlistActive,
-          onSelect: () => {
-            if (!chatAllowlistActive && threads.length > 0) {
-              const uniqueChats = [
-                ...new Set(threads.map((t) => t.chatId)),
-              ].slice(0, 500);
-              ctx.updateDraft("allowedChatIds", uniqueChats, {
-                rerender: true,
-              });
-            }
-          },
-        }),
-      ],
-      footer:
-        "Messages and edits from unlisted groups are silently ignored and never stored.",
-    }),
-  );
-
-  // Known groups from threads (deduplicated by chatId)
+  // Deduplicate known groups from threads merged with manually added IDs
   const knownChats = new Map<number, string | null>();
   for (const thread of threads) {
     if (!knownChats.has(thread.chatId) || thread.chatTitle) {
@@ -139,140 +294,34 @@ export function renderAccessScreen(ctx: ScreenContext): HTMLElement {
     }
   }
 
-  if (knownChats.size > 0) {
-    const groupRows: HTMLElement[] = [];
-    for (const [chatId, title] of knownChats.entries()) {
-      const included = draft.allowedChatIds.includes(chatId);
-      groupRows.push(
-        createToggleRow({
-          label: title ?? `Group ${chatId}`,
-          subtitle: String(chatId),
-          checked: included,
-          onChange: (checked) => {
-            const next = toggleAllowlistId(
-              draft.allowedChatIds,
-              chatId,
-              checked,
-            );
-            ctx.updateDraft("allowedChatIds", next, { rerender: true });
-          },
-        }),
-      );
-    }
-
-    container.appendChild(
-      createSection({
-        header: "Groups",
-        rows: groupRows,
-        footer:
-          "Toggle groups to include in the allowlist. Turning all off switches back to All Groups.",
-      }),
-    );
+  const chatItems: KnownAllowlistItem[] = [];
+  for (const [chatId, title] of knownChats.entries()) {
+    chatItems.push({
+      id: chatId,
+      label: title ?? `Group ${chatId}`,
+      subtitle: String(chatId),
+    });
   }
 
-  // Manual chat ID entry
-  container.appendChild(
-    createManualIdSection({
-      header: "Add Group ID Manually",
-      placeholder: "-1001234567890",
-      inputMode: "text",
-      draftValue: manualChatIdDraft,
-      errorFooter: manualChatInputError ?? ctx.errors.allowedChatIds,
-      footer:
-        "Useful to pre-authorize a supergroup before the bot receives a message there.",
-      onInput: (value) => {
-        manualChatIdDraft = value;
-        if (manualChatInputError) {
-          manualChatInputError = undefined;
-        }
-      },
-      onSubmit: (rawInput) => {
-        const raw = rawInput.trim();
-        const parsed = Number(raw);
-        if (!/^-\d+$/.test(raw) || parsed >= 0) {
-          manualChatInputError =
-            "Enter a negative Telegram group ID (e.g. -1001234567890).";
-          haptics.error();
-          ctx.rerender();
-          return;
-        }
-        if (!Number.isSafeInteger(parsed)) {
-          manualChatInputError = "Group ID is out of safe integer range.";
-          haptics.error();
-          ctx.rerender();
-          return;
-        }
-        manualChatIdDraft = "";
-        manualChatInputError = undefined;
-        if (!draft.allowedChatIds.includes(parsed)) {
-          haptics.selection();
-          ctx.updateDraft("allowedChatIds", [...draft.allowedChatIds, parsed], {
-            rerender: true,
-          });
-        } else {
-          ctx.rerender();
-          ctx.showToast("Group already in allowlist");
-        }
-      },
-    }),
-  );
+  appendAccessAxis(container, ctx, {
+    axis: "chat",
+    settingsKey: "allowedChatIds",
+    modeHeader: "Group Access",
+    allLabel: "All Groups",
+    allowlistHeader: "Allowed Groups",
+    emptyText: "No groups seen yet. Add a group ID below.",
+    inactiveFooter: "Add at least 1 group to activate — empty allows all.",
+    activeFooter: undefined,
+    placeholder: "-1001234567890",
+    inputMode: "text",
+    inputAriaLabel: "Group ID",
+    duplicateToast: "Group already in allowlist",
+    maxLimitError: `At most ${MAX_ALLOWLIST_ITEMS} allowed chat IDs are supported.`,
+    knownItems: chatItems,
+    parseAndValidate: parseGroupId,
+  });
 
-  if (chatAllowlistActive) {
-    container.appendChild(
-      createSection({
-        rows: [
-          createActionRow({
-            label: "Clear Group Allowlist",
-            tone: "destructive",
-            onClick: () => {
-              haptics.impactLight();
-              ctx.updateDraft("allowedChatIds", [], { rerender: true });
-            },
-          }),
-        ],
-      }),
-    );
-  }
-
-  // User Access mode
-  container.appendChild(
-    createSection({
-      header: "User Access",
-      rows: [
-        createRadioRow({
-          label: "All Users",
-          subtitle: "Allow messages from any sender inside allowed groups",
-          selected: !userAllowlistActive,
-          onSelect: () => {
-            if (userAllowlistActive) {
-              ctx.updateDraft("allowedUserIds", [], { rerender: true });
-            }
-          },
-        }),
-        createRadioRow({
-          label: "Allowlist Only",
-          subtitle: userAllowlistActive
-            ? `Restricted to ${draft.allowedUserIds.length} ${draft.allowedUserIds.length === 1 ? "user" : "users"}`
-            : "Add at least one user below to restrict access",
-          selected: userAllowlistActive,
-          onSelect: () => {
-            if (!userAllowlistActive && knownUsers.length > 0) {
-              const uniqueUsers = [
-                ...new Set(knownUsers.map((u) => u.userId)),
-              ].slice(0, 500);
-              ctx.updateDraft("allowedUserIds", uniqueUsers, {
-                rerender: true,
-              });
-            }
-          },
-        }),
-      ],
-      footer:
-        "Combined rule: when both group and user allowlists are active, a message must come from an allowed user inside an allowed group. Anonymous admins and channel posts cannot match a user allowlist.",
-    }),
-  );
-
-  // Known users from stored chat events + any manually added IDs
+  // Deduplicate known users from stored chat events merged with manually added IDs
   const knownUserMap = new Map<number, KnownUserSummary>();
   for (const user of knownUsers) {
     knownUserMap.set(user.userId, user);
@@ -283,104 +332,35 @@ export function renderAccessScreen(ctx: ScreenContext): HTMLElement {
     }
   }
 
-  if (knownUserMap.size > 0) {
-    const userRows: HTMLElement[] = [];
-    for (const [userId, user] of knownUserMap.entries()) {
-      const included = draft.allowedUserIds.includes(userId);
-      const subtitle =
+  const userItems: KnownAllowlistItem[] = [];
+  for (const [userId, user] of knownUserMap.entries()) {
+    userItems.push({
+      id: userId,
+      label: user.senderName ?? `User ${userId}`,
+      subtitle:
         user.lastSeenAt > 0
           ? `${userId} · ${formatRelativeTime(user.lastSeenAt)}`
-          : String(userId);
-      userRows.push(
-        createToggleRow({
-          label: user.senderName ?? `User ${userId}`,
-          subtitle,
-          checked: included,
-          onChange: (checked) => {
-            const next = toggleAllowlistId(
-              draft.allowedUserIds,
-              userId,
-              checked,
-            );
-            ctx.updateDraft("allowedUserIds", next, { rerender: true });
-          },
-        }),
-      );
-    }
-
-    container.appendChild(
-      createSection({
-        header: "Users",
-        rows: userRows,
-        footer:
-          "Toggle users to include in the allowlist. Turning all off switches back to All Users.",
-      }),
-    );
+          : String(userId),
+    });
   }
 
-  // Manual user ID entry
-  container.appendChild(
-    createManualIdSection({
-      header: "Add User ID Manually",
-      placeholder: "123456789",
-      inputMode: "numeric",
-      draftValue: manualUserIdDraft,
-      errorFooter: manualUserInputError ?? ctx.errors.allowedUserIds,
-      footer:
-        "Useful to pre-authorize a Telegram user before the bot sees a message from them. Private /admin access for the owner is never restricted.",
-      onInput: (value) => {
-        manualUserIdDraft = value;
-        if (manualUserInputError) {
-          manualUserInputError = undefined;
-        }
-      },
-      onSubmit: (rawInput) => {
-        const raw = rawInput.trim();
-        const parsed = Number(raw);
-        if (!/^\d+$/.test(raw) || parsed <= 0) {
-          manualUserInputError =
-            "Enter a positive Telegram user ID (e.g. 123456789).";
-          haptics.error();
-          ctx.rerender();
-          return;
-        }
-        if (!Number.isSafeInteger(parsed)) {
-          manualUserInputError = "User ID is out of safe integer range.";
-          haptics.error();
-          ctx.rerender();
-          return;
-        }
-        manualUserIdDraft = "";
-        manualUserInputError = undefined;
-        if (!draft.allowedUserIds.includes(parsed)) {
-          haptics.selection();
-          ctx.updateDraft("allowedUserIds", [...draft.allowedUserIds, parsed], {
-            rerender: true,
-          });
-        } else {
-          ctx.rerender();
-          ctx.showToast("User already in allowlist");
-        }
-      },
-    }),
-  );
-
-  if (userAllowlistActive) {
-    container.appendChild(
-      createSection({
-        rows: [
-          createActionRow({
-            label: "Clear User Allowlist",
-            tone: "destructive",
-            onClick: () => {
-              haptics.impactLight();
-              ctx.updateDraft("allowedUserIds", [], { rerender: true });
-            },
-          }),
-        ],
-      }),
-    );
-  }
+  appendAccessAxis(container, ctx, {
+    axis: "user",
+    settingsKey: "allowedUserIds",
+    modeHeader: "User Access",
+    allLabel: "All Users",
+    allowlistHeader: "Allowed Users",
+    emptyText: "No users seen yet. Add a user ID below.",
+    inactiveFooter: "Add at least 1 user to activate — empty allows all.",
+    activeFooter: "Anonymous admins and channel posts can't match.",
+    placeholder: "123456789",
+    inputMode: "numeric",
+    inputAriaLabel: "User ID",
+    duplicateToast: "User already in allowlist",
+    maxLimitError: `At most ${MAX_ALLOWLIST_ITEMS} allowed user IDs are supported.`,
+    knownItems: userItems,
+    parseAndValidate: parseUserId,
+  });
 
   return container;
 }

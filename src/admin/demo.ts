@@ -461,6 +461,7 @@ function seedDemoData(
 export async function startDemoAdminServer(options?: {
   host?: string | undefined;
   port?: number | undefined;
+  empty?: boolean | undefined;
 }): Promise<DemoAdminServerHandle> {
   const host = options?.host ?? DEFAULT_DEMO_HOST;
   const port = options?.port ?? DEFAULT_DEMO_PORT;
@@ -478,7 +479,9 @@ export async function startDemoAdminServer(options?: {
     maxContextChars: 120_000,
   });
 
-  seedDemoData(store, settingsStore);
+  if (!options?.empty) {
+    seedDemoData(store, settingsStore);
+  }
 
   const botInfo: AdminBotInfo = {
     id: 712_345_678,
@@ -529,8 +532,10 @@ async function main(): Promise<void> {
   const host = Bun.env.DEMO_HOST?.trim() || DEFAULT_DEMO_HOST;
   const rawPort = Bun.env.DEMO_PORT?.trim();
   const port = rawPort ? Number(rawPort) : DEFAULT_DEMO_PORT;
+  const rawEmpty = Bun.env.DEMO_EMPTY?.trim().toLowerCase();
+  const empty = rawEmpty === "1" || rawEmpty === "true";
 
-  const handle = await startDemoAdminServer({ host, port });
+  const handle = await startDemoAdminServer({ host, port, empty });
   const base = handle.server.url;
   console.log(`Vesper Agent Admin Demo running at ${base}`);
   console.log(`  Light:     ${base}/?theme=light`);

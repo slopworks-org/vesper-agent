@@ -76,7 +76,7 @@ export function renderDiagnosticsScreen(ctx: ScreenContext): HTMLElement {
         }),
       ],
       footer:
-        "Existing groups joined before Privacy Mode was disabled still require removing and re-adding the bot, or granting it group admin rights.",
+        "Groups joined before disabling Privacy Mode need the bot re-added or made admin.",
     }),
   );
 
@@ -137,8 +137,6 @@ export function renderDiagnosticsScreen(ctx: ScreenContext): HTMLElement {
           },
         }),
       ],
-      footer:
-        "Reverts all runtime overrides stored in SQLite back to environment and default values.",
     }),
   );
 

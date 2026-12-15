@@ -26,7 +26,7 @@ export function renderThreadsScreen(ctx: ScreenContext): HTMLElement {
       el(
         "p",
         "tg-state-desc",
-        "Add the bot to a Telegram group chat and send a message to create a thread.",
+        "Add the bot to a group and send a message to start.",
       ),
     );
     container.appendChild(empty);
@@ -87,7 +87,6 @@ export function renderThreadsScreen(ctx: ScreenContext): HTMLElement {
     createSection({
       header: `Active Threads (${threads.length})`,
       rows,
-      footer: "Tap a thread to inspect compacted memory or clear its history.",
     }),
   );
 
@@ -275,7 +274,6 @@ export function renderThreadDetailScreen(
   // Actions
   container.appendChild(
     createSection({
-      header: "Actions",
       rows: [
         createActionRow({
           label:
@@ -295,8 +293,7 @@ export function renderThreadDetailScreen(
           },
         }),
       ],
-      footer:
-        "Clearing memory deletes stored messages and summaries for this thread and rotates its prompt-cache epoch.",
+      footer: "Clearing resets stored messages, summaries, and prompt cache.",
     }),
   );
 
