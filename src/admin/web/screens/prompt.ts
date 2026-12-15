@@ -43,11 +43,17 @@ export function renderPromptScreen(ctx: ScreenContext): HTMLElement {
     ctx.updateDraft("customInstructions", textarea.value);
     updateMeta(textarea.value);
   });
+  textarea.addEventListener("blur", () => {
+    ctx.flushSave();
+  });
 
+  clearBtn.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+  });
   clearBtn.addEventListener("click", () => {
     haptics.impactLight();
     textarea.value = "";
-    ctx.updateDraft("customInstructions", "");
+    ctx.updateDraft("customInstructions", "", { save: "immediate" });
     updateMeta("");
     textarea.focus();
   });
@@ -60,6 +66,7 @@ export function renderPromptScreen(ctx: ScreenContext): HTMLElement {
   container.appendChild(
     createSection({
       rows: [editorRow, bar],
+      errorKeys: ["customInstructions"],
       errorFooter: ctx.errors.customInstructions,
       footer: "Appended after Vesper's core instructions.",
     }),

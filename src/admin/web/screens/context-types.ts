@@ -1,6 +1,8 @@
 import type { RuntimeSettings } from "../../settings-store.ts";
 import type { AppData, Route } from "../state.ts";
 
+export type DraftSaveMode = "immediate" | "debounced" | "deferred";
+
 export interface ScreenContext {
   data: AppData;
   errors: Record<string, string>;
@@ -8,8 +10,9 @@ export interface ScreenContext {
   updateDraft: <K extends keyof RuntimeSettings>(
     key: K,
     value: RuntimeSettings[K],
-    options?: { rerender?: boolean },
+    options?: { rerender?: boolean; save?: DraftSaveMode },
   ) => void;
+  flushSave: () => void;
   rerender: () => void;
   showToast: (message: string) => void;
   resetAllSettings: () => Promise<void>;

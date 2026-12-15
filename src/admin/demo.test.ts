@@ -30,6 +30,9 @@ describe("startDemoAdminServer", () => {
     const shim = await shimRes.text();
     expect(shim).toContain("window.Telegram");
     expect(shim).toContain("initData");
+    expect(shim).toContain("BackButton");
+    expect(shim).not.toContain("tg-fallback-save");
+    expect(shim).not.toContain("syncDemoMainBtn");
 
     const initDataMatch = /initData:\s*"([^"]+)"/.exec(shim);
     expect(initDataMatch).not.toBeNull();

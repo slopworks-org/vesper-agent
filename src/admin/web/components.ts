@@ -65,11 +65,16 @@ export interface SectionOptions {
   headerAction?: HTMLElement | undefined;
   footer?: string | undefined;
   errorFooter?: string | undefined;
+  errorKeys?: readonly string[] | undefined;
   rows: readonly HTMLElement[];
 }
 
 export function createSection(options: SectionOptions): HTMLElement {
   const group = el("section", "tg-group");
+  if (options.errorKeys && options.errorKeys.length > 0) {
+    group.dataset.errorKeys = options.errorKeys.join(",");
+    group.dataset.defaultFooter = options.footer ?? "";
+  }
 
   if (options.header) {
     if (options.headerAction) {
@@ -240,6 +245,7 @@ export function createRadioRow(options: {
 export function createInputRow(options: {
   label?: string | undefined;
   subtitle?: string | undefined;
+  fieldKey?: string | undefined;
   value: string;
   placeholder?: string | undefined;
   unit?: string | undefined;
@@ -248,6 +254,7 @@ export function createInputRow(options: {
   alignLeft?: boolean | undefined;
   error?: boolean | undefined;
   onInput: (value: string) => void;
+  onBlur?: (() => void) | undefined;
 }): HTMLElement {
   const row = el("div", "tg-row");
 
@@ -266,6 +273,9 @@ export function createInputRow(options: {
     `tg-inline-input${options.alignLeft ? " tg-inline-input--left" : ""}${options.monospace ? " tg-inline-input--mono" : ""}${options.error ? " tg-inline-input--error" : ""}`,
   );
   input.type = "text";
+  if (options.fieldKey) {
+    input.dataset.fieldKey = options.fieldKey;
+  }
   input.value = options.value;
   if (options.placeholder) {
     input.placeholder = options.placeholder;
@@ -280,6 +290,11 @@ export function createInputRow(options: {
   input.addEventListener("input", () => {
     options.onInput(input.value);
   });
+  if (options.onBlur) {
+    input.addEventListener("blur", () => {
+      options.onBlur?.();
+    });
+  }
 
   wrap.appendChild(input);
   if (options.unit) {

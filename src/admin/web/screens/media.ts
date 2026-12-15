@@ -81,6 +81,7 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
         }),
         createInputRow({
           label: "Max Single Image",
+          fieldKey: "maxImageBytes",
           value: bytesToMbText(draft.maxImageBytes),
           unit: "MB",
           inputMode: "decimal",
@@ -88,9 +89,11 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
           onInput: (val) => {
             ctx.updateDraft("maxImageBytes", mbTextToBytes(val));
           },
+          onBlur: ctx.flushSave,
         }),
         createInputRow({
           label: "Max Total Payload",
+          fieldKey: "maxTotalImageBytesPerRequest",
           value: bytesToMbText(draft.maxTotalImageBytesPerRequest),
           unit: "MB",
           inputMode: "decimal",
@@ -98,9 +101,11 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
           onInput: (val) => {
             ctx.updateDraft("maxTotalImageBytesPerRequest", mbTextToBytes(val));
           },
+          onBlur: ctx.flushSave,
         }),
         createInputRow({
           label: "Max Photo Dimension",
+          fieldKey: "maxPhotoDimension",
           value: Number.isFinite(draft.maxPhotoDimension)
             ? String(draft.maxPhotoDimension)
             : "",
@@ -110,7 +115,14 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
           onInput: (val) => {
             ctx.updateDraft("maxPhotoDimension", parseIntOrNaN(val));
           },
+          onBlur: ctx.flushSave,
         }),
+      ],
+      errorKeys: [
+        "maxImagesPerRequest",
+        "maxImageBytes",
+        "maxTotalImageBytesPerRequest",
+        "maxPhotoDimension",
       ],
       errorFooter: limitError,
       footer:
@@ -128,6 +140,7 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
       rows: [
         createInputRow({
           label: "Album Debounce",
+          fieldKey: "mediaGroupDebounceMs",
           value: Number.isFinite(draft.mediaGroupDebounceMs)
             ? String(draft.mediaGroupDebounceMs)
             : "",
@@ -137,9 +150,11 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
           onInput: (val) => {
             ctx.updateDraft("mediaGroupDebounceMs", parseIntOrNaN(val));
           },
+          onBlur: ctx.flushSave,
         }),
         createInputRow({
           label: "Album Max Wait",
+          fieldKey: "mediaGroupMaxWaitMs",
           value: Number.isFinite(draft.mediaGroupMaxWaitMs)
             ? String(draft.mediaGroupMaxWaitMs)
             : "",
@@ -149,8 +164,10 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
           onInput: (val) => {
             ctx.updateDraft("mediaGroupMaxWaitMs", parseIntOrNaN(val));
           },
+          onBlur: ctx.flushSave,
         }),
       ],
+      errorKeys: ["mediaGroupDebounceMs", "mediaGroupMaxWaitMs"],
       errorFooter: albumError,
       footer: "Wait window to group multi-photo albums into one turn.",
     }),

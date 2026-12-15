@@ -10,27 +10,6 @@ interface TelegramThemeParams {
   destructive_text_color?: string;
 }
 
-interface TelegramMainButton {
-  text: string;
-  isVisible: boolean;
-  isActive: boolean;
-  show(): void;
-  hide(): void;
-  enable(): void;
-  disable(): void;
-  showProgress(leaveActive?: boolean): void;
-  hideProgress(): void;
-  setParams(params: {
-    text?: string;
-    color?: string;
-    text_color?: string;
-    is_active?: boolean;
-    is_visible?: boolean;
-  }): void;
-  onClick(callback: () => void): void;
-  offClick(callback: () => void): void;
-}
-
 interface TelegramBackButton {
   isVisible: boolean;
   show(): void;
@@ -56,7 +35,7 @@ interface TelegramWebApp {
   version: string;
   colorScheme: "light" | "dark";
   themeParams: TelegramThemeParams;
-  MainButton: TelegramMainButton;
+  MainButton?: { hide(): void };
   BackButton: TelegramBackButton;
   HapticFeedback: TelegramHapticFeedback;
   ready(): void;
@@ -104,10 +83,6 @@ export function getTelegramInitData(): string {
   return getWebApp()?.initData ?? "";
 }
 
-export function hasNativeMainButton(): boolean {
-  return isRealTelegramClient(getWebApp());
-}
-
 function syncThemeToDocument(): void {
   const tg = getWebApp();
   const root = document.documentElement;
@@ -143,6 +118,11 @@ export function initTelegramWebApp(): void {
   if (tg) {
     tg.ready();
     tg.expand();
+    try {
+      tg.MainButton?.hide();
+    } catch {
+      // Ignore if unsupported.
+    }
     if (tg.isVersionAtLeast("7.7") && tg.disableVerticalSwipes) {
       try {
         tg.disableVerticalSwipes();
@@ -209,53 +189,6 @@ export function setClosingConfirmation(enabled: boolean): void {
     tg.enableClosingConfirmation();
   } else {
     tg.disableClosingConfirmation();
-  }
-}
-
-export function syncMainButton(params: {
-  visible: boolean;
-  text: string;
-  active: boolean;
-  loading: boolean;
-}): void {
-  const tg = getWebApp();
-  if (!isRealTelegramClient(tg)) {
-    return;
-  }
-
-  if (!params.visible) {
-    tg.MainButton.hideProgress();
-    tg.MainButton.hide();
-    return;
-  }
-
-  tg.MainButton.setParams({
-    text: params.text,
-    is_active: params.active && !params.loading,
-    is_visible: true,
-    color: params.active
-      ? (tg.themeParams.button_color ?? "#007aff")
-      : (tg.themeParams.hint_color ?? "#8e8e93"),
-    text_color: tg.themeParams.button_text_color ?? "#ffffff",
-  });
-
-  if (params.loading) {
-    tg.MainButton.showProgress(false);
-    tg.MainButton.disable();
-  } else {
-    tg.MainButton.hideProgress();
-    if (params.active) {
-      tg.MainButton.enable();
-    } else {
-      tg.MainButton.disable();
-    }
-  }
-}
-
-export function bindMainButton(handler: () => void): void {
-  const tg = getWebApp();
-  if (isRealTelegramClient(tg)) {
-    tg.MainButton.onClick(handler);
   }
 }
 

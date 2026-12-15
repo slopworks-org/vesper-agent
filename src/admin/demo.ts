@@ -188,9 +188,7 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
   }
   rootStyle.setProperty("--tg-viewport-stable-height", "100dvh");
 
-  const mainButtonHandlers = new Set();
   const backButtonHandlers = new Set();
-  let demoMainBtnEl = null;
   let demoBackBarEl = null;
 
   const syncDemoBackBar = (visible) => {
@@ -218,40 +216,6 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
       document.body.appendChild(demoBackBarEl);
     }
     rootStyle.setProperty("--tg-content-safe-area-inset-top", "44px");
-  };
-
-  const syncDemoMainBtn = (state) => {
-    if (!state.isVisible) {
-      if (demoMainBtnEl) {
-        demoMainBtnEl.remove();
-        demoMainBtnEl = null;
-      }
-      return;
-    }
-    if (!demoMainBtnEl) {
-      demoMainBtnEl = document.createElement("button");
-      demoMainBtnEl.type = "button";
-      demoMainBtnEl.className = "tg-fallback-save";
-      demoMainBtnEl.addEventListener("click", () => {
-        if (!demoMainBtnEl.disabled) {
-          for (const fn of mainButtonHandlers) fn();
-        }
-      });
-      document.body.appendChild(demoMainBtnEl);
-    }
-    demoMainBtnEl.textContent = state.loading ? "Saving…" : state.text;
-    demoMainBtnEl.disabled = !state.isActive || state.loading;
-    if (state.color) demoMainBtnEl.style.background = state.color;
-    if (state.textColor) demoMainBtnEl.style.color = state.textColor;
-  };
-
-  const mainState = {
-    text: "Save Changes",
-    isVisible: false,
-    isActive: true,
-    loading: false,
-    color: themeParams.button_color,
-    textColor: themeParams.button_text_color,
   };
 
   window.Telegram = {
@@ -288,26 +252,7 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
         selectionChanged() {},
       },
       MainButton: {
-        get text() { return mainState.text; },
-        set text(v) { mainState.text = v; syncDemoMainBtn(mainState); },
-        get isVisible() { return mainState.isVisible; },
-        get isActive() { return mainState.isActive; },
-        show() { mainState.isVisible = true; syncDemoMainBtn(mainState); },
-        hide() { mainState.isVisible = false; syncDemoMainBtn(mainState); },
-        enable() { mainState.isActive = true; syncDemoMainBtn(mainState); },
-        disable() { mainState.isActive = false; syncDemoMainBtn(mainState); },
-        showProgress() { mainState.loading = true; syncDemoMainBtn(mainState); },
-        hideProgress() { mainState.loading = false; syncDemoMainBtn(mainState); },
-        setParams(p) {
-          if (p.text !== undefined) mainState.text = p.text;
-          if (p.is_visible !== undefined) mainState.isVisible = p.is_visible;
-          if (p.is_active !== undefined) mainState.isActive = p.is_active;
-          if (p.color !== undefined) mainState.color = p.color;
-          if (p.text_color !== undefined) mainState.textColor = p.text_color;
-          syncDemoMainBtn(mainState);
-        },
-        onClick(fn) { mainButtonHandlers.add(fn); },
-        offClick(fn) { mainButtonHandlers.delete(fn); },
+        hide() {},
       },
       BackButton: {
         isVisible: false,
@@ -503,7 +448,7 @@ function seedDemoData(
     kind: "message",
     role: "user",
     content:
-      "Elena: Love using Telegram's native MainButton instead of a web Save button.",
+      "Elena: Love how settings autosave immediately instead of needing a Save button.",
     telegramMessageId: 202,
     senderId: demoUserIds.Elena,
     senderName: "Elena",

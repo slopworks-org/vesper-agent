@@ -16,12 +16,16 @@ function parseIntOrNaN(raw: string): number {
   return Number(cleaned);
 }
 
-function makeLegend(color: string, text: string): HTMLElement {
+function makeLegend(
+  color: string,
+  text: string,
+): { item: HTMLElement; label: Text } {
   const item = el("span", "tg-legend-item");
   const dot = el("span", "tg-legend-dot");
   dot.style.background = color;
-  item.append(dot, document.createTextNode(text));
-  return item;
+  const label = document.createTextNode(text);
+  item.append(dot, label);
+  return { item, label };
 }
 
 export function renderContextScreen(ctx: ScreenContext): HTMLElement {
@@ -48,25 +52,28 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
   budgetCard.appendChild(bar);
 
   const legend = el("div", "tg-budget-legend");
-  const retainChars = Math.floor((draft.maxContextChars * retainPct) / 100);
-  const summaryChars = Math.floor((draft.maxContextChars * summaryPct) / 100);
-
-  legend.append(
-    makeLegend(
-      "var(--button)",
-      `Tail ${retainPct}% (${formatCompactNumber(retainChars)})`,
-    ),
-    makeLegend(
-      "var(--budget-summary)",
-      summaryPct > 0
-        ? `Memory ${summaryPct}% (${formatCompactNumber(summaryChars)})`
-        : "Memory Off",
-    ),
-    makeLegend(
-      "color-mix(in srgb, var(--hint) 45%, transparent)",
-      `Headroom ${headroomPct}%`,
-    ),
+  const retainLegend = makeLegend("var(--button)", "");
+  const summaryLegend = makeLegend("var(--budget-summary)", "");
+  const headroomLegend = makeLegend(
+    "color-mix(in srgb, var(--hint) 45%, transparent)",
+    `Headroom ${headroomPct}%`,
   );
+
+  const updateBudgetLegend = (maxContextChars: number): void => {
+    const valid = Number.isFinite(maxContextChars) && maxContextChars >= 0;
+    const retainLabel = valid
+      ? formatCompactNumber(Math.floor((maxContextChars * retainPct) / 100))
+      : "—";
+    const summaryLabel = valid
+      ? formatCompactNumber(Math.floor((maxContextChars * summaryPct) / 100))
+      : "—";
+    retainLegend.label.nodeValue = `Tail ${retainPct}% (${retainLabel})`;
+    summaryLegend.label.nodeValue =
+      summaryPct > 0 ? `Memory ${summaryPct}% (${summaryLabel})` : "Memory Off";
+  };
+
+  updateBudgetLegend(draft.maxContextChars);
+  legend.append(retainLegend.item, summaryLegend.item, headroomLegend.item);
   budgetCard.appendChild(legend);
 
   container.appendChild(
@@ -89,6 +96,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
       rows: [
         createInputRow({
           label: "Max Context Budget",
+          fieldKey: "maxContextChars",
           value: Number.isFinite(draft.maxContextChars)
             ? String(draft.maxContextChars)
             : "",
@@ -96,8 +104,11 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
           inputMode: "numeric",
           error: Boolean(ctx.errors.maxContextChars),
           onInput: (val) => {
-            ctx.updateDraft("maxContextChars", parseIntOrNaN(val));
+            const next = parseIntOrNaN(val);
+            ctx.updateDraft("maxContextChars", next);
+            updateBudgetLegend(next);
           },
+          onBlur: ctx.flushSave,
         }),
         createChipRow({
           items: [
@@ -146,6 +157,12 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
           },
         }),
       ],
+      errorKeys: [
+        "maxContextChars",
+        "retainContextPercent",
+        "maxSummaryPercent",
+        "maxRecentSummaries",
+      ],
       errorFooter: contextError,
       footer:
         "Older turns compact into summaries when context exceeds the max budget.",
@@ -171,6 +188,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
         }),
         createInputRow({
           label: "Image Context Weight",
+          fieldKey: "imageContextCharWeight",
           value: Number.isFinite(draft.imageContextCharWeight)
             ? String(draft.imageContextCharWeight)
             : "",
@@ -180,8 +198,10 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
           onInput: (val) => {
             ctx.updateDraft("imageContextCharWeight", parseIntOrNaN(val));
           },
+          onBlur: ctx.flushSave,
         }),
       ],
+      errorKeys: ["maxActiveImages", "imageContextCharWeight"],
       errorFooter: imageAccountingError,
       footer:
         "Character weight counted per active image toward the context budget.",
