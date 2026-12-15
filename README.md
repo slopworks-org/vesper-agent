@@ -129,7 +129,7 @@ Production deployments use **long polling** (`drop_pending_updates: false`):
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for planned milestones and tracked GitHub issues.
+Planned milestones and tracked work live in [GitHub Milestones](https://github.com/slopworks-org/vesper-agent/milestones).
 
 ## License
 
