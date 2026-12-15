@@ -111,6 +111,7 @@ textarea {
   min-height: var(--viewport-height);
   width: 100%;
   overflow-x: clip;
+  overflow-anchor: none;
   padding-top: calc(var(--safe-top) + var(--content-safe-top));
   padding-bottom: calc(var(--safe-bottom) + var(--content-safe-bottom) + 28px);
   padding-left: var(--safe-left);

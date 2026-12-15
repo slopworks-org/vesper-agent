@@ -1,0 +1,193 @@
+import { describe, expect, test } from "bun:test";
+import {
+  buildNavStackForRoute,
+  buildRouteUrl,
+  parseRouteFromSearch,
+  routesEqual,
+} from "./routing.ts";
+import type { Route } from "./state.ts";
+
+describe("parseRouteFromSearch", () => {
+  test("returns home for empty search, home screen, or unknown screen", () => {
+    expect(parseRouteFromSearch("")).toEqual({ name: "home" });
+    expect(parseRouteFromSearch("?theme=dark")).toEqual({ name: "home" });
+    expect(parseRouteFromSearch("?screen=home")).toEqual({ name: "home" });
+    expect(parseRouteFromSearch("?screen=nonexistent")).toEqual({
+      name: "home",
+    });
+  });
+
+  test("parses every valid nested screen", () => {
+    const screens: Array<Exclude<Route["name"], "home" | "thread-detail">> = [
+      "model",
+      "prompt",
+      "access",
+      "context",
+      "media",
+      "threads",
+      "diagnostics",
+    ];
+    for (const screen of screens) {
+      expect(parseRouteFromSearch(`?theme=dark&screen=${screen}`)).toEqual({
+        name: screen,
+      });
+    }
+  });
+
+  test("parses thread-detail with explicit, encoded, and fallback thread keys", () => {
+    expect(
+      parseRouteFromSearch("?screen=thread-detail&thread=-1002145980112"),
+    ).toEqual({
+      name: "thread-detail",
+      threadKey: "-1002145980112",
+    });
+
+    expect(
+      parseRouteFromSearch(
+        `?screen=thread-detail&thread=${encodeURIComponent("chat:-100123:topic:4")}`,
+      ),
+    ).toEqual({
+      name: "thread-detail",
+      threadKey: "chat:-100123:topic:4",
+    });
+
+    expect(parseRouteFromSearch("?screen=thread-detail", "fallback-1")).toEqual(
+      {
+        name: "thread-detail",
+        threadKey: "fallback-1",
+      },
+    );
+
+    expect(
+      parseRouteFromSearch("?screen=thread-detail&thread=", "fallback-1"),
+    ).toEqual({
+      name: "thread-detail",
+      threadKey: "fallback-1",
+    });
+  });
+
+  test("falls back to home for thread-detail when neither query nor fallback exists", () => {
+    expect(parseRouteFromSearch("?screen=thread-detail")).toEqual({
+      name: "home",
+    });
+    expect(parseRouteFromSearch("?screen=thread-detail&thread=", "")).toEqual({
+      name: "home",
+    });
+  });
+});
+
+describe("buildNavStackForRoute", () => {
+  test("builds stack for home, nested screens, and thread-detail", () => {
+    expect(buildNavStackForRoute({ name: "home" })).toEqual([{ name: "home" }]);
+
+    expect(buildNavStackForRoute({ name: "context" })).toEqual([
+      { name: "home" },
+      { name: "context" },
+    ]);
+
+    expect(
+      buildNavStackForRoute({
+        name: "thread-detail",
+        threadKey: "chat:-100123:topic:4",
+      }),
+    ).toEqual([
+      { name: "home" },
+      { name: "threads" },
+      { name: "thread-detail", threadKey: "chat:-100123:topic:4" },
+    ]);
+  });
+});
+
+describe("buildRouteUrl", () => {
+  const hash = "#tgWebAppData=user%3D123&tgWebAppPlatform=ios";
+
+  test("preserves hash, unrelated query params, and non-root pathname", () => {
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/admin/",
+          search: "?theme=dark&foo=bar",
+          hash,
+        },
+        { name: "threads" },
+      ),
+    ).toBe(`/admin/?theme=dark&foo=bar&screen=threads${hash}`);
+  });
+
+  test("sets screen and thread on thread-detail", () => {
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?theme=dark",
+          hash,
+        },
+        { name: "thread-detail", threadKey: "chat:-100123:topic:4" },
+      ),
+    ).toBe(
+      `/?theme=dark&screen=thread-detail&thread=chat%3A-100123%3Atopic%3A4${hash}`,
+    );
+  });
+
+  test("removes thread when navigating to non-thread-detail screen", () => {
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/admin/",
+          search: "?theme=dark&screen=thread-detail&thread=chat%3A-100123",
+          hash,
+        },
+        { name: "threads" },
+      ),
+    ).toBe(`/admin/?theme=dark&screen=threads${hash}`);
+  });
+
+  test("removes screen and thread when navigating to home", () => {
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/admin/",
+          search: "?theme=dark&foo=bar&screen=thread-detail&thread=-100123",
+          hash,
+        },
+        { name: "home" },
+      ),
+    ).toBe(`/admin/?theme=dark&foo=bar${hash}`);
+
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?screen=model",
+          hash,
+        },
+        { name: "home" },
+      ),
+    ).toBe(`/${hash}`);
+  });
+});
+
+describe("routesEqual", () => {
+  test("compares standard and thread-detail routes accurately", () => {
+    expect(routesEqual({ name: "home" }, { name: "home" })).toBe(true);
+    expect(routesEqual({ name: "home" }, { name: "threads" })).toBe(false);
+    expect(
+      routesEqual(
+        { name: "thread-detail", threadKey: "abc" },
+        { name: "thread-detail", threadKey: "abc" },
+      ),
+    ).toBe(true);
+    expect(
+      routesEqual(
+        { name: "thread-detail", threadKey: "abc" },
+        { name: "thread-detail", threadKey: "def" },
+      ),
+    ).toBe(false);
+    expect(
+      routesEqual(
+        { name: "thread-detail", threadKey: "abc" },
+        { name: "threads" },
+      ),
+    ).toBe(false);
+  });
+});

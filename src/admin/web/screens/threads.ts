@@ -79,7 +79,6 @@ export function renderThreadsScreen(ctx: ScreenContext): HTMLElement {
     row.addEventListener("click", () => {
       haptics.impactLight();
       ctx.navigate({ name: "thread-detail", threadKey: thread.threadKey });
-      void ctx.loadThreadDetail(thread.threadKey);
     });
     return row;
   });

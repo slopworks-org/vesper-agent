@@ -2,6 +2,12 @@ import type { RuntimeSettings } from "../settings-store.ts";
 import { adminApi, ApiError } from "./api.ts";
 import { createIconSvg, createSection, el } from "./components.ts";
 import {
+  buildNavStackForRoute,
+  buildRouteUrl,
+  parseRouteFromSearch,
+  routesEqual,
+} from "./routing.ts";
+import {
   renderAccessScreen,
   resetAccessScreenState,
 } from "./screens/access.ts";
@@ -55,12 +61,151 @@ let fallbackSaveBtn: HTMLButtonElement | null = null;
 interface NavEntry {
   route: Route;
   scrollY: number;
+  historyBacked: boolean;
 }
 
-const navStack: NavEntry[] = [{ route: { name: "home" }, scrollY: 0 }];
+interface AdminHistoryState {
+  adminSession: string;
+  historyIndex: number;
+}
+
+const HISTORY_SESSION_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+const navStack: NavEntry[] = [
+  { route: { name: "home" }, scrollY: 0, historyBacked: false },
+];
+let currentHistoryIndex = 0;
+let pendingHistoryBacks = 0;
+let threadDetailRequestId = 0;
+let pendingScrollRaf: number | null = null;
+let focusScrollTimer: ReturnType<typeof setTimeout> | undefined;
+let detachScrollCancelListeners: (() => void) | null = null;
 
 function currentRoute(): Route {
   return navStack.at(-1)?.route ?? { name: "home" };
+}
+
+function buildHistoryState(historyIndex: number): AdminHistoryState {
+  return {
+    adminSession: HISTORY_SESSION_ID,
+    historyIndex,
+  };
+}
+
+function isAdminHistoryState(value: unknown): value is AdminHistoryState {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "adminSession" in value &&
+    value.adminSession === HISTORY_SESSION_ID &&
+    "historyIndex" in value &&
+    typeof value.historyIndex === "number"
+  );
+}
+
+function replaceHistoryForCurrentRoute(): void {
+  try {
+    window.history.replaceState(
+      buildHistoryState(currentHistoryIndex),
+      "",
+      buildRouteUrl(window.location, currentRoute()),
+    );
+  } catch {
+    // Restricted WebViews or history rate limits may reject replaceState
+  }
+}
+
+function pushHistoryForRoute(route: Route): boolean {
+  const nextIndex = currentHistoryIndex + 1;
+  try {
+    window.history.pushState(
+      buildHistoryState(nextIndex),
+      "",
+      buildRouteUrl(window.location, route),
+    );
+    currentHistoryIndex = nextIndex;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function cancelPendingScrollReset(): void {
+  if (pendingScrollRaf !== null) {
+    cancelAnimationFrame(pendingScrollRaf);
+    pendingScrollRaf = null;
+  }
+  if (detachScrollCancelListeners) {
+    detachScrollCancelListeners();
+    detachScrollCancelListeners = null;
+  }
+}
+
+function getScrollY(): number {
+  return Math.max(
+    window.scrollY,
+    document.documentElement.scrollTop,
+    document.body?.scrollTop ?? 0,
+  );
+}
+
+function applyScrollTop(top: number): void {
+  window.scrollTo({ top, left: 0, behavior: "instant" });
+  window.scrollTo(0, top);
+  document.documentElement.scrollTop = top;
+  if (document.body) {
+    document.body.scrollTop = top;
+  }
+}
+
+function scrollAfterTransition(top: number): void {
+  cancelPendingScrollReset();
+  applyScrollTop(top);
+
+  const onUserInput = (): void => {
+    cancelPendingScrollReset();
+  };
+  const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+  for (const eventName of events) {
+    window.addEventListener(eventName, onUserInput, { passive: true });
+  }
+  detachScrollCancelListeners = () => {
+    for (const eventName of events) {
+      window.removeEventListener(eventName, onUserInput);
+    }
+  };
+
+  pendingScrollRaf = requestAnimationFrame(() => {
+    pendingScrollRaf = null;
+    if (detachScrollCancelListeners) {
+      detachScrollCancelListeners();
+      detachScrollCancelListeners = null;
+    }
+    applyScrollTop(top);
+  });
+}
+
+function blurActiveElement(): void {
+  if (focusScrollTimer !== undefined) {
+    clearTimeout(focusScrollTimer);
+    focusScrollTimer = undefined;
+  }
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== document.body) {
+    active.blur();
+  }
+}
+
+function syncAccessScreenReset(
+  fromRoute: Route | undefined,
+  toRoute: Route,
+): void {
+  if (fromRoute?.name === "access" || toRoute.name === "access") {
+    resetAccessScreenState();
+  }
 }
 
 function showToast(message: string): void {
@@ -350,24 +495,44 @@ async function handleRefreshThreads(): Promise<void> {
   }
 }
 
-async function handleLoadThreadDetail(threadKey: string): Promise<void> {
+async function handleLoadThreadDetail(
+  threadKey: string,
+  options?: { skipInitialRender?: boolean },
+): Promise<void> {
   if (!data) {
     return;
   }
+  const requestId = ++threadDetailRequestId;
   setThreadDetailLoading(threadKey);
-  renderCurrentScreen("none");
+  if (!options?.skipInitialRender) {
+    renderCurrentScreen("none");
+  }
 
   try {
     const res = await adminApi.getThreadDetail(threadKey);
-    data.threadDetails.set(threadKey, res.thread);
+    if (data) {
+      data.threadDetails.set(threadKey, res.thread);
+    }
   } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to load thread details.",
-    );
+    if (requestId === threadDetailRequestId) {
+      const active = currentRoute();
+      if (active.name === "thread-detail" && active.threadKey === threadKey) {
+        haptics.error();
+        await showNativeAlert(
+          error instanceof Error
+            ? error.message
+            : "Failed to load thread details.",
+        );
+      }
+    }
   } finally {
-    setThreadDetailLoading(null);
-    renderCurrentScreen("none");
+    if (requestId === threadDetailRequestId) {
+      setThreadDetailLoading(null);
+      const active = currentRoute();
+      if (active.name === "thread-detail" && active.threadKey === threadKey) {
+        renderCurrentScreen("none");
+      }
+    }
   }
 }
 
@@ -448,33 +613,136 @@ async function handleClearThread(threadKey: string): Promise<void> {
 
 function navigate(route: Route): void {
   const top = navStack.at(-1);
+  if (top && routesEqual(top.route, route)) {
+    return;
+  }
   if (top) {
-    top.scrollY = window.scrollY;
+    top.scrollY = getScrollY();
   }
-  if (route.name === "access" || top?.route.name === "access") {
-    resetAccessScreenState();
+  pendingHistoryBacks = 0;
+  syncAccessScreenReset(top?.route, route);
+  const historyBacked = pushHistoryForRoute(route);
+  navStack.push({ route, scrollY: 0, historyBacked });
+  if (route.name === "thread-detail") {
+    void handleLoadThreadDetail(route.threadKey, {
+      skipInitialRender: true,
+    });
   }
-  navStack.push({ route, scrollY: 0 });
+  blurActiveElement();
   renderCurrentScreen("push");
-  window.scrollTo({ top: 0, behavior: "instant" });
   syncChrome();
+  scrollAfterTransition(0);
 }
 
 function goBack(): void {
-  if (navStack.length <= 1) {
+  if (navStack.length <= 1 || pendingHistoryBacks > 0) {
     return;
   }
   haptics.impactLight();
+  const top = navStack.at(-1);
+  if (top?.historyBacked && currentHistoryIndex > 0) {
+    pendingHistoryBacks += 1;
+    try {
+      window.history.back();
+      return;
+    } catch {
+      pendingHistoryBacks = Math.max(0, pendingHistoryBacks - 1);
+    }
+  }
   const popped = navStack.pop();
-  if (popped?.route.name === "access") {
+  const target = navStack.at(-1);
+  if (target) {
+    syncAccessScreenReset(popped?.route, target.route);
+  } else if (popped?.route.name === "access") {
     resetAccessScreenState();
   }
-  const target = navStack.at(-1);
+  replaceHistoryForCurrentRoute();
+  blurActiveElement();
   renderCurrentScreen("pop");
-  if (target) {
-    window.scrollTo({ top: target.scrollY, behavior: "instant" });
-  }
   syncChrome();
+  scrollAfterTransition(target?.scrollY ?? 0);
+}
+
+function handlePopState(event: PopStateEvent): void {
+  pendingHistoryBacks = Math.max(0, pendingHistoryBacks - 1);
+  if (!data) {
+    return;
+  }
+  currentHistoryIndex = isAdminHistoryState(event.state)
+    ? event.state.historyIndex
+    : 0;
+
+  const nextRoute = parseRouteFromSearch(
+    window.location.search,
+    data.threads[0]?.threadKey,
+  );
+  if (routesEqual(currentRoute(), nextRoute)) {
+    replaceHistoryForCurrentRoute();
+    return;
+  }
+
+  let existingIndex = -1;
+  for (let i = navStack.length - 2; i >= 0; i -= 1) {
+    const entry = navStack[i];
+    if (entry && routesEqual(entry.route, nextRoute)) {
+      existingIndex = i;
+      break;
+    }
+  }
+
+  const previousTop = navStack.at(-1);
+  if (existingIndex >= 0) {
+    navStack.splice(existingIndex + 1);
+    const target = navStack[existingIndex];
+    if (target) {
+      syncAccessScreenReset(previousTop?.route, target.route);
+    }
+    blurActiveElement();
+    renderCurrentScreen("pop");
+    syncChrome();
+    scrollAfterTransition(target?.scrollY ?? 0);
+    return;
+  }
+
+  if (previousTop) {
+    previousTop.scrollY = getScrollY();
+  }
+  syncAccessScreenReset(previousTop?.route, nextRoute);
+
+  const homeScrollY =
+    navStack[0]?.route.name === "home" ? navStack[0].scrollY : 0;
+  if (
+    nextRoute.name === "thread-detail" &&
+    previousTop?.route.name === "threads"
+  ) {
+    navStack.push({
+      route: nextRoute,
+      scrollY: 0,
+      historyBacked: currentHistoryIndex > 0,
+    });
+  } else {
+    const rebuiltRoutes = buildNavStackForRoute(nextRoute);
+    const rebuilt = rebuiltRoutes.map((route, index) => ({
+      route,
+      scrollY: index === 0 && route.name === "home" ? homeScrollY : 0,
+      historyBacked:
+        index === rebuiltRoutes.length - 1 ? currentHistoryIndex > 0 : false,
+    }));
+    navStack.splice(0, navStack.length, ...rebuilt);
+  }
+
+  if (
+    nextRoute.name === "thread-detail" &&
+    !data.threadDetails.has(nextRoute.threadKey)
+  ) {
+    void handleLoadThreadDetail(nextRoute.threadKey, {
+      skipInitialRender: true,
+    });
+  }
+  blurActiveElement();
+  renderCurrentScreen("push");
+  syncChrome();
+  scrollAfterTransition(0);
 }
 
 function createScreenContext(): ScreenContext {
@@ -508,7 +776,6 @@ function createScreenContext(): ScreenContext {
     resetAllSettings: handleResetAllSettings,
     reapplyGroupSettings: handleReapplyGroupSettings,
     refreshThreads: handleRefreshThreads,
-    loadThreadDetail: handleLoadThreadDetail,
     compactThread: handleCompactThread,
     clearThread: handleClearThread,
   };
@@ -561,39 +828,28 @@ function renderCurrentScreen(
   appEl.replaceChildren(screen);
 }
 
-function applyInitialRouteFromQuery(): void {
-  const params = new URLSearchParams(window.location.search);
-  const screen = params.get("screen");
-  if (!screen || screen === "home") {
-    return;
-  }
-
-  switch (screen) {
-    case "model":
-    case "prompt":
-    case "access":
-    case "context":
-    case "media":
-    case "threads":
-    case "diagnostics":
-      navStack.push({ route: { name: screen }, scrollY: 0 });
-      return;
-    case "thread-detail": {
-      const threadKey = params.get("thread") ?? data?.threads[0]?.threadKey;
-      if (threadKey) {
-        navStack.push({ route: { name: "threads" }, scrollY: 0 });
-        navStack.push({
-          route: { name: "thread-detail", threadKey },
-          scrollY: 0,
-        });
-        void handleLoadThreadDetail(threadKey);
-      }
-      return;
-    }
-  }
+function applyInitialRouteFromQuery(): Route {
+  const initialRoute = parseRouteFromSearch(
+    window.location.search,
+    data?.threads[0]?.threadKey,
+  );
+  const initialStack = buildNavStackForRoute(initialRoute).map((route) => ({
+    route,
+    scrollY: 0,
+    historyBacked: false,
+  }));
+  navStack.splice(0, navStack.length, ...initialStack);
+  replaceHistoryForCurrentRoute();
+  return initialRoute;
 }
 
 async function boot(): Promise<void> {
+  pendingHistoryBacks = 0;
+  navStack.splice(0, navStack.length, {
+    route: { name: "home" },
+    scrollY: 0,
+    historyBacked: false,
+  });
   renderSkeleton();
   try {
     const res = await adminApi.getState();
@@ -609,9 +865,18 @@ async function boot(): Promise<void> {
       threadDetails: new Map(),
     };
     serverErrors = {};
-    applyInitialRouteFromQuery();
+    const initialRoute = applyInitialRouteFromQuery();
+    if (initialRoute.name === "access") {
+      resetAccessScreenState();
+    }
+    if (initialRoute.name === "thread-detail") {
+      void handleLoadThreadDetail(initialRoute.threadKey, {
+        skipInitialRender: true,
+      });
+    }
     renderCurrentScreen("fade");
     syncChrome();
+    scrollAfterTransition(0);
   } catch (error) {
     data = null;
     if (error instanceof ApiError) {
@@ -670,12 +935,26 @@ document.addEventListener("focusin", (event) => {
     target instanceof HTMLInputElement ||
     target instanceof HTMLTextAreaElement
   ) {
-    setTimeout(() => {
-      target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    if (focusScrollTimer !== undefined) {
+      clearTimeout(focusScrollTimer);
+    }
+    focusScrollTimer = setTimeout(() => {
+      focusScrollTimer = undefined;
+      if (target.isConnected) {
+        target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
     }, 140);
   }
 });
 
+try {
+  if ("scrollRestoration" in window.history) {
+    window.history.scrollRestoration = "manual";
+  }
+} catch {
+  // Restricted WebViews may disallow mutating scrollRestoration
+}
+window.addEventListener("popstate", handlePopState);
 initTelegramWebApp();
 bindMainButton(() => {
   void handleSave();
