@@ -352,7 +352,8 @@ export function renderAccessScreen(ctx: ScreenContext): HTMLElement {
     allowlistHeader: "Allowed Users",
     emptyText: "No users seen yet. Add a user ID below.",
     inactiveFooter: "Add at least 1 user to activate — empty allows all.",
-    activeFooter: "Anonymous admins and channel posts can't match.",
+    activeFooter:
+      "All group messages still enter context; only listed users can trigger replies. Anonymous admins and channel posts can't match.",
     placeholder: "123456789",
     inputMode: "numeric",
     inputAriaLabel: "User ID",

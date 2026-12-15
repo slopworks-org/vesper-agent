@@ -1983,7 +1983,7 @@ describe("createBot", () => {
     }
   });
 
-  test("enforces combined chat + user allowlists across messages, replies, edits, and live settings updates", async () => {
+  test("ingests full chat context while restricting reply triggers with chat and user allowlists", async () => {
     const requests: AgentReplyRequest[] = [];
     const store = new ChatThreadStore(":memory:");
     const settingsStore = new RuntimeSettingsStore(store.getDatabase());
@@ -2051,7 +2051,7 @@ describe("createBot", () => {
       );
       expect(requests).toHaveLength(1);
 
-      // 2. Only allowedUserIds non-empty: allows listed user across any group, blocks unlisted & synthetic senders
+      // 2. Only allowedUserIds non-empty: all groups & senders enter context, only listed users trigger replies
       settingsStore.update({
         allowedChatIds: [],
         allowedUserIds: [101],
@@ -2069,6 +2069,7 @@ describe("createBot", () => {
       );
       expect(requests).toHaveLength(2);
 
+      // Unlisted user in -2002 does NOT trigger a reply, but message enters context
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 3,
@@ -2080,14 +2081,23 @@ describe("createBot", () => {
         }),
       );
       expect(requests).toHaveLength(2);
+      const chat2002Text = store
+        .getPromptSnapshot("-2002")
+        .messages.map((m) => m.content)
+        .join("\n");
+      expect(chat2002Text).toContain(
+        "Bob: @vesper_agent_bot user-only blocked",
+      );
 
-      // 3. Both allowedChatIds & allowedUserIds non-empty (AND rule)
+      // 3. Both allowedChatIds & allowedUserIds non-empty:
+      //    - unlisted chats are completely ignored (not stored, not replied to)
+      //    - allowed chats ingest ALL senders into context, but only listed verified users trigger replies
       settingsStore.update({
         allowedChatIds: [-1001],
         allowedUserIds: [101, 777000, 136817688, 1087968824],
       });
 
-      // Allowed user in unlisted chat -> blocked
+      // Allowed user in unlisted chat -> completely ignored (not stored, no reply)
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 4,
@@ -2099,8 +2109,14 @@ describe("createBot", () => {
         }),
       );
       expect(requests).toHaveLength(2);
+      expect(
+        store
+          .getPromptSnapshot("-2002")
+          .messages.map((m) => m.content)
+          .join("\n"),
+      ).not.toContain("wrong chat");
 
-      // Unlisted user in allowed chat -> blocked
+      // Unlisted user in allowed chat -> stored in context, does NOT trigger reply
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 5,
@@ -2113,7 +2129,7 @@ describe("createBot", () => {
       );
       expect(requests).toHaveLength(2);
 
-      // Synthetic / sender_chat / missing `from` -> ALL blocked even though synthetic IDs were added
+      // Synthetic / sender_chat / missing `from` -> stored in context, CANNOT trigger reply even if synthetic IDs were added
       const syntheticUpdates: Update[] = [
         createGroupTextUpdate({
           updateId: 6,
@@ -2157,10 +2173,8 @@ describe("createBot", () => {
         await bot.handleUpdate(update);
       }
       expect(requests).toHaveLength(2);
-      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(2);
-      expect(store.getPromptSnapshot("-2002").messages).toHaveLength(2);
 
-      // Allowed user in allowed chat -> stored & replied
+      // Allowed user in allowed chat -> stored & replied, AND receives all prior chat context from unlisted/synthetic senders
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 10,
@@ -2172,8 +2186,36 @@ describe("createBot", () => {
         }),
       );
       expect(requests).toHaveLength(3);
+      const thirdRequestContext = requests[2]!.messages
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      expect(thirdRequestContext).toContain(
+        "Bob: @vesper_agent_bot wrong user",
+      );
+      expect(thirdRequestContext).toContain(
+        "Allowed Group: @vesper_agent_bot anon admin",
+      );
+      expect(thirdRequestContext).toContain(
+        "Linked Channel: @vesper_agent_bot linked channel",
+      );
+      expect(thirdRequestContext).toContain(
+        "Send As Channel: @vesper_agent_bot channel bot",
+      );
+      expect(thirdRequestContext).toContain(
+        "User: @vesper_agent_bot missing from",
+      );
+      expect(thirdRequestContext).toContain(
+        "Alice: @vesper_agent_bot hello from allowed user",
+      );
+      // Real non-allowlisted user (Bob) enters knownUsers, while synthetic/sender_chat senders do not
+      expect(
+        store
+          .listKnownUsers()
+          .map((u) => u.userId)
+          .toSorted((a, b) => a - b),
+      ).toEqual([101, 202]);
 
-      // Replies: disallowed user replying to bot is blocked
+      // Replies: disallowed user replying to bot is stored in context but does NOT trigger reply
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 11,
@@ -2197,7 +2239,7 @@ describe("createBot", () => {
       );
       expect(requests).toHaveLength(3);
 
-      // Replies: allowed user replying to bot is answered
+      // Replies: allowed user replying to bot is answered and sees Bob's prior follow-up in context
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 12,
@@ -2220,6 +2262,12 @@ describe("createBot", () => {
         }),
       );
       expect(requests).toHaveLength(4);
+      const fourthRequestContext = requests[3]!.messages
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      expect(fourthRequestContext).toContain(
+        "Bob (reply to @vesper_agent_bot): follow up from disallowed user",
+      );
 
       // Replies: allowed user replying to disallowed user's message with @bot is answered
       await bot.handleUpdate(
@@ -2241,7 +2289,8 @@ describe("createBot", () => {
       );
       expect(requests).toHaveLength(5);
 
-      // Edits: disallowed user edit blocked, allowed user edit stored
+      // Edits: both disallowed and allowed users' edits in an allowed chat are stored in context;
+      // edits in a disallowed chat are ignored
       await bot.handleUpdate({
         update_id: 14,
         edited_message: {
@@ -2250,7 +2299,7 @@ describe("createBot", () => {
           edit_date: 1_700_000_011,
           chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
           from: { id: 202, is_bot: false, first_name: "Bob" },
-          text: "blocked edit",
+          text: "unlisted user edit in allowed chat",
         },
       });
       await bot.handleUpdate({
@@ -2264,12 +2313,31 @@ describe("createBot", () => {
           text: "allowed edit",
         },
       });
+      await bot.handleUpdate({
+        update_id: 16,
+        edited_message: {
+          message_id: 16,
+          date: 1_700_000_010,
+          edit_date: 1_700_000_013,
+          chat: { id: -2002, type: "supergroup", title: "Blocked Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          text: "edit in blocked chat",
+        },
+      });
       const snapshotAfterEdits = store.getPromptSnapshot("-1001");
       const allText = snapshotAfterEdits.messages
         .map((m) => m.content)
         .join("\n");
-      expect(allText).not.toContain("blocked edit");
+      expect(allText).toContain(
+        "Bob (edited): unlisted user edit in allowed chat",
+      );
       expect(allText).toContain("Alice (edited): allowed edit");
+      expect(
+        store
+          .getPromptSnapshot("-2002")
+          .messages.map((m) => m.content)
+          .join("\n"),
+      ).not.toContain("edit in blocked chat");
 
       // Private /admin and /start by ownerId (555) still work even when ownerId is NOT in allowedUserIds
       const sendCallsBeforeAdmin = calls.filter(
@@ -2277,8 +2345,8 @@ describe("createBot", () => {
       ).length;
       await bot.handleUpdate(
         createGroupTextUpdate({
-          updateId: 16,
-          messageId: 16,
+          updateId: 17,
+          messageId: 17,
           chatId: 555,
           chatType: "private",
           from: { id: 555, first_name: "Owner" },
@@ -2287,8 +2355,8 @@ describe("createBot", () => {
       );
       await bot.handleUpdate(
         createGroupTextUpdate({
-          updateId: 17,
-          messageId: 17,
+          updateId: 18,
+          messageId: 18,
           chatId: 555,
           chatType: "private",
           from: { id: 555, first_name: "Owner" },
@@ -2301,12 +2369,12 @@ describe("createBot", () => {
       expect(sendCallsAfterAdmin).toHaveLength(sendCallsBeforeAdmin + 2);
       expect(sendCallsAfterAdmin.at(-1)?.payload.chat_id).toBe(555);
 
-      // Resetting settings restores access immediately without restart
+      // Resetting settings restores full chat + reply trigger access immediately without restart
       settingsStore.reset();
       await bot.handleUpdate(
         createGroupTextUpdate({
-          updateId: 18,
-          messageId: 18,
+          updateId: 19,
+          messageId: 19,
           chatId: -2002,
           from: { id: 202, first_name: "Bob" },
           text: "@vesper_agent_bot open again after reset",
@@ -2319,12 +2387,12 @@ describe("createBot", () => {
     }
   });
 
-  test("blocks disallowed media albums on arrival and enforces live user revocation while buffered", async () => {
+  test("ingests unlisted-user media albums without replying and enforces live user and chat revocation while buffered", async () => {
     const requests: AgentReplyRequest[] = [];
     const store = new ChatThreadStore(":memory:");
     const settingsStore = new RuntimeSettingsStore(store.getDatabase());
     settingsStore.update({
-      allowedChatIds: [-1001],
+      allowedChatIds: [-1001, -2002],
       allowedUserIds: [101],
       mediaGroupDebounceMs: 100,
       mediaGroupMaxWaitMs: 500,
@@ -2372,7 +2440,7 @@ describe("createBot", () => {
     });
 
     try {
-      // 1. Disallowed user album is blocked immediately on arrival
+      // 1. Unlisted user album in allowed chat enters context without triggering a reply
       await bot.handleUpdate({
         update_id: 1,
         message: {
@@ -2380,21 +2448,22 @@ describe("createBot", () => {
           date: 1_700_000_001,
           chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
           from: { id: 202, is_bot: false, first_name: "Bob" },
-          media_group_id: "album-blocked",
+          media_group_id: "album-unlisted-user",
           photo: [
             {
-              file_id: "f-blocked",
-              file_unique_id: "u-blocked",
+              file_id: "f-unlisted",
+              file_unique_id: "u-unlisted",
               width: 400,
               height: 300,
             },
           ],
-          caption: "@vesper_agent_bot blocked album",
+          caption: "@vesper_agent_bot unlisted user album",
           caption_entities: [{ type: "mention", offset: 0, length: 17 }],
         },
       });
 
-      // 2. Allowed user buffers an album, then user 101 is revoked before flush
+      // 2. Allowed user buffers an album in -1001, then user 101 is revoked before flush:
+      //    album still enters context, but no reply is triggered
       await bot.handleUpdate({
         update_id: 2,
         message: {
@@ -2402,27 +2471,61 @@ describe("createBot", () => {
           date: 1_700_000_002,
           chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
           from: { id: 101, is_bot: false, first_name: "Alice" },
-          media_group_id: "album-revoked",
+          media_group_id: "album-revoked-user",
           photo: [
             {
-              file_id: "f-revoked",
-              file_unique_id: "u-revoked",
+              file_id: "f-revoked-user",
+              file_unique_id: "u-revoked-user",
               width: 400,
               height: 300,
             },
           ],
-          caption: "@vesper_agent_bot revoked album",
+          caption: "@vesper_agent_bot revoked user album",
           caption_entities: [{ type: "mention", offset: 0, length: 17 }],
         },
       });
 
-      // Revoke user 101 while the album is still buffered
-      settingsStore.update({ allowedUserIds: [303] });
+      // 3. Allowed user buffers an album in -2002, then chat -2002 is revoked before flush:
+      //    dropped completely (neither stored nor replied to)
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 3,
+          date: 1_700_000_003,
+          chat: { id: -2002, type: "supergroup", title: "Revoked Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          media_group_id: "album-revoked-chat",
+          photo: [
+            {
+              file_id: "f-revoked-chat",
+              file_unique_id: "u-revoked-chat",
+              width: 400,
+              height: 300,
+            },
+          ],
+          caption: "@vesper_agent_bot revoked chat album",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      // Revoke user 101 and chat -2002 while albums are still buffered
+      settingsStore.update({
+        allowedChatIds: [-1001],
+        allowedUserIds: [303],
+      });
 
       await bot.stop();
 
       expect(requests).toHaveLength(0);
-      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(0);
+      const chat1001Snapshot = store.getPromptSnapshot("-1001");
+      expect(chat1001Snapshot.messages).toHaveLength(1);
+      expect(chat1001Snapshot.messages[0]?.content).toContain(
+        "Bob: [photo] @vesper_agent_bot unlisted user album",
+      );
+      expect(chat1001Snapshot.messages[0]?.content).toContain(
+        "Alice: [photo] @vesper_agent_bot revoked user album",
+      );
+      expect(store.getPromptSnapshot("-2002").messages).toHaveLength(0);
     } finally {
       store.close();
     }

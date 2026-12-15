@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   type AccessPolicy,
   type AccessTarget,
-  isAccessAllowed,
   isChatAllowed,
+  isReplyAllowed,
   isUserAllowed,
   resolveVerifiedSenderUserId,
   SYNTHETIC_TELEGRAM_SENDER_IDS,
@@ -64,7 +64,7 @@ describe("isChatAllowed and isUserAllowed", () => {
   });
 });
 
-describe("isAccessAllowed", () => {
+describe("isReplyAllowed", () => {
   const normalUserTarget: AccessTarget = {
     chat: { id: -1001 },
     from: { id: 101 },
@@ -97,17 +97,17 @@ describe("isAccessAllowed", () => {
   };
 
   test("allows everything when policy is undefined or both lists are empty", () => {
-    expect(isAccessAllowed(undefined, normalUserTarget)).toBe(true);
+    expect(isReplyAllowed(undefined, normalUserTarget)).toBe(true);
     const emptyPolicy: AccessPolicy = {
       allowedChatIds: [],
       allowedUserIds: [],
     };
-    expect(isAccessAllowed(emptyPolicy, normalUserTarget)).toBe(true);
-    expect(isAccessAllowed(emptyPolicy, otherChatTarget)).toBe(true);
-    expect(isAccessAllowed(emptyPolicy, anonAdminTarget)).toBe(true);
-    expect(isAccessAllowed(emptyPolicy, linkedChannelTarget)).toBe(true);
-    expect(isAccessAllowed(emptyPolicy, channelBotTarget)).toBe(true);
-    expect(isAccessAllowed(emptyPolicy, missingFromTarget)).toBe(true);
+    expect(isReplyAllowed(emptyPolicy, normalUserTarget)).toBe(true);
+    expect(isReplyAllowed(emptyPolicy, otherChatTarget)).toBe(true);
+    expect(isReplyAllowed(emptyPolicy, anonAdminTarget)).toBe(true);
+    expect(isReplyAllowed(emptyPolicy, linkedChannelTarget)).toBe(true);
+    expect(isReplyAllowed(emptyPolicy, channelBotTarget)).toBe(true);
+    expect(isReplyAllowed(emptyPolicy, missingFromTarget)).toBe(true);
   });
 
   test("restricts only group chats when allowedUserIds is empty", () => {
@@ -115,13 +115,13 @@ describe("isAccessAllowed", () => {
       allowedChatIds: [-1001],
       allowedUserIds: [],
     };
-    expect(isAccessAllowed(chatOnlyPolicy, normalUserTarget)).toBe(true);
-    expect(isAccessAllowed(chatOnlyPolicy, otherUserTarget)).toBe(true);
-    expect(isAccessAllowed(chatOnlyPolicy, anonAdminTarget)).toBe(true);
-    expect(isAccessAllowed(chatOnlyPolicy, linkedChannelTarget)).toBe(true);
-    expect(isAccessAllowed(chatOnlyPolicy, channelBotTarget)).toBe(true);
-    expect(isAccessAllowed(chatOnlyPolicy, missingFromTarget)).toBe(true);
-    expect(isAccessAllowed(chatOnlyPolicy, otherChatTarget)).toBe(false);
+    expect(isReplyAllowed(chatOnlyPolicy, normalUserTarget)).toBe(true);
+    expect(isReplyAllowed(chatOnlyPolicy, otherUserTarget)).toBe(true);
+    expect(isReplyAllowed(chatOnlyPolicy, anonAdminTarget)).toBe(true);
+    expect(isReplyAllowed(chatOnlyPolicy, linkedChannelTarget)).toBe(true);
+    expect(isReplyAllowed(chatOnlyPolicy, channelBotTarget)).toBe(true);
+    expect(isReplyAllowed(chatOnlyPolicy, missingFromTarget)).toBe(true);
+    expect(isReplyAllowed(chatOnlyPolicy, otherChatTarget)).toBe(false);
   });
 
   test("restricts only verified human users across all chats when allowedChatIds is empty", () => {
@@ -129,13 +129,13 @@ describe("isAccessAllowed", () => {
       allowedChatIds: [],
       allowedUserIds: [101],
     };
-    expect(isAccessAllowed(userOnlyPolicy, normalUserTarget)).toBe(true);
-    expect(isAccessAllowed(userOnlyPolicy, otherChatTarget)).toBe(true);
-    expect(isAccessAllowed(userOnlyPolicy, otherUserTarget)).toBe(false);
-    expect(isAccessAllowed(userOnlyPolicy, anonAdminTarget)).toBe(false);
-    expect(isAccessAllowed(userOnlyPolicy, linkedChannelTarget)).toBe(false);
-    expect(isAccessAllowed(userOnlyPolicy, channelBotTarget)).toBe(false);
-    expect(isAccessAllowed(userOnlyPolicy, missingFromTarget)).toBe(false);
+    expect(isReplyAllowed(userOnlyPolicy, normalUserTarget)).toBe(true);
+    expect(isReplyAllowed(userOnlyPolicy, otherChatTarget)).toBe(true);
+    expect(isReplyAllowed(userOnlyPolicy, otherUserTarget)).toBe(false);
+    expect(isReplyAllowed(userOnlyPolicy, anonAdminTarget)).toBe(false);
+    expect(isReplyAllowed(userOnlyPolicy, linkedChannelTarget)).toBe(false);
+    expect(isReplyAllowed(userOnlyPolicy, channelBotTarget)).toBe(false);
+    expect(isReplyAllowed(userOnlyPolicy, missingFromTarget)).toBe(false);
   });
 
   test("requires BOTH chat and verified user match when both lists are non-empty", () => {
@@ -143,13 +143,13 @@ describe("isAccessAllowed", () => {
       allowedChatIds: [-1001],
       allowedUserIds: [101],
     };
-    expect(isAccessAllowed(combinedPolicy, normalUserTarget)).toBe(true);
-    expect(isAccessAllowed(combinedPolicy, otherUserTarget)).toBe(false);
-    expect(isAccessAllowed(combinedPolicy, otherChatTarget)).toBe(false);
-    expect(isAccessAllowed(combinedPolicy, anonAdminTarget)).toBe(false);
-    expect(isAccessAllowed(combinedPolicy, linkedChannelTarget)).toBe(false);
-    expect(isAccessAllowed(combinedPolicy, channelBotTarget)).toBe(false);
-    expect(isAccessAllowed(combinedPolicy, missingFromTarget)).toBe(false);
+    expect(isReplyAllowed(combinedPolicy, normalUserTarget)).toBe(true);
+    expect(isReplyAllowed(combinedPolicy, otherUserTarget)).toBe(false);
+    expect(isReplyAllowed(combinedPolicy, otherChatTarget)).toBe(false);
+    expect(isReplyAllowed(combinedPolicy, anonAdminTarget)).toBe(false);
+    expect(isReplyAllowed(combinedPolicy, linkedChannelTarget)).toBe(false);
+    expect(isReplyAllowed(combinedPolicy, channelBotTarget)).toBe(false);
+    expect(isReplyAllowed(combinedPolicy, missingFromTarget)).toBe(false);
   });
 
   test("denies synthetic/sender_chat senders even if synthetic IDs are configured in allowedUserIds", () => {
@@ -157,17 +157,15 @@ describe("isAccessAllowed", () => {
       allowedChatIds: [-1001],
       allowedUserIds: [777_000, 136_817_688, 1_087_968_824],
     };
-    expect(isAccessAllowed(policyWithSyntheticIds, anonAdminTarget)).toBe(
+    expect(isReplyAllowed(policyWithSyntheticIds, anonAdminTarget)).toBe(false);
+    expect(isReplyAllowed(policyWithSyntheticIds, linkedChannelTarget)).toBe(
       false,
     );
-    expect(isAccessAllowed(policyWithSyntheticIds, linkedChannelTarget)).toBe(
-      false,
-    );
-    expect(isAccessAllowed(policyWithSyntheticIds, channelBotTarget)).toBe(
+    expect(isReplyAllowed(policyWithSyntheticIds, channelBotTarget)).toBe(
       false,
     );
     expect(
-      isAccessAllowed(policyWithSyntheticIds, {
+      isReplyAllowed(policyWithSyntheticIds, {
         chat: { id: -1001 },
         from: { id: 1_087_968_824 },
       }),

@@ -589,7 +589,9 @@ describe("renderAccessScreen", () => {
         findSectionByHeader(h.root, "Allowed Users")!,
         "tg-section-footer",
       )[0]?.textContent,
-    ).toBe("Anonymous admins and channel posts can't match.");
+    ).toBe(
+      "All group messages still enter context; only listed users can trigger replies. Anonymous admins and channel posts can't match.",
+    );
   });
 
   test("validates manual IDs, reports errors, handles duplicates and 500-item limit", () => {

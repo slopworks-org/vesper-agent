@@ -73,12 +73,17 @@ export function isUserAllowed(
 }
 
 /**
- * Evaluates the combined two-axis AND access policy:
+ * Evaluates whether a message is allowed to trigger a bot reply under the
+ * combined two-axis AND policy:
  * - Empty `allowedChatIds` allows all group chats; non-empty requires `chat.id` match.
  * - Empty `allowedUserIds` allows all senders (including anonymous/channel senders);
  *   non-empty requires a verified human user ID in `allowedUserIds`.
+ *
+ * Group context ingestion is governed separately by `isChatAllowed`, so all
+ * messages in allowed groups still enter thread history even when
+ * `allowedUserIds` restricts who can trigger replies.
  */
-export function isAccessAllowed(
+export function isReplyAllowed(
   policy: AccessPolicy | undefined,
   target: AccessTarget,
 ): boolean {

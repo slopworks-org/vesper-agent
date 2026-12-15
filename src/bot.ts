@@ -1,7 +1,8 @@
 import { Bot, type BotConfig, type Context } from "grammy";
 import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
 import {
-  isAccessAllowed,
+  isChatAllowed,
+  isReplyAllowed,
   resolveVerifiedSenderUserId,
 } from "./access-control.ts";
 import type { RuntimeSettingsStore } from "./admin/settings-store.ts";
@@ -108,11 +109,21 @@ function getEffectiveMediaSettings(options: CreateBotOptions): {
   };
 }
 
-function isMessageAllowed(
+function isChatIngestAllowed(
+  options: CreateBotOptions,
+  message: Pick<Message, "chat">,
+): boolean {
+  return isChatAllowed(
+    options.settingsStore?.get().allowedChatIds,
+    message.chat.id,
+  );
+}
+
+function isMessageReplyAllowed(
   options: CreateBotOptions,
   message: Message,
 ): boolean {
-  return isAccessAllowed(options.settingsStore?.get(), message);
+  return isReplyAllowed(options.settingsStore?.get(), message);
 }
 
 function areRepliesEnabled(options: CreateBotOptions): boolean {
@@ -655,7 +666,7 @@ async function flushMediaGroup(
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
       const allowedItems = items.filter((item) =>
-        isMessageAllowed(runtime.options, item.message),
+        isChatIngestAllowed(runtime.options, item.message),
       );
       if (allowedItems.length === 0) {
         return;
@@ -714,6 +725,7 @@ async function flushMediaGroup(
           inserted &&
           seq !== null &&
           item.triggered &&
+          isMessageReplyAllowed(runtime.options, item.message) &&
           triggerTarget === undefined
         ) {
           triggerTarget = {
@@ -788,7 +800,7 @@ async function handleIncomingMessage(
     return;
   }
 
-  if (!isMessageAllowed(runtime.options, message)) {
+  if (!isChatIngestAllowed(runtime.options, message)) {
     return;
   }
 
@@ -820,7 +832,7 @@ async function handleIncomingMessage(
     if (runtime.mediaGroupBuffer.wasRecentlyFlushed(groupKey)) {
       await runtime.trackTask(
         runtime.withThreadLock(threadKey, async () => {
-          if (!isMessageAllowed(runtime.options, message)) {
+          if (!isChatIngestAllowed(runtime.options, message)) {
             return;
           }
           const body = composeMessageBody(formatMediaCues(media), text);
@@ -881,7 +893,7 @@ async function handleIncomingMessage(
 
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
-      if (!isMessageAllowed(runtime.options, message)) {
+      if (!isChatIngestAllowed(runtime.options, message)) {
         return;
       }
       const mediaCues = formatMediaCues(media);
@@ -916,7 +928,8 @@ async function handleIncomingMessage(
         !inserted ||
         seq === null ||
         !triggered ||
-        !areRepliesEnabled(runtime.options)
+        !areRepliesEnabled(runtime.options) ||
+        !isMessageReplyAllowed(runtime.options, message)
       ) {
         return;
       }
@@ -943,7 +956,7 @@ async function handleEditedMessage(
     return;
   }
 
-  if (!isMessageAllowed(runtime.options, message)) {
+  if (!isChatIngestAllowed(runtime.options, message)) {
     return;
   }
 
@@ -972,7 +985,7 @@ async function handleEditedMessage(
 
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
-      if (!isMessageAllowed(runtime.options, message)) {
+      if (!isChatIngestAllowed(runtime.options, message)) {
         return;
       }
       runtime.store.appendEvent({
