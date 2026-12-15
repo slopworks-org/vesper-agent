@@ -345,6 +345,7 @@ function createHarness(options?: {
         currentRoot = renderAccessScreen(ctx) as unknown as MockElement;
       }
     },
+    flushSave: () => {},
     rerender: () => {
       rerenders += 1;
       currentRoot = renderAccessScreen(ctx) as unknown as MockElement;

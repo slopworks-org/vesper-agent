@@ -1054,29 +1054,139 @@ textarea {
   display: none;
 }
 
-/* Browser fallback Save bar (ONLY visible when Telegram MainButton is unavailable) */
-.tg-fallback-save {
-  position: fixed;
-  left: 16px;
-  right: 16px;
-  bottom: calc(var(--safe-bottom) + 14px);
-  max-width: 648px;
-  margin: 0 auto;
-  height: 48px;
-  border: 0;
-  border-radius: 12px;
-  background: var(--button);
-  color: var(--button-text);
-  font-size: 16px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
-  z-index: 90;
+#save-status:not([hidden]) + #toast {
+  bottom: calc(var(--safe-bottom) + var(--content-safe-bottom) + 64px);
 }
 
-.tg-fallback-save:disabled {
-  opacity: 0.5;
-  cursor: default;
+/* Autosave Status Pill */
+.tg-save-pill {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--safe-bottom) + var(--content-safe-bottom) + 16px);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100vw - 32px);
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--section-bg) 98%, transparent);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  color: var(--text);
+  border: 0.5px solid color-mix(in srgb, var(--separator) 75%, transparent);
+  box-shadow:
+    0 6px 22px rgba(0, 0, 0, 0.14),
+    0 1px 3px rgba(0, 0, 0, 0.08);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  z-index: 95;
+  pointer-events: none;
+  animation: tgFadeIn 150ms ease-out both;
+}
+
+:root[data-color-scheme="dark"] .tg-save-pill {
+  background: color-mix(in srgb, var(--section-bg) 92%, #ffffff);
+  border-color: color-mix(in srgb, var(--separator) 90%, transparent);
+  box-shadow:
+    0 8px 26px rgba(0, 0, 0, 0.55),
+    0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.tg-save-pill[hidden] {
+  display: none;
+}
+
+.tg-save-pill--saving {
+  color: var(--subtitle);
+}
+
+.tg-save-pill--invalid {
+  border-color: color-mix(in srgb, var(--status-warn) 42%, transparent);
+}
+
+.tg-save-pill--error {
+  pointer-events: auto;
+  padding-right: 8px;
+  border-color: color-mix(in srgb, var(--destructive) 42%, transparent);
+}
+
+.tg-save-pill-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.tg-save-pill-icon svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.tg-save-pill--saved .tg-save-pill-icon {
+  color: var(--status-ok);
+}
+
+.tg-save-pill--invalid .tg-save-pill-icon {
+  color: var(--status-warn);
+}
+
+.tg-save-pill--error .tg-save-pill-icon {
+  color: var(--destructive);
+}
+
+.tg-save-pill-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-save-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--hint) 30%, transparent);
+  border-top-color: var(--accent);
+  animation: tgSpin 700ms linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes tgSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tg-save-retry {
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  margin-left: 2px;
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+  color: var(--destructive);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tg-save-retry:active {
+  opacity: 0.75;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-save-pill {
+    animation: tgFadeIn 100ms linear both;
+  }
+
+  .tg-save-spinner {
+    animation-duration: 1.4s;
+  }
 }
 
 /* ==========================================================================

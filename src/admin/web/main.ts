@@ -1,5 +1,10 @@
 import type { RuntimeSettings } from "../settings-store.ts";
 import { adminApi, ApiError } from "./api.ts";
+import {
+  type AutosaveSnapshot,
+  type AutosaveStatus,
+  createAutosaveController,
+} from "./autosave.ts";
 import { createIconSvg, createSection, el } from "./components.ts";
 import {
   buildNavStackForRoute,
@@ -12,7 +17,7 @@ import {
   resetAccessScreenState,
 } from "./screens/access.ts";
 import { renderContextScreen } from "./screens/context.ts";
-import type { ScreenContext } from "./screens/context-types.ts";
+import type { DraftSaveMode, ScreenContext } from "./screens/context-types.ts";
 import {
   renderDiagnosticsScreen,
   setReapplyingGroupSettings,
@@ -30,35 +35,39 @@ import {
 import {
   type AppData,
   cloneRuntimeSettings,
-  computeSettingsDiff,
-  isSettingsDirty,
   type Route,
   validateDraftSettings,
 } from "./state.ts";
 import {
   bindBackButton,
-  bindMainButton,
   haptics,
-  hasNativeMainButton,
   initTelegramWebApp,
   setClosingConfirmation,
   showDestructiveConfirm,
   showNativeAlert,
   showNativeConfirm,
   syncBackButton,
-  syncMainButton,
 } from "./tg.ts";
 
 const appEl = document.getElementById("app") as HTMLElement;
+const saveStatusEl = document.getElementById("save-status") as HTMLElement;
 const toastEl = document.getElementById("toast") as HTMLElement;
+
+const SAVING_PILL_DELAY_MS = 150;
+const SAVED_PILL_DURATION_MS = 1_400;
+
+const SAVE_CHECK_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>`;
+const SAVE_WARN_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.5"/><path d="M10 6.5v4"/><circle cx="10" cy="13.5" r="0.6" fill="currentColor"/></svg>`;
 
 let data: AppData | null = null;
 let serverErrors: Record<string, string> = {};
 let validModelIds: ReadonlySet<string> | null = null;
 let modelCatalogPromise: Promise<void> | null = null;
-let isSaving = false;
+let isResetting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
-let fallbackSaveBtn: HTMLButtonElement | null = null;
+let savingDelayTimer: ReturnType<typeof setTimeout> | undefined;
+let savedHideTimer: ReturnType<typeof setTimeout> | undefined;
+let prevSaveStatusKind: AutosaveStatus["kind"] = "idle";
 
 interface NavEntry {
   route: Route;
@@ -210,10 +219,19 @@ function syncAccessScreenReset(
   }
 }
 
-function showToast(message: string): void {
+function hideToast(): void {
   if (toastTimer !== undefined) {
     clearTimeout(toastTimer);
+    toastTimer = undefined;
   }
+  toastEl.hidden = true;
+}
+
+function showToast(message: string): void {
+  if (prevSaveStatusKind === "saved") {
+    hideSavePill();
+  }
+  hideToast();
   toastEl.textContent = message;
   toastEl.hidden = false;
   toastTimer = setTimeout(() => {
@@ -232,6 +250,32 @@ function getDraftValidationErrors(): Record<string, string> {
   });
 }
 
+function clearSavePillTimers(): void {
+  if (savingDelayTimer !== undefined) {
+    clearTimeout(savingDelayTimer);
+    savingDelayTimer = undefined;
+  }
+  if (savedHideTimer !== undefined) {
+    clearTimeout(savedHideTimer);
+    savedHideTimer = undefined;
+  }
+}
+
+function hideSavePill(): void {
+  clearSavePillTimers();
+  saveStatusEl.hidden = true;
+  saveStatusEl.className = "tg-save-pill";
+  saveStatusEl.replaceChildren();
+}
+
+function isTextEntryFocused(): boolean {
+  const active = document.activeElement;
+  return (
+    (active instanceof HTMLInputElement && active.type !== "checkbox") ||
+    active instanceof HTMLTextAreaElement
+  );
+}
+
 function getMergedErrors(): Record<string, string> {
   if (!data) {
     return {};
@@ -242,70 +286,213 @@ function getMergedErrors(): Record<string, string> {
   };
 }
 
+function syncInlineErrors(): void {
+  const errors = getMergedErrors();
+
+  const inputs = appEl.querySelectorAll<HTMLInputElement>(
+    "input[data-field-key]",
+  );
+  for (const input of inputs) {
+    const key = input.dataset.fieldKey;
+    if (!key) {
+      continue;
+    }
+    input.classList.toggle("tg-inline-input--error", Boolean(errors[key]));
+  }
+
+  const sections = appEl.querySelectorAll<HTMLElement>(
+    "section.tg-group[data-error-keys]",
+  );
+  for (const group of sections) {
+    const keys = (group.dataset.errorKeys ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean);
+    let errorMessage: string | undefined;
+    for (const key of keys) {
+      if (errors[key]) {
+        errorMessage = errors[key];
+        break;
+      }
+    }
+
+    const defaultFooter = group.dataset.defaultFooter ?? "";
+    const existingFooter = group.querySelector<HTMLElement>(
+      ":scope > .tg-section-footer",
+    );
+    const sectionCard = group.querySelector<HTMLElement>(
+      ":scope > .tg-section",
+    );
+    const insertFooter = (footer: HTMLElement): void => {
+      if (sectionCard) {
+        sectionCard.after(footer);
+      } else {
+        group.appendChild(footer);
+      }
+    };
+
+    if (errorMessage) {
+      if (existingFooter) {
+        existingFooter.textContent = errorMessage;
+        existingFooter.classList.add("tg-section-footer--error");
+      } else {
+        insertFooter(
+          el("p", "tg-section-footer tg-section-footer--error", errorMessage),
+        );
+      }
+    } else if (defaultFooter) {
+      if (existingFooter) {
+        existingFooter.textContent = defaultFooter;
+        existingFooter.classList.remove("tg-section-footer--error");
+      } else {
+        insertFooter(el("p", "tg-section-footer", defaultFooter));
+      }
+    } else if (existingFooter) {
+      existingFooter.remove();
+    }
+  }
+}
+
+function showSavingPill(): void {
+  savingDelayTimer = undefined;
+  saveStatusEl.className = "tg-save-pill tg-save-pill--saving";
+  const spinner = el("span", "tg-save-spinner");
+  spinner.setAttribute("aria-hidden", "true");
+  const label = el("span", "tg-save-pill-text", "Saving…");
+  saveStatusEl.replaceChildren(spinner, label);
+  saveStatusEl.hidden = false;
+}
+
+function renderSaveStatusPill(
+  status: AutosaveStatus,
+  prevKind: AutosaveStatus["kind"],
+): void {
+  const wasVisible = !saveStatusEl.hidden;
+
+  switch (status.kind) {
+    case "idle":
+    case "pending":
+      hideSavePill();
+      return;
+
+    case "saving":
+      if (
+        prevKind === "saving" &&
+        (savingDelayTimer !== undefined || wasVisible)
+      ) {
+        return;
+      }
+      clearSavePillTimers();
+      if (wasVisible) {
+        showSavingPill();
+      } else {
+        savingDelayTimer = setTimeout(showSavingPill, SAVING_PILL_DELAY_MS);
+      }
+      return;
+
+    case "saved": {
+      clearSavePillTimers();
+      saveStatusEl.className = "tg-save-pill tg-save-pill--saved";
+      const icon = el("span", "tg-save-pill-icon");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = SAVE_CHECK_SVG;
+      const label = el("span", "tg-save-pill-text", "Saved");
+      saveStatusEl.replaceChildren(icon, label);
+      saveStatusEl.hidden = false;
+      if (prevKind !== "saved") {
+        haptics.success();
+      }
+      savedHideTimer = setTimeout(() => {
+        savedHideTimer = undefined;
+        if (prevSaveStatusKind === "saved") {
+          hideSavePill();
+        }
+      }, SAVED_PILL_DURATION_MS);
+      return;
+    }
+
+    case "invalid": {
+      clearSavePillTimers();
+      syncInlineErrors();
+      if (prevKind !== "invalid") {
+        haptics.error();
+      }
+      saveStatusEl.className = "tg-save-pill tg-save-pill--invalid";
+      const icon = el("span", "tg-save-pill-icon");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = SAVE_WARN_SVG;
+      const label = el("span", "tg-save-pill-text", "Check invalid fields");
+      saveStatusEl.replaceChildren(icon, label);
+      saveStatusEl.hidden = false;
+      return;
+    }
+
+    case "error": {
+      clearSavePillTimers();
+      if (prevKind !== "error") {
+        haptics.error();
+      }
+      saveStatusEl.className = "tg-save-pill tg-save-pill--error";
+      const icon = el("span", "tg-save-pill-icon");
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = SAVE_WARN_SVG;
+      const shortMessage =
+        status.message && status.message.length <= 36
+          ? status.message
+          : "Couldn't save";
+      const label = el("span", "tg-save-pill-text", shortMessage);
+      const retryBtn = el("button", "tg-save-retry", "Retry");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", () => {
+        haptics.impactLight();
+        autosave.retry();
+      });
+      saveStatusEl.replaceChildren(icon, label, retryBtn);
+      saveStatusEl.hidden = false;
+      return;
+    }
+  }
+}
+
+function handleAutosaveStateChange(snapshot: AutosaveSnapshot): void {
+  const prevKind = prevSaveStatusKind;
+  prevSaveStatusKind = snapshot.status.kind;
+  renderSaveStatusPill(snapshot.status, prevKind);
+  setClosingConfirmation(data ? snapshot.needsClosingConfirmation : false);
+}
+
+const autosave = createAutosaveController({
+  getData: () => data,
+  getValidModelIds: () => validModelIds,
+  savePatch: (patch) => adminApi.updateSettings(patch),
+  getServerErrors: () => serverErrors,
+  setServerErrors: (errors) => {
+    serverErrors = errors;
+  },
+  onStateChange: handleAutosaveStateChange,
+  onSaved: ({ overriddenKeysChanged }) => {
+    if (
+      currentRoute().name === "home" &&
+      overriddenKeysChanged &&
+      !isTextEntryFocused()
+    ) {
+      const scrollY = getScrollY();
+      renderCurrentScreen("none");
+      applyScrollTop(scrollY);
+    }
+  },
+});
+
 function syncChrome(): void {
   syncBackButton(navStack.length > 1);
 
   if (!data) {
-    syncMainButton({
-      visible: false,
-      text: "Save Changes",
-      active: false,
-      loading: false,
-    });
     setClosingConfirmation(false);
-    removeFallbackSaveButton();
+    hideSavePill();
     return;
   }
 
-  const dirty = isSettingsDirty(data.saved, data.draft);
-  const errors = getMergedErrors();
-  const hasErrors = Object.keys(errors).length > 0;
-
-  setClosingConfirmation(dirty);
-  syncMainButton({
-    visible: dirty,
-    text: hasErrors ? "Fix Invalid Fields" : "Save Changes",
-    active: !hasErrors,
-    loading: isSaving,
-  });
-
-  if (!hasNativeMainButton()) {
-    renderFallbackSaveButton(dirty, !hasErrors, isSaving);
-  } else {
-    removeFallbackSaveButton();
-  }
-}
-
-function removeFallbackSaveButton(): void {
-  if (fallbackSaveBtn) {
-    fallbackSaveBtn.remove();
-    fallbackSaveBtn = null;
-  }
-}
-
-function renderFallbackSaveButton(
-  visible: boolean,
-  active: boolean,
-  loading: boolean,
-): void {
-  if (!visible) {
-    removeFallbackSaveButton();
-    return;
-  }
-  if (!fallbackSaveBtn) {
-    fallbackSaveBtn = el("button", "tg-fallback-save");
-    fallbackSaveBtn.type = "button";
-    fallbackSaveBtn.addEventListener("click", () => {
-      void handleSave();
-    });
-    document.body.appendChild(fallbackSaveBtn);
-  }
-  fallbackSaveBtn.textContent = loading
-    ? "Saving…"
-    : active
-      ? "Save Changes"
-      : "Fix Invalid Fields";
-  fallbackSaveBtn.disabled = !active || loading;
+  setClosingConfirmation(autosave.getSnapshot().needsClosingConfirmation);
 }
 
 function makeSkeletonRows(count: number): HTMLElement[] {
@@ -376,61 +563,8 @@ function renderStateView(params: {
   syncChrome();
 }
 
-async function handleSave(): Promise<void> {
-  if (!data || isSaving) {
-    return;
-  }
-
-  const errors = getDraftValidationErrors();
-  if (Object.keys(errors).length > 0) {
-    haptics.error();
-    renderCurrentScreen("none");
-    syncChrome();
-    return;
-  }
-
-  const patch = computeSettingsDiff(data.saved, data.draft);
-  if (Object.keys(patch).length === 0) {
-    syncChrome();
-    return;
-  }
-
-  isSaving = true;
-  syncChrome();
-
-  try {
-    const updated = await adminApi.updateSettings(patch);
-    data.saved = cloneRuntimeSettings(updated.settings);
-    data.draft = cloneRuntimeSettings(updated.settings);
-    data.defaults = cloneRuntimeSettings(updated.defaults);
-    data.overriddenKeys = updated.overriddenKeys;
-    serverErrors = {};
-    isSaving = false;
-    haptics.success();
-    renderCurrentScreen("none");
-    syncChrome();
-    showToast("Saved");
-  } catch (error) {
-    isSaving = false;
-    haptics.error();
-    if (error instanceof ApiError && error.fieldErrors) {
-      serverErrors = error.fieldErrors;
-      renderCurrentScreen("none");
-      syncChrome();
-      await showNativeAlert(error.message);
-      return;
-    }
-    syncChrome();
-    const message =
-      error instanceof Error
-        ? error.message
-        : "Could not save changes. Please try again.";
-    await showNativeAlert(message);
-  }
-}
-
 async function handleResetAllSettings(): Promise<void> {
-  if (!data) {
+  if (!data || isResetting) {
     return;
   }
   const confirmed = await showDestructiveConfirm({
@@ -439,11 +573,13 @@ async function handleResetAllSettings(): Promise<void> {
       "All runtime overrides will revert to defaults from environment configuration.",
     confirmText: "Reset",
   });
-  if (!confirmed) {
+  if (!confirmed || !data || isResetting) {
     return;
   }
 
+  isResetting = true;
   try {
+    await autosave.cancelAndWaitForIdle();
     const updated = await adminApi.resetSettings();
     data.saved = cloneRuntimeSettings(updated.settings);
     data.draft = cloneRuntimeSettings(updated.settings);
@@ -456,10 +592,14 @@ async function handleResetAllSettings(): Promise<void> {
     syncChrome();
     showToast("Settings reset to defaults");
   } catch (error) {
+    autosave.resync();
+    syncChrome();
     haptics.error();
     await showNativeAlert(
       error instanceof Error ? error.message : "Failed to reset settings.",
     );
+  } finally {
+    isResetting = false;
   }
 }
 
@@ -706,10 +846,11 @@ async function handleLoadModelCatalog(options?: {
         modelCatalogPromise = null;
       }
       if (data === currentData) {
-        syncChrome();
         if (currentRoute().name === "model") {
           rerenderModelPreservingFocus();
         }
+        syncInlineErrors();
+        syncChrome();
       }
     }
   })();
@@ -719,6 +860,7 @@ async function handleLoadModelCatalog(options?: {
 }
 
 function navigate(route: Route): void {
+  autosave.flush();
   const top = navStack.at(-1);
   if (top && routesEqual(top.route, route)) {
     return;
@@ -745,6 +887,7 @@ function navigate(route: Route): void {
 }
 
 function goBack(): void {
+  autosave.flush();
   if (navStack.length <= 1 || pendingHistoryBacks > 0) {
     return;
   }
@@ -777,6 +920,7 @@ function goBack(): void {
 }
 
 function handlePopState(event: PopStateEvent): void {
+  autosave.flush();
   pendingHistoryBacks = Math.max(0, pendingHistoryBacks - 1);
   if (!data) {
     return;
@@ -876,16 +1020,24 @@ function createScreenContext(): ScreenContext {
     updateDraft<K extends keyof RuntimeSettings>(
       key: K,
       value: RuntimeSettings[K],
-      options?: { rerender?: boolean },
+      options?: { rerender?: boolean; save?: DraftSaveMode },
     ) {
-      currentData.draft[key] = value;
-      if (serverErrors[key]) {
-        delete serverErrors[key];
+      if (isResetting) {
+        return;
       }
+      currentData.draft[key] = value;
+      const mode =
+        options?.save ?? (options?.rerender ? "immediate" : "debounced");
+      autosave.notifyDraftChange(key, mode);
       if (options?.rerender) {
         renderCurrentScreen("none");
+      } else {
+        syncInlineErrors();
       }
       syncChrome();
+    },
+    flushSave: () => {
+      autosave.flush();
     },
     rerender: () => {
       renderCurrentScreen("none");
@@ -967,6 +1119,7 @@ function applyInitialRouteFromQuery(): Route {
 }
 
 async function boot(): Promise<void> {
+  await autosave.cancelAndWaitForIdle();
   pendingHistoryBacks = 0;
   navStack.splice(0, navStack.length, {
     route: { name: "home" },
@@ -1085,9 +1238,17 @@ try {
   // Restricted WebViews may disallow mutating scrollRestoration
 }
 window.addEventListener("popstate", handlePopState);
-initTelegramWebApp();
-bindMainButton(() => {
-  void handleSave();
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    autosave.flush();
+  }
 });
+
+window.addEventListener("pagehide", () => {
+  autosave.flush();
+});
+
+initTelegramWebApp();
 bindBackButton(goBack);
 void boot();

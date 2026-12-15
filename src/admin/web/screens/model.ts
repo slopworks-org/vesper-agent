@@ -6,13 +6,9 @@ import {
   createToggleRow,
   el,
 } from "../components.ts";
-import {
-  filterModelSuggestions,
-  formatCompactNumber,
-  validateDraftSettings,
-} from "../state.ts";
+import { filterModelSuggestions, formatCompactNumber } from "../state.ts";
 import { haptics } from "../tg.ts";
-import type { ScreenContext } from "./context-types.ts";
+import type { DraftSaveMode, ScreenContext } from "./context-types.ts";
 
 const SUGGESTION_CHECKMARK_SVG = `<svg class="tg-model-option-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5l4 4 8-8.5"/></svg>`;
 
@@ -64,19 +60,23 @@ function formatResolvedModelSummary(model: AdminModelInfo): string {
 function createModelCombobox(options: {
   field: "model" | "compactionModel";
   value: string;
-  savedValue: string | null;
+  getSavedValue: () => string | null;
   placeholder: string;
   catalog: readonly AdminModelInfo[];
   catalogById: ReadonlyMap<string, AdminModelInfo>;
   catalogStatus: ScreenContext["data"]["modelCatalogStatus"];
   initialError?: string | undefined;
   signal: AbortSignal;
-  onValueChange: (value: string) => string | undefined;
+  onValueChange: (value: string, save: DraftSaveMode) => void;
+  onBlur?: (() => void) | undefined;
 }): {
   elements: HTMLElement[];
-  setError: (error: string | undefined) => void;
 } {
   const listboxId = `model-listbox-${options.field}`;
+  const canShowList =
+    options.catalogStatus === "ready" ||
+    options.catalogStatus === "loading" ||
+    options.catalog.length > 0;
   let isOpen = false;
   let activeIndex = -1;
   let visibleModels: AdminModelInfo[] = [];
@@ -102,6 +102,7 @@ function createModelCombobox(options: {
   input.setAttribute("aria-expanded", "false");
   input.setAttribute("aria-controls", listboxId);
   input.dataset.modelField = options.field;
+  input.dataset.fieldKey = options.field;
 
   const clearBtn = el("button", "tg-model-clear-btn", "×");
   clearBtn.type = "button";
@@ -136,10 +137,11 @@ function createModelCombobox(options: {
       metaRow.hidden = false;
       return;
     }
+    const savedValue = options.getSavedValue();
     if (
       trimmed.length > 0 &&
-      options.savedValue !== null &&
-      trimmed === options.savedValue.trim()
+      savedValue !== null &&
+      trimmed === savedValue.trim()
     ) {
       metaRow.textContent = "Not in current OpenRouter catalog";
       metaRow.hidden = false;
@@ -168,7 +170,7 @@ function createModelCombobox(options: {
     }
   };
 
-  const closeList = (): void => {
+  const closeList = (shouldFlush = false): void => {
     if (!isOpen) {
       return;
     }
@@ -178,15 +180,17 @@ function createModelCombobox(options: {
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
     syncMetaRow();
+    if (shouldFlush) {
+      options.onBlur?.();
+    }
   };
 
   const selectModel = (model: AdminModelInfo): void => {
     input.value = model.id;
     syncClearButton();
-    const error = options.onValueChange(model.id);
-    setError(error);
+    closeList(false);
+    options.onValueChange(model.id, "immediate");
     haptics.selection();
-    closeList();
   };
 
   const renderSuggestions = (): void => {
@@ -271,11 +275,7 @@ function createModelCombobox(options: {
   };
 
   const openList = (): void => {
-    if (
-      options.catalogStatus !== "ready" &&
-      options.catalogStatus !== "loading" &&
-      options.catalog.length === 0
-    ) {
+    if (!canShowList) {
       return;
     }
     if (!isOpen) {
@@ -287,9 +287,9 @@ function createModelCombobox(options: {
     renderSuggestions();
   };
 
-  const setError = (error: string | undefined): void => {
-    input.classList.toggle("tg-inline-input--error", Boolean(error));
-  };
+  const isInsideCombobox = (target: EventTarget | null): boolean =>
+    target instanceof Node &&
+    (inputRow.contains(target) || listbox.contains(target));
 
   input.addEventListener("focus", () => {
     openList();
@@ -303,18 +303,21 @@ function createModelCombobox(options: {
 
   input.addEventListener("input", () => {
     syncClearButton();
-    const error = options.onValueChange(input.value);
-    setError(error);
     activeIndex = -1;
-    if (
-      options.catalogStatus === "ready" ||
-      options.catalogStatus === "loading" ||
-      options.catalog.length > 0
-    ) {
+    if (canShowList) {
+      options.onValueChange(input.value, "deferred");
       openList();
     } else {
+      options.onValueChange(input.value, "debounced");
       syncMetaRow();
     }
+  });
+
+  input.addEventListener("blur", (event) => {
+    if (isInsideCombobox(event.relatedTarget)) {
+      return;
+    }
+    options.onBlur?.();
   });
 
   input.addEventListener("keydown", (event) => {
@@ -359,7 +362,7 @@ function createModelCombobox(options: {
         if (highlighted) {
           selectModel(highlighted);
         } else {
-          closeList();
+          closeList(true);
         }
       }
       return;
@@ -367,7 +370,7 @@ function createModelCombobox(options: {
 
     if (event.key === "Escape" && isOpen) {
       event.preventDefault();
-      closeList();
+      closeList(true);
     }
   });
 
@@ -378,22 +381,17 @@ function createModelCombobox(options: {
     input.value = "";
     syncClearButton();
     activeIndex = -1;
-    const error = options.onValueChange("");
-    setError(error);
+    options.onValueChange("", canShowList ? "deferred" : "debounced");
     haptics.selection();
     input.focus({ preventScroll: true });
     openList();
   });
 
-  const isInsideCombobox = (target: EventTarget | null): boolean =>
-    target instanceof Node &&
-    (inputRow.contains(target) || listbox.contains(target));
-
   document.addEventListener(
     "pointerdown",
     (event) => {
       if (isOpen && !isInsideCombobox(event.target)) {
-        closeList();
+        closeList(true);
       }
     },
     { signal: options.signal },
@@ -403,7 +401,7 @@ function createModelCombobox(options: {
     "focusin",
     (event) => {
       if (isOpen && !isInsideCombobox(event.target)) {
-        closeList();
+        closeList(true);
       }
     },
     { signal: options.signal },
@@ -413,7 +411,6 @@ function createModelCombobox(options: {
 
   return {
     elements: [inputRow, metaRow, listbox],
-    setError,
   };
 }
 
@@ -429,16 +426,6 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   for (const item of modelCatalog) {
     catalogById.set(item.id, item);
   }
-  const validModelIds =
-    modelCatalogStatus === "ready" ? new Set(catalogById.keys()) : null;
-
-  const getClientError = (
-    field: "model" | "compactionModel",
-  ): string | undefined =>
-    validateDraftSettings(ctx.data.draft, {
-      validModelIds,
-      saved: ctx.data.saved,
-    })[field];
 
   container.appendChild(el("div", "tg-subscreen-heading", "AI & Model"));
 
@@ -446,72 +433,61 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const primarySection = createSection({
     header: "Primary Model",
     rows: [],
+    errorKeys: ["model"],
+    errorFooter: ctx.errors.model,
   });
   const primaryCard = primarySection.querySelector(
     ".tg-section",
   ) as HTMLElement;
-  const primaryFooterWrap = el("div");
-  primarySection.appendChild(primaryFooterWrap);
 
   let compactionToggleSubtitleEl: HTMLElement | null = null;
-
-  const renderPrimaryFooter = (errorText: string | undefined): void => {
-    primaryFooterWrap.replaceChildren();
-    if (errorText) {
-      primaryFooterWrap.appendChild(
-        el("p", "tg-section-footer tg-section-footer--error", errorText),
-      );
-    }
-
-    if (modelCatalogStatus === "loading") {
-      primaryFooterWrap.appendChild(
-        el("p", "tg-section-footer", "Loading OpenRouter models…"),
-      );
-    } else if (modelCatalogStatus === "unavailable") {
-      const row = el("div", "tg-section-footer-row");
-      row.appendChild(
-        el(
-          "span",
-          undefined,
-          "OpenRouter model catalog is unavailable. Basic model ID validation is active.",
-        ),
-      );
-      const retryBtn = el("button", "tg-model-retry-btn", "Retry");
-      retryBtn.type = "button";
-      retryBtn.addEventListener("click", () => {
-        void ctx.loadModelCatalog({ force: true });
-      });
-      row.appendChild(retryBtn);
-      primaryFooterWrap.appendChild(row);
-    }
-  };
 
   const primaryCombobox = createModelCombobox({
     field: "model",
     value: draft.model,
-    savedValue: ctx.data.saved.model,
+    getSavedValue: () => ctx.data.saved.model,
     placeholder: "provider/model-name",
     catalog: modelCatalog,
     catalogById,
     catalogStatus: modelCatalogStatus,
     initialError: ctx.errors.model,
     signal,
-    onValueChange: (val) => {
-      ctx.updateDraft("model", val);
+    onValueChange: (val, save) => {
+      ctx.updateDraft("model", val, { save });
       if (
         ctx.data.draft.compactionModel === null &&
         compactionToggleSubtitleEl
       ) {
         compactionToggleSubtitleEl.textContent = `Inheriting ${val}`;
       }
-      const nextError = getClientError("model");
-      renderPrimaryFooter(nextError);
-      return nextError;
     },
+    onBlur: ctx.flushSave,
   });
 
   primaryCard.append(...primaryCombobox.elements);
-  renderPrimaryFooter(ctx.errors.model);
+  if (modelCatalogStatus === "loading") {
+    const statusWrap = el("div");
+    statusWrap.appendChild(
+      el("p", "tg-section-footer", "Loading OpenRouter models…"),
+    );
+    primarySection.appendChild(statusWrap);
+  } else if (modelCatalogStatus === "unavailable") {
+    const row = el("div", "tg-section-footer-row");
+    row.appendChild(
+      el(
+        "span",
+        undefined,
+        "OpenRouter model catalog is unavailable. Basic model ID validation is active.",
+      ),
+    );
+    const retryBtn = el("button", "tg-model-retry-btn", "Retry");
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", () => {
+      void ctx.loadModelCatalog({ force: true });
+    });
+    row.appendChild(retryBtn);
+    primarySection.appendChild(row);
+  }
   container.appendChild(primarySection);
 
   // Compaction Model Section
@@ -537,47 +513,34 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const compactionSection = createSection({
     header: "Compaction Model",
     rows: compactionRows,
+    errorKeys: ["compactionModel"],
+    errorFooter: ctx.errors.compactionModel,
+    footer:
+      "Used to summarize older group messages into Tier 1 episodes and Tier 2 archives.",
   });
   const compactionCard = compactionSection.querySelector(
     ".tg-section",
   ) as HTMLElement;
-  const compactionFooterEl = el("p", "tg-section-footer");
-  compactionSection.appendChild(compactionFooterEl);
-
-  const renderCompactionFooter = (errorText: string | undefined): void => {
-    if (errorText) {
-      compactionFooterEl.className =
-        "tg-section-footer tg-section-footer--error";
-      compactionFooterEl.textContent = errorText;
-    } else {
-      compactionFooterEl.className = "tg-section-footer";
-      compactionFooterEl.textContent =
-        "Used to summarize older group messages into Tier 1 episodes and Tier 2 archives.";
-    }
-  };
 
   if (!inheritsPrimary) {
     const compactionCombobox = createModelCombobox({
       field: "compactionModel",
       value: draft.compactionModel ?? "",
-      savedValue: ctx.data.saved.compactionModel,
+      getSavedValue: () => ctx.data.saved.compactionModel,
       placeholder: "provider/fast-summary-model",
       catalog: modelCatalog,
       catalogById,
       catalogStatus: modelCatalogStatus,
       initialError: ctx.errors.compactionModel,
       signal,
-      onValueChange: (val) => {
-        ctx.updateDraft("compactionModel", val);
-        const nextError = getClientError("compactionModel");
-        renderCompactionFooter(nextError);
-        return nextError;
+      onValueChange: (val, save) => {
+        ctx.updateDraft("compactionModel", val, { save });
       },
+      onBlur: ctx.flushSave,
     });
     compactionCard.append(...compactionCombobox.elements);
   }
 
-  renderCompactionFooter(ctx.errors.compactionModel);
   container.appendChild(compactionSection);
 
   // Vision Detail Level
