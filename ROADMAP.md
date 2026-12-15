@@ -39,5 +39,7 @@ Milestone: [Open Beta](https://github.com/slopworks-org/vesper-agent/milestone/2
        Add support for voice messages, audio, video/video notes, common documents (PDF, text/code files), and forwarded-message provenance.
 8. [ ] **Agentic capabilities and tool use** ([#15](https://github.com/slopworks-org/vesper-agent/issues/15))
        Add web search, URL fetching, reminders/scheduled tasks, and extensible tool/MCP integrations with group-safe controls.
-9. [ ] **Open beta and sunsetting legacy AnyTalkerBot** ([#16](https://github.com/slopworks-org/vesper-agent/issues/16))
-       Open public beta access, migrate existing `AnyTalkerBot` users and groups, and retire the legacy bot.
+9. [ ] **User karma system and toxicity mitigation** ([#27](https://github.com/slopworks-org/vesper-agent/issues/27))
+       Track per-user karma to curb systematic toxic behavior toward the bot with graduated cooldowns or restrictions, gradual recovery, and admin controls.
+10. [ ] **Open beta and sunsetting legacy AnyTalkerBot** ([#16](https://github.com/slopworks-org/vesper-agent/issues/16))
+        Open public beta access, migrate existing `AnyTalkerBot` users and groups, and retire the legacy bot.
