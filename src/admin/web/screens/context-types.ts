@@ -15,7 +15,6 @@ export interface ScreenContext {
   resetAllSettings: () => Promise<void>;
   reapplyGroupSettings: () => Promise<void>;
   refreshThreads: () => Promise<void>;
-  loadThreadDetail: (threadKey: string) => Promise<void>;
   compactThread: (threadKey: string) => Promise<void>;
   clearThread: (threadKey: string) => Promise<void>;
 }
