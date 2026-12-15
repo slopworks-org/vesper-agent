@@ -694,6 +694,13 @@ export class RuntimeSettingsStore {
     };
   }
 
+  validatePatch(patch: unknown): {
+    next: RuntimeSettings;
+    fieldErrors: Record<string, string>;
+  } {
+    return validateRuntimeSettingsPatch(this.current, patch);
+  }
+
   update(patch: unknown): RuntimeSettingsSnapshot {
     const { next, fieldErrors } = validateRuntimeSettingsPatch(
       this.current,

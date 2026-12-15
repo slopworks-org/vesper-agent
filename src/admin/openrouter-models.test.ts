@@ -1,0 +1,259 @@
+import { describe, expect, test } from "bun:test";
+import { createLogger } from "../log.ts";
+import {
+  createOpenRouterModelCatalog,
+  fetchOpenRouterModels,
+  OPENROUTER_MODELS_URL,
+} from "./openrouter-models.ts";
+import type { AdminModelInfo } from "./types.ts";
+
+describe("fetchOpenRouterModels", () => {
+  test("parses OpenRouter models, deduplicates IDs, and normalizes fields", async () => {
+    let requestedUrl = "";
+    let requestedAccept = "";
+
+    const mockFetch = (async (input, init) => {
+      requestedUrl = String(input);
+      requestedAccept = new Headers(init?.headers).get("accept") ?? "";
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: " openai/gpt-5.4 ",
+              name: "  OpenAI: GPT-5.4  ",
+              context_length: 400_000,
+              architecture: { input_modalities: ["text", "image"] },
+            },
+            {
+              id: "openai/gpt-5.4",
+              name: "Duplicate should be skipped",
+              context_length: 128_000,
+            },
+            {
+              id: "deepseek/deepseek-r1",
+              name: "   ",
+              context_length: 0,
+              architecture: { input_modalities: ["text"] },
+            },
+            {
+              id: "",
+              name: "Invalid empty ID",
+            },
+            null,
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const models = await fetchOpenRouterModels({ fetchFn: mockFetch });
+    expect(requestedUrl).toBe(OPENROUTER_MODELS_URL);
+    expect(requestedAccept).toBe("application/json");
+    expect(models).toEqual([
+      {
+        id: "openai/gpt-5.4",
+        name: "OpenAI: GPT-5.4",
+        contextLength: 400_000,
+        supportsImages: true,
+      },
+      {
+        id: "deepseek/deepseek-r1",
+        name: "deepseek/deepseek-r1",
+        contextLength: null,
+        supportsImages: false,
+      },
+    ]);
+  });
+
+  test("rejects non-OK HTTP responses and malformed payloads", async () => {
+    const httpErrorFetch = (async () =>
+      new Response("Service Unavailable", {
+        status: 503,
+      })) as unknown as typeof fetch;
+    await expect(
+      fetchOpenRouterModels({ fetchFn: httpErrorFetch }),
+    ).rejects.toThrow("HTTP 503");
+
+    const badPayloadFetch = (async () =>
+      new Response(JSON.stringify({ models: [] }), {
+        status: 200,
+      })) as unknown as typeof fetch;
+    await expect(
+      fetchOpenRouterModels({ fetchFn: badPayloadFetch }),
+    ).rejects.toThrow("Unexpected OpenRouter models payload");
+  });
+
+  test("rejects empty model catalog payloads and responses with only malformed items", async () => {
+    const emptyListFetch = (async () =>
+      new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+      })) as unknown as typeof fetch;
+    await expect(
+      fetchOpenRouterModels({ fetchFn: emptyListFetch }),
+    ).rejects.toThrow("empty model catalog");
+
+    const malformedItemsFetch = (async () =>
+      new Response(
+        JSON.stringify({ data: [null, { id: "   " }, { name: "Missing ID" }] }),
+        {
+          status: 200,
+        },
+      )) as unknown as typeof fetch;
+    await expect(
+      fetchOpenRouterModels({ fetchFn: malformedItemsFetch }),
+    ).rejects.toThrow("empty model catalog");
+  });
+});
+
+describe("createOpenRouterModelCatalog", () => {
+  const sampleModels: AdminModelInfo[] = [
+    {
+      id: "deepseek/deepseek-v4.1-flash",
+      name: "DeepSeek V4.1 Flash",
+      contextLength: 128_000,
+      supportsImages: false,
+    },
+    {
+      id: "anthropic/claude-sonnet-4.6",
+      name: "Claude Sonnet 4.6",
+      contextLength: 1_000_000,
+      supportsImages: true,
+    },
+  ];
+
+  test("caches within TTL, refetches after expiry, and coalesces concurrent calls", async () => {
+    let now = 1_000;
+    let loadCalls = 0;
+    let resolveLoad: ((models: AdminModelInfo[]) => void) | undefined;
+
+    const catalog = createOpenRouterModelCatalog({
+      ttlMs: 5_000,
+      nowMs: () => now,
+      loader: () => {
+        loadCalls += 1;
+        return new Promise<AdminModelInfo[]>((resolve) => {
+          resolveLoad = resolve;
+        });
+      },
+    });
+
+    const p1 = catalog.getCatalog();
+    const p2 = catalog.getCatalog();
+    expect(loadCalls).toBe(1);
+
+    resolveLoad!(sampleModels);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.available).toBe(true);
+    expect(r1.cachedAt).toBe(1_000);
+    expect(r1.models).toEqual(sampleModels);
+    expect(r1.idSet.has("anthropic/claude-sonnet-4.6")).toBe(true);
+    expect(r2.models).toEqual(sampleModels);
+
+    // Within TTL -> cache hit
+    now = 5_999;
+    const hit = await catalog.getCatalog();
+    expect(loadCalls).toBe(1);
+    expect(hit.cachedAt).toBe(1_000);
+
+    // Past TTL -> refetches
+    now = 6_000;
+    const updatedList: AdminModelInfo[] = [
+      ...sampleModels,
+      {
+        id: "openai/gpt-5.4",
+        name: "GPT-5.4",
+        contextLength: 400_000,
+        supportsImages: true,
+      },
+    ];
+    const p3 = catalog.getCatalog();
+    expect(loadCalls).toBe(2);
+    resolveLoad!(updatedList);
+    const r3 = await p3;
+    expect(r3.cachedAt).toBe(6_000);
+    expect(r3.idSet.has("openai/gpt-5.4")).toBe(true);
+  });
+
+  test("returns stale cache when upstream fails after prior success, and unavailable on cold cache failure", async () => {
+    let now = 10_000;
+    let shouldFail = true;
+    const logs: string[] = [];
+    const logger = createLogger("pretty", (record) => {
+      logs.push(`${record.level}:${record.msg}`);
+    });
+
+    const coldCatalog = createOpenRouterModelCatalog({
+      ttlMs: 1_000,
+      nowMs: () => now,
+      logger,
+      loader: async () => {
+        if (shouldFail) {
+          throw new Error("network down");
+        }
+        return sampleModels;
+      },
+    });
+
+    const coldRes = await coldCatalog.getCatalog();
+    expect(coldRes.available).toBe(false);
+    expect(coldRes.models).toEqual([]);
+    expect(coldRes.cachedAt).toBeNull();
+    expect(logs).toEqual(["warn:openrouter_models_fetch_failed"]);
+
+    // Succeeds next
+    shouldFail = false;
+    const warmRes = await coldCatalog.getCatalog();
+    expect(warmRes.available).toBe(true);
+    expect(warmRes.models).toEqual(sampleModels);
+    expect(warmRes.cachedAt).toBe(10_000);
+
+    // Fails after TTL expires -> serves stale cache
+    now = 12_000;
+    shouldFail = true;
+    const staleRes = await coldCatalog.getCatalog();
+    expect(staleRes.available).toBe(true);
+    expect(staleRes.models).toEqual(sampleModels);
+    expect(staleRes.cachedAt).toBe(10_000);
+    expect(logs).toHaveLength(2);
+  });
+
+  test("treats empty loader result as unavailable on cold cache and falls back to stale cache on warm cache", async () => {
+    let now = 20_000;
+    let returnEmpty = true;
+    const logs: string[] = [];
+    const logger = createLogger("pretty", (record) => {
+      logs.push(`${record.level}:${record.msg}`);
+    });
+
+    const catalog = createOpenRouterModelCatalog({
+      ttlMs: 1_000,
+      nowMs: () => now,
+      logger,
+      loader: async () => (returnEmpty ? [] : sampleModels),
+    });
+
+    const coldRes = await catalog.getCatalog();
+    expect(coldRes.available).toBe(false);
+    expect(coldRes.models).toEqual([]);
+    expect(coldRes.idSet.size).toBe(0);
+    expect(coldRes.cachedAt).toBeNull();
+    expect(logs).toEqual(["warn:openrouter_models_fetch_failed"]);
+
+    // Subsequent valid response populates cache
+    returnEmpty = false;
+    const warmRes = await catalog.getCatalog();
+    expect(warmRes.available).toBe(true);
+    expect(warmRes.models).toEqual(sampleModels);
+    expect(warmRes.cachedAt).toBe(20_000);
+
+    // Empty loader response after TTL expires -> preserves stale cache rather than caching empty idSet
+    now = 22_000;
+    returnEmpty = true;
+    const staleRes = await catalog.getCatalog();
+    expect(staleRes.available).toBe(true);
+    expect(staleRes.models).toEqual(sampleModels);
+    expect(staleRes.idSet.has("anthropic/claude-sonnet-4.6")).toBe(true);
+    expect(staleRes.cachedAt).toBe(20_000);
+    expect(logs).toHaveLength(2);
+  });
+});

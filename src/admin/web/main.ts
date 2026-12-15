@@ -19,7 +19,7 @@ import {
 } from "./screens/diagnostics.ts";
 import { renderHomeScreen } from "./screens/home.ts";
 import { renderMediaScreen } from "./screens/media.ts";
-import { renderModelScreen } from "./screens/model.ts";
+import { cleanupModelScreen, renderModelScreen } from "./screens/model.ts";
 import { renderPromptScreen } from "./screens/prompt.ts";
 import {
   renderThreadDetailScreen,
@@ -54,6 +54,8 @@ const toastEl = document.getElementById("toast") as HTMLElement;
 
 let data: AppData | null = null;
 let serverErrors: Record<string, string> = {};
+let validModelIds: ReadonlySet<string> | null = null;
+let modelCatalogPromise: Promise<void> | null = null;
 let isSaving = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let fallbackSaveBtn: HTMLButtonElement | null = null;
@@ -220,13 +222,23 @@ function showToast(message: string): void {
   }, 1_900);
 }
 
+function getDraftValidationErrors(): Record<string, string> {
+  if (!data) {
+    return {};
+  }
+  return validateDraftSettings(data.draft, {
+    validModelIds,
+    saved: data.saved,
+  });
+}
+
 function getMergedErrors(): Record<string, string> {
   if (!data) {
     return {};
   }
   return {
     ...serverErrors,
-    ...validateDraftSettings(data.draft),
+    ...getDraftValidationErrors(),
   };
 }
 
@@ -309,6 +321,7 @@ function makeSkeletonRows(count: number): HTMLElement[] {
 }
 
 function renderSkeleton(): void {
+  cleanupModelScreen();
   appEl.replaceChildren();
   const screen = el("div", "screen");
   const inner = el("div", "screen-inner");
@@ -341,6 +354,7 @@ function renderStateView(params: {
   retryLabel?: string | undefined;
   onRetry?: (() => void) | undefined;
 }): void {
+  cleanupModelScreen();
   appEl.replaceChildren();
   const view = el("div", "tg-state-view screen--enter-fade");
   const iconWrap = el("div", `tg-state-icon tg-state-icon--${params.tone}`);
@@ -367,7 +381,7 @@ async function handleSave(): Promise<void> {
     return;
   }
 
-  const errors = validateDraftSettings(data.draft);
+  const errors = getDraftValidationErrors();
   if (Object.keys(errors).length > 0) {
     haptics.error();
     renderCurrentScreen("none");
@@ -611,6 +625,99 @@ async function handleClearThread(threadKey: string): Promise<void> {
   }
 }
 
+function rerenderModelPreservingFocus(): void {
+  const active = document.activeElement;
+  let focusedField: string | null = null;
+  let selectionStart: number | null = null;
+  let selectionEnd: number | null = null;
+
+  if (active instanceof HTMLInputElement && active.dataset.modelField) {
+    focusedField = active.dataset.modelField;
+    selectionStart = active.selectionStart;
+    selectionEnd = active.selectionEnd;
+  }
+
+  renderCurrentScreen("none");
+
+  if (focusedField) {
+    const nextInput = appEl.querySelector<HTMLInputElement>(
+      `input[data-model-field="${focusedField}"]`,
+    );
+    if (nextInput) {
+      nextInput.focus({ preventScroll: true });
+      if (selectionStart !== null && selectionEnd !== null) {
+        const len = nextInput.value.length;
+        nextInput.setSelectionRange(
+          Math.min(selectionStart, len),
+          Math.min(selectionEnd, len),
+        );
+      }
+    }
+  }
+}
+
+async function handleLoadModelCatalog(options?: {
+  force?: boolean;
+}): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (modelCatalogPromise) {
+    return modelCatalogPromise;
+  }
+  if (!options?.force && data.modelCatalogStatus === "ready") {
+    return;
+  }
+
+  const currentData = data;
+  currentData.modelCatalogStatus = "loading";
+  const modelScreenMounted =
+    currentRoute().name === "model" &&
+    appEl.querySelector("[data-model-field]") !== null;
+  if (modelScreenMounted) {
+    rerenderModelPreservingFocus();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.listModels();
+      if (data !== currentData) {
+        return;
+      }
+      if (res.available) {
+        currentData.modelCatalog = res.models;
+        currentData.modelCatalogStatus = "ready";
+        validModelIds = new Set(res.models.map((model) => model.id));
+      } else {
+        currentData.modelCatalog = [];
+        currentData.modelCatalogStatus = "unavailable";
+        validModelIds = null;
+      }
+    } catch {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.modelCatalog = [];
+      currentData.modelCatalogStatus = "unavailable";
+      validModelIds = null;
+    } finally {
+      if (modelCatalogPromise === request) {
+        modelCatalogPromise = null;
+      }
+      if (data === currentData) {
+        syncChrome();
+        if (currentRoute().name === "model") {
+          rerenderModelPreservingFocus();
+        }
+      }
+    }
+  })();
+
+  modelCatalogPromise = request;
+  return request;
+}
+
 function navigate(route: Route): void {
   const top = navStack.at(-1);
   if (top && routesEqual(top.route, route)) {
@@ -627,6 +734,9 @@ function navigate(route: Route): void {
     void handleLoadThreadDetail(route.threadKey, {
       skipInitialRender: true,
     });
+  }
+  if (route.name === "model") {
+    void handleLoadModelCatalog();
   }
   blurActiveElement();
   renderCurrentScreen("push");
@@ -653,6 +763,9 @@ function goBack(): void {
   const target = navStack.at(-1);
   if (target) {
     syncAccessScreenReset(popped?.route, target.route);
+    if (target.route.name === "model") {
+      void handleLoadModelCatalog();
+    }
   } else if (popped?.route.name === "access") {
     resetAccessScreenState();
   }
@@ -696,6 +809,9 @@ function handlePopState(event: PopStateEvent): void {
     const target = navStack[existingIndex];
     if (target) {
       syncAccessScreenReset(previousTop?.route, target.route);
+      if (target.route.name === "model") {
+        void handleLoadModelCatalog();
+      }
     }
     blurActiveElement();
     renderCurrentScreen("pop");
@@ -739,6 +855,9 @@ function handlePopState(event: PopStateEvent): void {
       skipInitialRender: true,
     });
   }
+  if (nextRoute.name === "model") {
+    void handleLoadModelCatalog();
+  }
   blurActiveElement();
   renderCurrentScreen("push");
   syncChrome();
@@ -778,6 +897,7 @@ function createScreenContext(): ScreenContext {
     refreshThreads: handleRefreshThreads,
     compactThread: handleCompactThread,
     clearThread: handleClearThread,
+    loadModelCatalog: handleLoadModelCatalog,
   };
 }
 
@@ -790,6 +910,9 @@ function renderCurrentScreen(
 
   const ctx = createScreenContext();
   const route = currentRoute();
+  if (route.name !== "model") {
+    cleanupModelScreen();
+  }
   let content: HTMLElement;
 
   switch (route.name) {
@@ -863,8 +986,12 @@ async function boot(): Promise<void> {
       threads: res.threads,
       knownUsers: res.knownUsers,
       threadDetails: new Map(),
+      modelCatalog: [],
+      modelCatalogStatus: "idle",
     };
     serverErrors = {};
+    validModelIds = null;
+    modelCatalogPromise = null;
     const initialRoute = applyInitialRouteFromQuery();
     if (initialRoute.name === "access") {
       resetAccessScreenState();
@@ -873,6 +1000,9 @@ async function boot(): Promise<void> {
       void handleLoadThreadDetail(initialRoute.threadKey, {
         skipInitialRender: true,
       });
+    }
+    if (initialRoute.name === "model") {
+      void handleLoadModelCatalog();
     }
     renderCurrentScreen("fade");
     syncChrome();

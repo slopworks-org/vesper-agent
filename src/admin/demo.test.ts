@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  DEMO_OPENROUTER_MODELS,
   DEMO_PRIMARY_THREAD_KEY,
   type DemoAdminServerHandle,
   startDemoAdminServer,
 } from "./demo.ts";
+import type { AdminModelsResponse } from "./types.ts";
 
 let demoHandle: DemoAdminServerHandle | undefined;
 
@@ -78,6 +80,33 @@ describe("startDemoAdminServer", () => {
     };
     expect(detail.thread.activeArchive).not.toBeNull();
     expect(detail.thread.activeEpisodes.length).toBeGreaterThan(0);
+
+    const modelsRes = await fetch(`${baseUrl}/api/models`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(modelsRes.status).toBe(200);
+    const modelsBody = (await modelsRes.json()) as AdminModelsResponse;
+    expect(modelsBody.available).toBe(true);
+    expect(modelsBody.models.length).toBe(DEMO_OPENROUTER_MODELS.length);
+    expect(
+      modelsBody.models.some((m) => m.id === "deepseek/deepseek-v4.1-flash"),
+    ).toBe(true);
+
+    const badModelRes = await fetch(`${baseUrl}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `tma ${demoInitData}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model: "unknown/not-in-demo-catalog" }),
+    });
+    expect(badModelRes.status).toBe(400);
+    const badModelBody = (await badModelRes.json()) as {
+      fieldErrors?: Record<string, string>;
+    };
+    expect(badModelBody.fieldErrors?.model).toBe(
+      "Unknown OpenRouter model ID.",
+    );
   });
 
   test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {

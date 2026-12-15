@@ -76,6 +76,19 @@ export interface AdminReapplyGroupSettingsResponse {
   bot: AdminBotInfo;
 }
 
+export interface AdminModelInfo {
+  id: string;
+  name: string;
+  contextLength: number | null;
+  supportsImages: boolean;
+}
+
+export interface AdminModelsResponse {
+  models: AdminModelInfo[];
+  available: boolean;
+  cachedAt: number | null;
+}
+
 export interface AdminErrorResponse {
   error: string;
   code?: string | undefined;

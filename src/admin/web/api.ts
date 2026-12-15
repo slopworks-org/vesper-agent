@@ -3,6 +3,7 @@ import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
+  AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
   AdminSettingsResponse,
   AdminStateResponse,
@@ -83,6 +84,10 @@ async function requestJson<T>(
 export const adminApi = {
   getState(): Promise<AdminStateResponse> {
     return requestJson<AdminStateResponse>("./api/state");
+  },
+
+  listModels(): Promise<AdminModelsResponse> {
+    return requestJson<AdminModelsResponse>("./api/models");
   },
 
   updateSettings(

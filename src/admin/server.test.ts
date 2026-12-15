@@ -3,6 +3,7 @@ import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import { signInitData } from "./auth.test.ts";
+import type { OpenRouterModelsLoader } from "./openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./server.ts";
 import {
   resolveThreadStoreBudgets,
@@ -11,6 +12,8 @@ import {
 import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
+  AdminModelInfo,
+  AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
   AdminSettingsResponse,
   AdminStateResponse,
@@ -20,6 +23,33 @@ import type {
 const BOT_TOKEN = "123456:SECRET_TEST_TOKEN_DO_NOT_LEAK";
 const OWNER_ID = 777_001;
 const NOW_SEC = 1_750_000_000;
+
+const DEFAULT_TEST_MODELS: AdminModelInfo[] = [
+  {
+    id: "deepseek/deepseek-v4.1-flash",
+    name: "DeepSeek V4.1 Flash",
+    contextLength: 128_000,
+    supportsImages: false,
+  },
+  {
+    id: "anthropic/claude-sonnet-4",
+    name: "Claude Sonnet 4",
+    contextLength: 200_000,
+    supportsImages: true,
+  },
+  {
+    id: "anthropic/claude-sonnet-4.6",
+    name: "Claude Sonnet 4.6",
+    contextLength: 1_000_000,
+    supportsImages: true,
+  },
+  {
+    id: "google/gemini-2.5-flash",
+    name: "Gemini 2.5 Flash",
+    contextLength: 1_048_576,
+    supportsImages: true,
+  },
+];
 
 let activeServer: AdminServerHandle | undefined;
 let activeStore: ChatThreadStore | undefined;
@@ -35,6 +65,8 @@ async function startTestAdminServer(options?: {
   maxContextChars?: number;
   summarizeReply?: string;
   webAppUrl?: string;
+  loadOpenRouterModels?: OpenRouterModelsLoader;
+  openRouterModelsCacheTtlMs?: number;
 }) {
   let settingsStore: RuntimeSettingsStore | undefined;
   const store = new ChatThreadStore(":memory:", {
@@ -92,6 +124,9 @@ async function startTestAdminServer(options?: {
       };
     },
     nowSec: () => NOW_SEC,
+    loadOpenRouterModels:
+      options?.loadOpenRouterModels ?? (async () => [...DEFAULT_TEST_MODELS]),
+    openRouterModelsCacheTtlMs: options?.openRouterModelsCacheTtlMs,
   });
   activeServer = handle;
 
@@ -404,5 +439,182 @@ describe("createAdminServer", () => {
     const healthRes = await fetch(`${handle.url}/health`);
     expect(healthRes.status).toBe(503);
     expect(await healthRes.json()).toEqual({ ok: false });
+  });
+
+  test("serves authenticated GET /api/models with caching and unavailable fallback", async () => {
+    let calls = 0;
+    const { handle, ownerAuth } = await startTestAdminServer({
+      loadOpenRouterModels: async () => {
+        calls += 1;
+        return [...DEFAULT_TEST_MODELS];
+      },
+    });
+
+    const unauth = await fetch(`${handle.url}/api/models`);
+    expect(unauth.status).toBe(401);
+
+    const res1 = await fetch(`${handle.url}/api/models`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as AdminModelsResponse;
+    expect(body1.available).toBe(true);
+    expect(body1.cachedAt).not.toBeNull();
+    expect(body1.models).toEqual(DEFAULT_TEST_MODELS);
+
+    const res2 = await fetch(`${handle.url}/api/models`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(res2.status).toBe(200);
+    expect(calls).toBe(1);
+
+    await activeServer?.stop();
+    activeServer = undefined;
+    activeStore?.close();
+    activeStore = undefined;
+
+    const failingServer = await startTestAdminServer({
+      loadOpenRouterModels: async () => {
+        throw new Error("OpenRouter unreachable");
+      },
+    });
+    const failRes = await fetch(`${failingServer.handle.url}/api/models`, {
+      headers: { Authorization: failingServer.ownerAuth },
+    });
+    expect(failRes.status).toBe(200);
+    const failBody = (await failRes.json()) as AdminModelsResponse;
+    expect(failBody).toEqual({
+      models: [],
+      available: false,
+      cachedAt: null,
+    });
+  });
+
+  test("validates model and compactionModel against OpenRouter catalog with safe fallback", async () => {
+    let loaderCalls = 0;
+    const { handle, settingsStore, ownerAuth } = await startTestAdminServer({
+      loadOpenRouterModels: async () => {
+        loaderCalls += 1;
+        return [...DEFAULT_TEST_MODELS];
+      },
+    });
+
+    // Unrelated field updates must not fetch the model catalog
+    const unrelatedRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ repliesEnabled: false }),
+    });
+    expect(unrelatedRes.status).toBe(200);
+    expect(loaderCalls).toBe(0);
+
+    // Rejects unknown model and unknown compactionModel without writing to SQLite
+    const initialModel = settingsStore.get().model;
+    const unknownRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "unknown/does-not-exist",
+        compactionModel: "unknown/bad-compaction",
+      }),
+    });
+    expect(unknownRes.status).toBe(400);
+    const unknownBody = (await unknownRes.json()) as {
+      code?: string;
+      fieldErrors?: Record<string, string>;
+    };
+    expect(unknownBody.code).toBe("validation_error");
+    expect(unknownBody.fieldErrors?.model).toBe("Unknown OpenRouter model ID.");
+    expect(unknownBody.fieldErrors?.compactionModel).toBe(
+      "Unknown OpenRouter model ID.",
+    );
+    expect(settingsStore.get().model).toBe(initialModel);
+    expect(settingsStore.get().compactionModel).toBeNull();
+    expect(loaderCalls).toBe(1);
+
+    // Accepts known models and clearing compactionModel via null / ""
+    const validRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "anthropic/claude-sonnet-4.6",
+        compactionModel: "google/gemini-2.5-flash",
+      }),
+    });
+    expect(validRes.status).toBe(200);
+    expect(settingsStore.get().model).toBe("anthropic/claude-sonnet-4.6");
+    expect(settingsStore.get().compactionModel).toBe("google/gemini-2.5-flash");
+
+    const clearNullRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ compactionModel: null }),
+    });
+    expect(clearNullRes.status).toBe(200);
+    expect(settingsStore.get().compactionModel).toBeNull();
+
+    const clearEmptyRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ compactionModel: "" }),
+    });
+    expect(clearEmptyRes.status).toBe(200);
+    expect(settingsStore.get().compactionModel).toBeNull();
+
+    // When catalog is unavailable, falls back to syntax validation
+    await activeServer?.stop();
+    activeServer = undefined;
+    activeStore?.close();
+    activeStore = undefined;
+
+    const fallbackServer = await startTestAdminServer({
+      loadOpenRouterModels: async () => {
+        throw new Error("OpenRouter timeout");
+      },
+    });
+
+    const fallbackValidRes = await fetch(
+      `${fallbackServer.handle.url}/api/settings`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: fallbackServer.ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "custom/fallback-model" }),
+      },
+    );
+    expect(fallbackValidRes.status).toBe(200);
+    expect(fallbackServer.settingsStore.get().model).toBe(
+      "custom/fallback-model",
+    );
+
+    const fallbackSyntaxErrorRes = await fetch(
+      `${fallbackServer.handle.url}/api/settings`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: fallbackServer.ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "invalid model spaces" }),
+      },
+    );
+    expect(fallbackSyntaxErrorRes.status).toBe(400);
   });
 });

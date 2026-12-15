@@ -17,4 +17,5 @@ export interface ScreenContext {
   refreshThreads: () => Promise<void>;
   compactThread: (threadKey: string) => Promise<void>;
   clearThread: (threadKey: string) => Promise<void>;
+  loadModelCatalog: (options?: { force?: boolean }) => Promise<void>;
 }
