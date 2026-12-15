@@ -1078,3 +1078,214 @@ textarea {
   opacity: 0.5;
   cursor: default;
 }
+
+/* ==========================================================================
+   Searchable OpenRouter Model Autocomplete Combobox
+   ========================================================================== */
+
+.tg-model-combobox-row {
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+
+.tg-model-input-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-model-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tg-model-clear-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: color-mix(in srgb, var(--hint) 22%, transparent);
+  color: var(--subtitle);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tg-model-clear-btn[hidden] {
+  display: none;
+}
+
+.tg-model-clear-btn:active {
+  background: color-mix(in srgb, var(--hint) 36%, transparent);
+}
+
+.tg-model-meta {
+  padding: 7px 16px 9px;
+  border-top: 0.5px solid var(--separator);
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--subtitle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-model-meta[hidden] {
+  display: none;
+}
+
+.tg-model-listbox {
+  border-top: 0.5px solid var(--separator);
+  max-height: 264px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  background: var(--section-bg);
+}
+
+.tg-model-listbox[hidden] {
+  display: none;
+}
+
+.tg-model-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 9px 16px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.tg-model-option + .tg-model-option::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--separator);
+  pointer-events: none;
+}
+
+@media (min-resolution: 2dppx) {
+  .tg-model-option + .tg-model-option::before {
+    transform: scaleY(0.5);
+    transform-origin: top;
+  }
+}
+
+.tg-model-option:active,
+.tg-model-option--active {
+  background: var(--row-active-bg);
+}
+
+@media (hover: hover) {
+  .tg-model-option:hover {
+    background: color-mix(in srgb, var(--text) 4%, transparent);
+  }
+  .tg-model-option--active:hover {
+    background: var(--row-active-bg);
+  }
+}
+
+.tg-model-option-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tg-model-option-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-model-option-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.tg-model-badge {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--hint) 16%, transparent);
+  color: var(--subtitle);
+}
+
+.tg-model-badge--vision {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.tg-model-option-check {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.tg-model-option-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--subtitle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-model-empty {
+  padding: 14px 16px;
+  font-size: 14px;
+  color: var(--hint);
+  text-align: center;
+}
+
+.tg-section-footer-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 32px 0;
+  font-size: 13px;
+  line-height: 1.38;
+  color: var(--hint);
+}
+
+.tg-model-retry-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 2px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}

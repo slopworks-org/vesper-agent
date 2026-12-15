@@ -1,6 +1,7 @@
 import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
+  AdminModelInfo,
   AdminStatus,
   AdminThreadDetail,
   AdminThreadSummary,
@@ -27,6 +28,8 @@ export interface AppData {
   threads: AdminThreadSummary[];
   knownUsers: KnownUserSummary[];
   threadDetails: Map<string, AdminThreadDetail>;
+  modelCatalog: AdminModelInfo[];
+  modelCatalogStatus: "idle" | "loading" | "ready" | "unavailable";
 }
 
 const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
@@ -50,33 +53,6 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "maxPhotoDimension",
   "mediaGroupDebounceMs",
   "mediaGroupMaxWaitMs",
-];
-
-export const MODEL_PRESETS: ReadonlyArray<{
-  id: string;
-  name: string;
-  hint: string;
-}> = [
-  {
-    id: "deepseek/deepseek-v4.1-flash",
-    name: "DeepSeek V4.1 Flash",
-    hint: "Fast, cost-effective default",
-  },
-  {
-    id: "anthropic/claude-sonnet-4",
-    name: "Claude Sonnet 4",
-    hint: "Strong reasoning & nuanced tone",
-  },
-  {
-    id: "openai/gpt-4.1-mini",
-    name: "GPT-4.1 Mini",
-    hint: "Balanced speed and vision quality",
-  },
-  {
-    id: "google/gemini-2.5-flash",
-    name: "Gemini 2.5 Flash",
-    hint: "Fast multimodal & long context",
-  },
 ];
 
 export function cloneRuntimeSettings(
@@ -153,6 +129,10 @@ function validateIdArray(
  */
 export function validateDraftSettings(
   draft: RuntimeSettings,
+  options?: {
+    validModelIds?: ReadonlySet<string> | null | undefined;
+    saved?: RuntimeSettings | null | undefined;
+  },
 ): Record<string, string> {
   const errors: Record<string, string> = {};
 
@@ -178,16 +158,34 @@ export function validateDraftSettings(
     errors.allowedUserIds = allowedUserIdsError;
   }
 
+  const validModelIds = options?.validModelIds ?? null;
+  const saved = options?.saved ?? null;
+
   const model = draft.model.trim();
+  const modelChangedFromSaved = !saved || model !== saved.model.trim();
   if (model.length === 0 || model.length > 200 || /\s/.test(model)) {
     errors.model = "Enter a valid OpenRouter model ID without spaces.";
+  } else if (
+    validModelIds !== null &&
+    modelChangedFromSaved &&
+    !validModelIds.has(model)
+  ) {
+    errors.model = "Unknown OpenRouter model ID.";
   }
 
   if (draft.compactionModel !== null) {
     const cm = draft.compactionModel.trim();
+    const compactionChangedFromSaved =
+      !saved || cm !== (saved.compactionModel?.trim() ?? "");
     if (cm.length === 0 || cm.length > 200 || /\s/.test(cm)) {
       errors.compactionModel =
         "Enter a valid compaction model ID without spaces.";
+    } else if (
+      validModelIds !== null &&
+      compactionChangedFromSaved &&
+      !validModelIds.has(cm)
+    ) {
+      errors.compactionModel = "Unknown OpenRouter model ID.";
     }
   }
 
@@ -373,10 +371,60 @@ export function formatRelativeTime(timestampMs: number): string {
 }
 
 export function formatShortModelName(slug: string): string {
-  const preset = MODEL_PRESETS.find((item) => item.id === slug);
-  if (preset) {
-    return preset.name;
-  }
   const slash = slug.indexOf("/");
   return slash >= 0 ? slug.slice(slash + 1) : slug;
+}
+
+export function filterModelSuggestions(
+  models: readonly AdminModelInfo[],
+  query: string,
+  limit = 30,
+): AdminModelInfo[] {
+  const maxItems = Math.max(0, Math.trunc(limit));
+  if (maxItems === 0) {
+    return [];
+  }
+
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) {
+    return models.slice(0, maxItems);
+  }
+
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const scored: Array<{ model: AdminModelInfo; rank: number; index: number }> =
+    [];
+
+  for (const [index, model] of models.entries()) {
+    const idLower = model.id.toLowerCase();
+    const nameLower = model.name.toLowerCase();
+    const matchesAllTokens = tokens.every(
+      (token) => idLower.includes(token) || nameLower.includes(token),
+    );
+    if (!matchesAllTokens) {
+      continue;
+    }
+
+    const slash = idLower.indexOf("/");
+    const slugAfterSlash = slash >= 0 ? idLower.slice(slash + 1) : idLower;
+
+    let rank = 6;
+    if (idLower === trimmed) {
+      rank = 0;
+    } else if (idLower.startsWith(trimmed)) {
+      rank = 1;
+    } else if (nameLower.startsWith(trimmed)) {
+      rank = 2;
+    } else if (slugAfterSlash.startsWith(trimmed)) {
+      rank = 3;
+    } else if (idLower.includes(trimmed)) {
+      rank = 4;
+    } else if (nameLower.includes(trimmed)) {
+      rank = 5;
+    }
+
+    scored.push({ model, rank, index });
+  }
+
+  scored.sort((a, b) => a.rank - b.rank || a.index - b.index);
+  return scored.slice(0, maxItems).map((item) => item.model);
 }

@@ -2,16 +2,98 @@ import { createHmac } from "node:crypto";
 import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { ChatThreadStore } from "../thread-store.ts";
+import type { OpenRouterModelsLoader } from "./openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./server.ts";
 import {
   resolveThreadStoreBudgets,
   RuntimeSettingsStore,
 } from "./settings-store.ts";
-import type { AdminBotInfo } from "./types.ts";
+import type { AdminBotInfo, AdminModelInfo } from "./types.ts";
 
 const DEMO_BOT_TOKEN = "000000:VESPER_DEMO_TOKEN";
 const DEMO_OWNER_ID = 100_424_242;
 export const DEMO_PRIMARY_THREAD_KEY = "-1002145980112";
+
+export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
+  {
+    id: "deepseek/deepseek-v4.1-flash",
+    name: "DeepSeek: DeepSeek V4.1 Flash",
+    contextLength: 128_000,
+    supportsImages: false,
+  },
+  {
+    id: "anthropic/claude-sonnet-4.6",
+    name: "Anthropic: Claude Sonnet 4.6",
+    contextLength: 1_000_000,
+    supportsImages: true,
+  },
+  {
+    id: "anthropic/claude-opus-4.6",
+    name: "Anthropic: Claude Opus 4.6",
+    contextLength: 1_000_000,
+    supportsImages: true,
+  },
+  {
+    id: "anthropic/claude-haiku-4.5",
+    name: "Anthropic: Claude Haiku 4.5",
+    contextLength: 200_000,
+    supportsImages: true,
+  },
+  {
+    id: "openai/gpt-5.4",
+    name: "OpenAI: GPT-5.4",
+    contextLength: 400_000,
+    supportsImages: true,
+  },
+  {
+    id: "openai/gpt-5.4-mini",
+    name: "OpenAI: GPT-5.4 Mini",
+    contextLength: 400_000,
+    supportsImages: true,
+  },
+  {
+    id: "google/gemini-2.5-pro",
+    name: "Google: Gemini 2.5 Pro",
+    contextLength: 1_048_576,
+    supportsImages: true,
+  },
+  {
+    id: "google/gemini-2.5-flash",
+    name: "Google: Gemini 2.5 Flash",
+    contextLength: 1_048_576,
+    supportsImages: true,
+  },
+  {
+    id: "deepseek/deepseek-r1",
+    name: "DeepSeek: DeepSeek R1",
+    contextLength: 163_840,
+    supportsImages: false,
+  },
+  {
+    id: "x-ai/grok-4",
+    name: "xAI: Grok 4",
+    contextLength: 256_000,
+    supportsImages: true,
+  },
+  {
+    id: "meta-llama/llama-4-maverick",
+    name: "Meta: Llama 4 Maverick",
+    contextLength: 1_048_576,
+    supportsImages: true,
+  },
+  {
+    id: "qwen/qwen3-235b-a22b",
+    name: "Qwen: Qwen3 235B A22B",
+    contextLength: 131_072,
+    supportsImages: false,
+  },
+  {
+    id: "mistralai/mistral-medium-3",
+    name: "Mistral: Mistral Medium 3",
+    contextLength: 131_072,
+    supportsImages: true,
+  },
+];
 
 const DEFAULT_DEMO_HOST = "127.0.0.1";
 const DEFAULT_DEMO_PORT = 8788;
@@ -462,6 +544,7 @@ export async function startDemoAdminServer(options?: {
   host?: string | undefined;
   port?: number | undefined;
   empty?: boolean | undefined;
+  loadOpenRouterModels?: OpenRouterModelsLoader | undefined;
 }): Promise<DemoAdminServerHandle> {
   const host = options?.host ?? DEFAULT_DEMO_HOST;
   const port = options?.port ?? DEFAULT_DEMO_PORT;
@@ -514,6 +597,9 @@ export async function startDemoAdminServer(options?: {
     getBotInfo: () => botInfo,
     reapplyGroupSettings: async () => ({ updated: false, bot: botInfo }),
     startedAt: Date.now() - (3 * 86_400 + 14 * 3_600 + 22 * 60) * 1000,
+    loadOpenRouterModels:
+      options?.loadOpenRouterModels ??
+      (async () => [...DEMO_OPENROUTER_MODELS]),
     demoShimScript: () => buildDemoShimScript(DEMO_BOT_TOKEN, DEMO_OWNER_ID),
   });
 

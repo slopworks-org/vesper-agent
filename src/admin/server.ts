@@ -10,6 +10,10 @@ import { type Logger, serializeError } from "../log.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
 import {
+  createOpenRouterModelCatalog,
+  type OpenRouterModelsLoader,
+} from "./openrouter-models.ts";
+import {
   type RuntimeSettingsStore,
   SettingsValidationError,
 } from "./settings-store.ts";
@@ -18,6 +22,7 @@ import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
+  AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
   AdminSettingsResponse,
   AdminStateResponse,
@@ -64,6 +69,9 @@ export interface AdminServerOptions {
     | undefined;
   startedAt?: number | undefined;
   nowSec?: (() => number) | undefined;
+  nowMs?: (() => number) | undefined;
+  loadOpenRouterModels?: OpenRouterModelsLoader | undefined;
+  openRouterModelsCacheTtlMs?: number | undefined;
   checkHealth?: (() => boolean) | undefined;
   logger?: Logger | undefined;
   demoShimScript?: (() => string) | undefined;
@@ -226,6 +234,12 @@ export async function createAdminServer(
   await getWebAssets();
 
   const startedAt = options.startedAt ?? Date.now();
+  const modelCatalog = createOpenRouterModelCatalog({
+    loader: options.loadOpenRouterModels,
+    ttlMs: options.openRouterModelsCacheTtlMs,
+    nowMs: options.nowMs,
+    logger: options.logger,
+  });
 
   const buildStatus = (): AdminStatus => ({
     appVersion: pkg.version,
@@ -306,9 +320,51 @@ export async function createAdminServer(
       return jsonResponse(payload);
     }
 
+    if (method === "GET" && pathname === "/api/models") {
+      const catalog = await modelCatalog.getCatalog();
+      const payload: AdminModelsResponse = {
+        models: catalog.models,
+        available: catalog.available,
+        cachedAt: catalog.cachedAt,
+      };
+      return jsonResponse(payload);
+    }
+
     if (method === "PATCH" && pathname === "/api/settings") {
       try {
         const body = await readJsonBody(request);
+        const { next, fieldErrors } = options.settingsStore.validatePatch(body);
+        const patchRecord = body as Record<string, unknown>;
+        const validatePrimaryModel =
+          Object.hasOwn(patchRecord, "model") && !fieldErrors.model;
+        const validateCompactionModel =
+          Object.hasOwn(patchRecord, "compactionModel") &&
+          !fieldErrors.compactionModel &&
+          next.compactionModel !== null;
+
+        if (validatePrimaryModel || validateCompactionModel) {
+          const catalog = await modelCatalog.getCatalog();
+          if (catalog.available) {
+            if (validatePrimaryModel && !catalog.idSet.has(next.model)) {
+              fieldErrors.model = "Unknown OpenRouter model ID.";
+            }
+            if (
+              validateCompactionModel &&
+              next.compactionModel !== null &&
+              !catalog.idSet.has(next.compactionModel)
+            ) {
+              fieldErrors.compactionModel = "Unknown OpenRouter model ID.";
+            }
+          }
+        }
+
+        if (Object.keys(fieldErrors).length > 0) {
+          throw new SettingsValidationError(
+            "Invalid settings values.",
+            fieldErrors,
+          );
+        }
+
         const snapshot = options.settingsStore.update(body);
         const payload: AdminSettingsResponse = {
           settings: snapshot.settings,

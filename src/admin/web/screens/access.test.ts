@@ -332,6 +332,8 @@ function createHarness(options?: {
       threads: options?.threads ?? [],
       knownUsers: options?.knownUsers ?? [],
       threadDetails: new Map(),
+      modelCatalog: [],
+      modelCatalogStatus: "idle",
     },
     errors: options?.errors ?? {},
     navigate: () => {},
@@ -353,9 +355,9 @@ function createHarness(options?: {
     resetAllSettings: async () => {},
     reapplyGroupSettings: async () => {},
     refreshThreads: async () => {},
-    loadThreadDetail: async () => {},
     compactThread: async () => {},
     clearThread: async () => {},
+    loadModelCatalog: async () => {},
   };
 
   const render = (): MockElement => {
