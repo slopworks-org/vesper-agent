@@ -68,8 +68,7 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
           },
         }),
       ],
-      footer:
-        "When paused, passive group messages are still stored in memory without calling the model.",
+      footer: "When paused, group messages are still stored without replying.",
     }),
   );
 

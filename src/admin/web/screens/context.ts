@@ -113,7 +113,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
         }),
         createStepperRow({
           label: "Verbatim Tail Retention",
-          subtitle: "Recent raw messages kept untouched",
+          subtitle: "Recent messages kept verbatim",
           value: draft.retainContextPercent,
           min: 15,
           max: 80,
@@ -125,7 +125,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
         }),
         createStepperRow({
           label: "Summary Budget",
-          subtitle: "0% disables semantic summaries",
+          subtitle: "0% disables summaries",
           value: draft.maxSummaryPercent,
           min: 0,
           max: 50,
@@ -137,7 +137,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
         }),
         createStepperRow({
           label: "Max Recent Episodes",
-          subtitle: "Tier 1 summaries before folding to archive",
+          subtitle: "Summaries before archiving",
           value: draft.maxRecentSummaries,
           min: 1,
           max: 12,
@@ -148,7 +148,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
       ],
       errorFooter: contextError,
       footer:
-        "Compaction runs when active context exceeds Max Context Budget, preserving the Verbatim Tail and rolling older turns into Tier 1 episodes and a Tier 2 archive.",
+        "Older turns compact into summaries when context exceeds the max budget.",
     }),
   );
 
@@ -162,7 +162,6 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
       rows: [
         createStepperRow({
           label: "Max Active Images",
-          subtitle: "Triggers compaction when exceeded",
           value: draft.maxActiveImages,
           min: 1,
           max: 30,
@@ -185,7 +184,7 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
       ],
       errorFooter: imageAccountingError,
       footer:
-        "Estimated character weight per active image used to trigger compaction before vision payloads grow too large.",
+        "Character weight counted per active image toward the context budget.",
     }),
   );
 

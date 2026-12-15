@@ -48,15 +48,14 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
       rows: [
         createToggleRow({
           label: "Process Images",
-          subtitle: "Download and send photos & stickers to OpenRouter",
+          subtitle: "Send photos and stickers to the model",
           checked: draft.imagesEnabled,
           onChange: (checked) => {
             ctx.updateDraft("imagesEnabled", checked, { rerender: true });
           },
         }),
       ],
-      footer:
-        "When disabled, image captions and tags like [photo] remain in context without downloading or attaching images.",
+      footer: "When off, only captions and [photo] tags stay in context.",
     }),
   );
 
@@ -115,7 +114,7 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
       ],
       errorFooter: limitError,
       footer:
-        "Telegram Bot API caps individual file downloads at 20 MB. Replied-to photos are always prioritized.",
+        "Telegram caps downloads at 20 MB. Replied-to photos take priority.",
     }),
   );
 
@@ -153,8 +152,7 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
         }),
       ],
       errorFooter: albumError,
-      footer:
-        "Controls how long Vesper waits to group multi-photo Telegram albums before sending a single turn.",
+      footer: "Wait window to group multi-photo albums into one turn.",
     }),
   );
 

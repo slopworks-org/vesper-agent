@@ -62,6 +62,7 @@ function createIconBadge(name: IconName, tone: IconTone): HTMLElement {
 
 export interface SectionOptions {
   header?: string | undefined;
+  headerAction?: HTMLElement | undefined;
   footer?: string | undefined;
   errorFooter?: string | undefined;
   rows: readonly HTMLElement[];
@@ -71,7 +72,16 @@ export function createSection(options: SectionOptions): HTMLElement {
   const group = el("section", "tg-group");
 
   if (options.header) {
-    group.appendChild(el("h2", "tg-section-header", options.header));
+    if (options.headerAction) {
+      const headerRow = el("div", "tg-section-header tg-section-header--split");
+      headerRow.append(
+        el("h2", "tg-section-header-title", options.header),
+        options.headerAction,
+      );
+      group.appendChild(headerRow);
+    } else {
+      group.appendChild(el("h2", "tg-section-header", options.header));
+    }
   }
 
   const card = el("div", "tg-section");
@@ -145,6 +155,7 @@ export function createToggleRow(options: {
   icon?: { name: IconName; tone: IconTone } | undefined;
   label: string;
   subtitle?: string | undefined;
+  monospaceSubtitle?: boolean | undefined;
   checked: boolean;
   onChange: (checked: boolean) => void;
 }): HTMLLabelElement {
@@ -160,7 +171,13 @@ export function createToggleRow(options: {
   const main = el("div", "tg-row-main");
   main.appendChild(el("span", "tg-row-label", options.label));
   if (options.subtitle) {
-    main.appendChild(el("span", "tg-row-subtitle", options.subtitle));
+    main.appendChild(
+      el(
+        "span",
+        `tg-row-subtitle${options.monospaceSubtitle ? " tg-row-subtitle--mono" : ""}`,
+        options.subtitle,
+      ),
+    );
   }
   row.appendChild(main);
 

@@ -59,11 +59,9 @@ export function renderPromptScreen(ctx: ScreenContext): HTMLElement {
 
   container.appendChild(
     createSection({
-      header: "Owner Instructions",
       rows: [editorRow, bar],
       errorFooter: ctx.errors.customInstructions,
-      footer:
-        "Appended after Vesper's core group-chat protocol. Leave empty to use default behavior.",
+      footer: "Appended after Vesper's core instructions.",
     }),
   );
 
@@ -89,8 +87,6 @@ export function renderPromptScreen(ctx: ScreenContext): HTMLElement {
     createSection({
       header: "Core Instructions",
       rows: coreRows,
-      footer:
-        "Core message formatting and memory isolation rules stay immutable to keep group chats reliable.",
     }),
   );
 

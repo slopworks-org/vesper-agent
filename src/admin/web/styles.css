@@ -269,6 +269,31 @@ textarea {
   color: var(--section-header);
 }
 
+.tg-section-header--split {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-right: 26px;
+}
+
+.tg-section-header-title {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+
+.tg-section-header--split .tg-text-btn {
+  padding: 2px 6px;
+  font-size: 13px;
+  line-height: 1.3;
+  text-transform: none;
+  letter-spacing: normal;
+  flex-shrink: 0;
+}
+
 .tg-section {
   background: var(--section-bg);
   margin: 0 16px;
@@ -326,6 +351,14 @@ textarea {
 .tg-row:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
+}
+
+.tg-row--empty {
+  min-height: 42px;
+}
+
+.tg-row--empty .tg-row-subtitle {
+  color: var(--hint);
 }
 
 /* Hairline inset separator between adjacent rows */
