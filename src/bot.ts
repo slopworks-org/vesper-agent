@@ -1,4 +1,4 @@
-import { Bot, type BotConfig, type Context } from "grammy";
+import { Bot, type BotConfig, type Context, GrammyError } from "grammy";
 import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
 import {
   isChatAllowed,
@@ -19,6 +19,11 @@ import {
   type ImageDownloader,
   resolvePromptMessagesForAgent,
 } from "./telegram-media.ts";
+import {
+  extractRichMessageText,
+  prepareRichMessageChunks,
+  splitPlainTextMessage,
+} from "./telegram-rich-message.ts";
 import { type ChatThreadStore, getThreadKey } from "./thread-store.ts";
 
 interface BotIdentity {
@@ -151,22 +156,18 @@ export const EMPTY_RESPONSE_MESSAGE =
 export const ERROR_MESSAGE =
   "Something went wrong while generating a response. Please try again.";
 
-const MAX_TELEGRAM_MESSAGE_LENGTH = 4096;
-
 function isGroupChat(chatType: string): boolean {
   return chatType === "group" || chatType === "supergroup";
 }
 
-function splitMessage(text: string): string[] {
-  if (text.length <= MAX_TELEGRAM_MESSAGE_LENGTH) {
-    return [text];
-  }
-
-  const chunks: string[] = [];
-  for (let i = 0; i < text.length; i += MAX_TELEGRAM_MESSAGE_LENGTH) {
-    chunks.push(text.slice(i, i + MAX_TELEGRAM_MESSAGE_LENGTH));
-  }
-  return chunks;
+function getMessageText(
+  message: Pick<Message, "text" | "caption" | "rich_message">,
+): string {
+  return (
+    message.text ??
+    message.caption ??
+    extractRichMessageText(message.rich_message)
+  );
 }
 
 function formatSenderName(
@@ -459,6 +460,28 @@ export async function ensureGroupBotSettings(bot: Bot): Promise<{
   return { botInfo, updated: true };
 }
 
+function isRichMessageRejectionError(error: unknown): error is GrammyError {
+  return error instanceof GrammyError && error.error_code === 400;
+}
+
+async function sendPlainTextChunks(
+  ctx: Context,
+  chunks: readonly string[],
+  replyOptions: Parameters<Context["reply"]>[1],
+  firstSentMessage:
+    Message.RichMessageMessage | Message.TextMessage | undefined,
+): Promise<Message.RichMessageMessage | Message.TextMessage | undefined> {
+  let first = firstSentMessage;
+  for (const chunk of chunks) {
+    const sent = await ctx.reply(
+      chunk,
+      first === undefined ? replyOptions : undefined,
+    );
+    first ??= sent;
+  }
+  return first;
+}
+
 async function generateAndSendReply(
   runtime: Pick<BotRuntime, "agent" | "store" | "downloader" | "options">,
   params: {
@@ -561,15 +584,59 @@ async function generateAndSendReply(
     return;
   }
 
-  const chunks = splitMessage(answer);
-  let firstSentMessage: Message.TextMessage | undefined;
-  for (const [index, chunk] of chunks.entries()) {
-    const sent =
-      index === 0
-        ? await ctx.reply(chunk, replyOptions)
-        : await ctx.reply(chunk);
-    if (index === 0) {
-      firstSentMessage = sent;
+  const richChunks = prepareRichMessageChunks(answer);
+  let firstSentMessage:
+    Message.RichMessageMessage | Message.TextMessage | undefined;
+
+  if (richChunks.length === 0) {
+    const plainChunks = splitPlainTextMessage(answer);
+    if (plainChunks.length === 0) {
+      await ctx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
+      return;
+    }
+    firstSentMessage = await sendPlainTextChunks(
+      ctx,
+      plainChunks,
+      replyOptions,
+      firstSentMessage,
+    );
+  } else {
+    for (const [index, chunk] of richChunks.entries()) {
+      try {
+        const sent = await ctx.replyWithRichMessage(
+          { markdown: chunk },
+          firstSentMessage === undefined ? replyOptions : undefined,
+        );
+        firstSentMessage ??= sent;
+      } catch (error) {
+        if (!isRichMessageRejectionError(error)) {
+          throw error;
+        }
+        if (runtime.options.logger) {
+          runtime.options.logger.warn("rich_message_fallback", {
+            threadKey,
+            chunkIndex: index,
+            errorCode: error.error_code,
+            description: error.description,
+          });
+        } else {
+          console.warn("Rich message rejected, falling back to plain text:", {
+            threadKey,
+            chunkIndex: index,
+            errorCode: error.error_code,
+            description: error.description,
+          });
+        }
+        const fallbackChunks = splitPlainTextMessage(chunk);
+        firstSentMessage = await sendPlainTextChunks(
+          ctx,
+          fallbackChunks.length > 0
+            ? fallbackChunks
+            : splitPlainTextMessage(answer),
+          replyOptions,
+          firstSentMessage,
+        );
+      }
     }
   }
 
@@ -804,7 +871,7 @@ async function handleIncomingMessage(
     return;
   }
 
-  const text = message.text ?? message.caption ?? "";
+  const text = getMessageText(message);
   const trimmedText = text.trim();
   const entities = message.entities ?? message.caption_entities ?? [];
   const triggered = isBotTriggered(message, text, entities, ctx.me);
@@ -960,7 +1027,7 @@ async function handleEditedMessage(
     return;
   }
 
-  const text = message.text ?? message.caption ?? "";
+  const text = getMessageText(message);
   const trimmedText = text.trim();
   const mediaSettings = getEffectiveMediaSettings(runtime.options);
   const media = extractMessageMedia(message, {
@@ -1080,6 +1147,7 @@ export function createBot(
   bot.on(
     [
       "message:text",
+      "message:rich_message",
       "message:caption",
       "message:photo",
       "message:live_photo",
@@ -1094,6 +1162,7 @@ export function createBot(
   bot.on(
     [
       "edited_message:text",
+      "edited_message:rich_message",
       "edited_message:caption",
       "edited_message:photo",
       "edited_message:live_photo",

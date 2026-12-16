@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { Bot } from "grammy";
+import { Bot, BotError, GrammyError } from "grammy";
 import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
 import { RuntimeSettingsStore } from "./admin/settings-store.ts";
 import type {
@@ -14,6 +14,11 @@ import {
   ensureGroupBotSettings,
   ERROR_MESSAGE,
 } from "./bot.ts";
+import type { LogFields, Logger } from "./log.ts";
+import {
+  MAX_PLAIN_MESSAGE_CHARS,
+  MAX_RICH_MESSAGE_CHARS,
+} from "./telegram-rich-message.ts";
 import {
   ChatThreadStore,
   type ChatThreadStoreOptions,
@@ -115,6 +120,10 @@ function setupTestBot(
     failChatAction?: boolean;
     storeOptions?: ChatThreadStoreOptions;
     botOptions?: CreateBotOptions;
+    onApiCall?: (
+      method: string,
+      payload: Record<string, unknown>,
+    ) => unknown | Promise<unknown>;
   } = {},
 ) {
   const store = new ChatThreadStore(":memory:", options.storeOptions);
@@ -138,14 +147,33 @@ function setupTestBot(
   let nextSentId = 900;
 
   bot.api.config.use(async (_prev, method, payload) => {
-    calls.push({ method, payload: payload as Record<string, unknown> });
+    const p = payload as Record<string, unknown>;
+    calls.push({ method, payload: p });
+
+    if (options.onApiCall) {
+      const override = await options.onApiCall(method, p);
+      if (override !== undefined) {
+        return override as Awaited<ReturnType<typeof _prev>>;
+      }
+    }
 
     if (method === "sendChatAction" && options.failChatAction) {
       throw new Error("Transient chat action error");
     }
 
+    if (method === "sendRichMessage") {
+      return {
+        ok: true,
+        result: {
+          message_id: nextSentId++,
+          date: 1_700_000_001,
+          chat: { id: p.chat_id, type: "supergroup", title: "Test Group" },
+          rich_message: { blocks: [] },
+        },
+      } as unknown as Awaited<ReturnType<typeof _prev>>;
+    }
+
     if (method === "sendMessage") {
-      const p = payload as Record<string, unknown>;
       return {
         ok: true,
         result: {
@@ -294,10 +322,10 @@ describe("createBot", () => {
           payload: { chat_id: -1001, action: "typing" },
         },
         {
-          method: "sendMessage",
+          method: "sendRichMessage",
           payload: {
             chat_id: -1001,
-            text: "Привет, Борис!",
+            rich_message: { markdown: "Привет, Борис!" },
             reply_parameters: {
               message_id: 11,
               allow_sending_without_reply: true,
@@ -602,7 +630,7 @@ describe("createBot", () => {
 
       expect(replyCalls).toBe(1);
       expect(
-        calls.filter((call) => call.method === "sendMessage"),
+        calls.filter((call) => call.method === "sendRichMessage"),
       ).toHaveLength(1);
     } finally {
       store.close();
@@ -641,26 +669,21 @@ describe("createBot", () => {
       );
 
       expect(warnSpy).toHaveBeenCalledTimes(1);
-      expect(calls.filter((call) => call.method === "sendMessage")).toEqual([
-        {
-          method: "sendMessage",
-          payload: {
-            chat_id: -1001,
-            text: "a".repeat(4096),
-            reply_parameters: {
-              message_id: 1,
-              allow_sending_without_reply: true,
+      expect(calls.filter((call) => call.method === "sendRichMessage")).toEqual(
+        [
+          {
+            method: "sendRichMessage",
+            payload: {
+              chat_id: -1001,
+              rich_message: { markdown: longAnswer },
+              reply_parameters: {
+                message_id: 1,
+                allow_sending_without_reply: true,
+              },
             },
           },
-        },
-        {
-          method: "sendMessage",
-          payload: {
-            chat_id: -1001,
-            text: "b".repeat(10),
-          },
-        },
-      ]);
+        ],
+      );
 
       mode = "empty";
       await bot.handleUpdate(
@@ -923,7 +946,9 @@ describe("createBot", () => {
           content: `Alice: ${"A".repeat(380)}\nBob: @vesper_agent_bot help`,
         },
       ]);
-      expect(calls.some((call) => call.method === "sendMessage")).toBe(true);
+      expect(calls.some((call) => call.method === "sendRichMessage")).toBe(
+        true,
+      );
 
       store.close();
     } finally {
@@ -1423,7 +1448,7 @@ describe("createBot", () => {
         },
       ]);
       expect(
-        calls.filter((call) => call.method === "sendMessage"),
+        calls.filter((call) => call.method === "sendRichMessage"),
       ).toHaveLength(1);
 
       // Late 4th item after flush is stored passively without triggering a second reply
@@ -1906,6 +1931,17 @@ describe("createBot", () => {
 
     bot.api.config.use(async (_prev, method, payload) => {
       calls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "sendRichMessage") {
+        return {
+          ok: true,
+          result: {
+            message_id: 500 + calls.length,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            rich_message: { blocks: [] },
+          },
+        } as unknown as Awaited<ReturnType<typeof _prev>>;
+      }
       if (method === "sendMessage") {
         return {
           ok: true,
@@ -2015,6 +2051,18 @@ describe("createBot", () => {
     let nextMsgId = 800;
     bot.api.config.use(async (_prev, method, payload) => {
       calls.push({ method, payload: payload as Record<string, unknown> });
+      if (method === "sendRichMessage") {
+        const p = payload as Record<string, unknown>;
+        return {
+          ok: true,
+          result: {
+            message_id: nextMsgId++,
+            date: 1_700_000_000,
+            chat: { id: p.chat_id, type: "supergroup", title: "Test Group" },
+            rich_message: { blocks: [] },
+          },
+        } as unknown as Awaited<ReturnType<typeof _prev>>;
+      }
       if (method === "sendMessage") {
         const p = payload as Record<string, unknown>;
         return {
@@ -2425,6 +2473,17 @@ describe("createBot", () => {
     );
 
     bot.api.config.use(async (_prev, method, payload) => {
+      if (method === "sendRichMessage") {
+        return {
+          ok: true,
+          result: {
+            message_id: 900,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Allowed Group" },
+            rich_message: { blocks: [] },
+          },
+        } as unknown as Awaited<ReturnType<typeof _prev>>;
+      }
       if (method === "sendMessage") {
         return {
           ok: true,
@@ -2613,6 +2672,529 @@ describe("createBot", () => {
           lastSeenAt: 1_700_000_000 * 1000,
         },
       ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("sends rich reply with markdown and preserves message_thread_id in forum topics", async () => {
+    const { bot, store, calls } = setupTestBot({
+      async reply() {
+        return "**Hello** from `topic`";
+      },
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 10,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot check topic",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          isTopicMessage: true,
+          messageThreadId: 77,
+        }),
+      );
+
+      expect(
+        calls.filter((call) => call.method === "sendMessage"),
+      ).toHaveLength(0);
+      expect(calls.filter((call) => call.method === "sendRichMessage")).toEqual(
+        [
+          {
+            method: "sendRichMessage",
+            payload: {
+              chat_id: -1001,
+              message_thread_id: 77,
+              rich_message: { markdown: "**Hello** from `topic`" },
+              reply_parameters: {
+                message_id: 10,
+                allow_sending_without_reply: true,
+              },
+            },
+          },
+        ],
+      );
+
+      const stored = store
+        .getDatabase()
+        .query<
+          { telegram_message_id: number | null; content: string },
+          [string]
+        >(
+          "SELECT telegram_message_id, content FROM chat_events WHERE thread_key = ? AND kind = 'assistant' ORDER BY seq DESC LIMIT 1",
+        )
+        .get("-1001:77");
+      expect(stored).toEqual({
+        telegram_message_id: 900,
+        content: "**Hello** from `topic`",
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("splits oversized rich replies (> 32,768 chars) across sendRichMessage calls and stores raw answer with first message_id", async () => {
+    const oversizedAnswer = Array.from(
+      { length: 50 },
+      (_, i) => `Paragraph ${i + 1}: ${"x".repeat(800)}`,
+    ).join("\n\n");
+    const { bot, store, calls } = setupTestBot({
+      async reply() {
+        return oversizedAnswer;
+      },
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot long rich",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      const richCalls = calls.filter(
+        (call) => call.method === "sendRichMessage",
+      );
+      expect(richCalls.length).toBeGreaterThanOrEqual(2);
+      for (const call of richCalls) {
+        const rm = call.payload.rich_message as { markdown: string };
+        expect(rm.markdown.length).toBeGreaterThan(0);
+        expect(rm.markdown.length).toBeLessThanOrEqual(MAX_RICH_MESSAGE_CHARS);
+      }
+      expect(richCalls[0]?.payload.reply_parameters).toEqual({
+        message_id: 1,
+        allow_sending_without_reply: true,
+      });
+      for (const call of richCalls.slice(1)) {
+        expect(call.payload.reply_parameters).toBeUndefined();
+      }
+      expect(
+        calls.filter((call) => call.method === "sendMessage"),
+      ).toHaveLength(0);
+
+      expect(store.getPromptSnapshot("-1001").messages.at(-1)).toEqual({
+        role: "assistant",
+        content: oversizedAnswer,
+      });
+      const stored = store
+        .getDatabase()
+        .query<
+          { telegram_message_id: number | null; content: string },
+          [string]
+        >(
+          "SELECT telegram_message_id, content FROM chat_events WHERE thread_key = ? AND kind = 'assistant' ORDER BY seq DESC LIMIT 1",
+        )
+        .get("-1001");
+      expect(stored?.telegram_message_id).toBe(900);
+      expect(stored?.content).toBe(oversizedAnswer);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("falls back to split plain-text sendMessage on Telegram 400 rejection, logs warning, and persists first message_id", async () => {
+    const answer = Array.from(
+      { length: 60 },
+      (_, i) => `Line ${i + 1}: ${"w".repeat(80)}`,
+    ).join("\n\n");
+    const warnCalls: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (msg, fields) => {
+        warnCalls.push({ msg, fields });
+      },
+      error: () => {},
+    };
+
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          return answer;
+        },
+      },
+      {
+        botOptions: { logger },
+        onApiCall(method, payload) {
+          if (method === "sendRichMessage") {
+            throw new GrammyError(
+              "Call to 'sendRichMessage' failed! (400: Bad Request: rich message invalid)",
+              {
+                ok: false,
+                error_code: 400,
+                description: "Bad Request: rich message invalid",
+              },
+              method,
+              payload,
+            );
+          }
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot fallback",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(
+        calls.filter((call) => call.method === "sendRichMessage"),
+      ).toHaveLength(1);
+      const plainCalls = calls.filter((call) => call.method === "sendMessage");
+      expect(plainCalls.length).toBeGreaterThanOrEqual(2);
+      for (const call of plainCalls) {
+        expect(String(call.payload.text).length).toBeLessThanOrEqual(
+          MAX_PLAIN_MESSAGE_CHARS,
+        );
+      }
+      expect(plainCalls[0]?.payload.reply_parameters).toEqual({
+        message_id: 1,
+        allow_sending_without_reply: true,
+      });
+      for (const call of plainCalls.slice(1)) {
+        expect(call.payload.reply_parameters).toBeUndefined();
+      }
+
+      expect(warnCalls).toContainEqual({
+        msg: "rich_message_fallback",
+        fields: {
+          threadKey: "-1001",
+          chunkIndex: 0,
+          errorCode: 400,
+          description: "Bad Request: rich message invalid",
+        },
+      });
+
+      const stored = store
+        .getDatabase()
+        .query<
+          { telegram_message_id: number | null; content: string },
+          [string]
+        >(
+          "SELECT telegram_message_id, content FROM chat_events WHERE thread_key = ? AND kind = 'assistant' ORDER BY seq DESC LIMIT 1",
+        )
+        .get("-1001");
+      expect(stored?.telegram_message_id).toBe(900);
+      expect(stored?.content).toBe(answer);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("handles partial fallback when chunk 0 succeeds via sendRichMessage and chunk 1 falls back to sendMessage without reply_parameters", async () => {
+    const answer = Array.from(
+      { length: 50 },
+      (_, i) => `Section ${i + 1}: ${"z".repeat(800)}`,
+    ).join("\n\n");
+    const warnCalls: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (msg, fields) => {
+        warnCalls.push({ msg, fields });
+      },
+      error: () => {},
+    };
+    let richAttempts = 0;
+
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          return answer;
+        },
+      },
+      {
+        botOptions: { logger },
+        onApiCall(method, payload) {
+          if (method === "sendRichMessage") {
+            richAttempts += 1;
+            if (richAttempts === 2) {
+              throw new GrammyError(
+                "Call to 'sendRichMessage' failed! (400: Bad Request: second chunk rejected)",
+                {
+                  ok: false,
+                  error_code: 400,
+                  description: "Bad Request: second chunk rejected",
+                },
+                method,
+                payload,
+              );
+            }
+          }
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot partial fallback",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      const richCalls = calls.filter(
+        (call) => call.method === "sendRichMessage",
+      );
+      expect(richCalls).toHaveLength(2);
+      expect(richCalls[0]?.payload.reply_parameters).toEqual({
+        message_id: 1,
+        allow_sending_without_reply: true,
+      });
+      expect(richCalls[1]?.payload.reply_parameters).toBeUndefined();
+
+      const plainCalls = calls.filter((call) => call.method === "sendMessage");
+      expect(plainCalls.length).toBeGreaterThanOrEqual(1);
+      for (const call of plainCalls) {
+        expect(call.payload.reply_parameters).toBeUndefined();
+      }
+
+      expect(warnCalls).toContainEqual({
+        msg: "rich_message_fallback",
+        fields: {
+          threadKey: "-1001",
+          chunkIndex: 1,
+          errorCode: 400,
+          description: "Bad Request: second chunk rejected",
+        },
+      });
+
+      const stored = store
+        .getDatabase()
+        .query<
+          { telegram_message_id: number | null; content: string },
+          [string]
+        >(
+          "SELECT telegram_message_id, content FROM chat_events WHERE thread_key = ? AND kind = 'assistant' ORDER BY seq DESC LIMIT 1",
+        )
+        .get("-1001");
+      expect(stored?.telegram_message_id).toBe(900);
+      expect(stored?.content).toBe(answer);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("propagates non-400 GrammyError on sendRichMessage without falling back to sendMessage", async () => {
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          return "Rate limited reply";
+        },
+      },
+      {
+        onApiCall(method, payload) {
+          if (method === "sendRichMessage") {
+            throw new GrammyError(
+              "Call to 'sendRichMessage' failed! (429: Too Many Requests: retry after 5)",
+              {
+                ok: false,
+                error_code: 429,
+                description: "Too Many Requests: retry after 5",
+                parameters: { retry_after: 5 },
+              },
+              method,
+              payload,
+            );
+          }
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      let caught: unknown;
+      try {
+        await bot.handleUpdate(
+          createGroupTextUpdate({
+            messageId: 1,
+            from: { id: 10, first_name: "Alice" },
+            text: "@vesper_agent_bot rate limit",
+            entities: [{ type: "mention", offset: 0, length: 17 }],
+          }),
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(BotError);
+      const inner = (caught as BotError).error;
+      expect(inner).toBeInstanceOf(GrammyError);
+      expect((inner as GrammyError).error_code).toBe(429);
+      expect(
+        calls.filter((call) => call.method === "sendMessage"),
+      ).toHaveLength(0);
+      expect(
+        store
+          .getDatabase()
+          .query<{ count: number }, [string]>(
+            "SELECT COUNT(*) AS count FROM chat_events WHERE thread_key = ? AND kind = 'assistant'",
+          )
+          .get("-1001")?.count,
+      ).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("sends EMPTY_RESPONSE_MESSAGE without persisting an assistant event when reply contains only NUL bytes or lone surrogates", async () => {
+    const { bot, store, calls } = setupTestBot({
+      async reply() {
+        return "\0\uD800";
+      },
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot corrupt",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(
+        calls.filter((call) => call.method === "sendRichMessage"),
+      ).toHaveLength(0);
+      expect(calls.filter((call) => call.method === "sendMessage")).toEqual([
+        {
+          method: "sendMessage",
+          payload: {
+            chat_id: -1001,
+            text: EMPTY_RESPONSE_MESSAGE,
+            reply_parameters: {
+              message_id: 1,
+              allow_sending_without_reply: true,
+            },
+          },
+        },
+      ]);
+      expect(
+        store
+          .getDatabase()
+          .query<{ count: number }, [string]>(
+            "SELECT COUNT(*) AS count FROM chat_events WHERE thread_key = ? AND kind = 'assistant'",
+          )
+          .get("-1001")?.count,
+      ).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("ingests incoming and edited rich_message updates without text via extractRichMessageText", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store } = setupTestBot({
+      async reply(req) {
+        requests.push(req);
+        return "Saw rich input";
+      },
+    });
+
+    try {
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          rich_message: {
+            blocks: [
+              {
+                type: "paragraph",
+                text: ["Hello ", { type: "bold", text: "rich world" }],
+              },
+            ],
+          },
+        },
+      });
+
+      await bot.handleUpdate({
+        update_id: 2,
+        edited_message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          edit_date: 1_700_000_005,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          rich_message: {
+            blocks: [
+              {
+                type: "paragraph",
+                text: "Edited rich world",
+              },
+            ],
+          },
+        },
+      });
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 2,
+          from: { id: 11, first_name: "Bob" },
+          text: "@vesper_agent_bot what did Alice say?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content:
+            "Alice: Hello rich world\nAlice (edited): Edited rich world\nBob: @vesper_agent_bot what did Alice say?",
+        },
+      ]);
+
+      await bot.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 3,
+          date: 1_700_000_010,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          reply_to_message: {
+            message_id: 900,
+            date: 1_700_000_008,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: {
+              id: BOT_INFO.id,
+              is_bot: true,
+              first_name: "Vesper",
+              username: "vesper_agent_bot",
+            },
+            rich_message: {
+              blocks: [{ type: "paragraph", text: "Saw rich input" }],
+            },
+          } as NonNullable<NonNullable<Update["message"]>["reply_to_message"]>,
+          rich_message: {
+            blocks: [{ type: "paragraph", text: "Follow-up rich message" }],
+          },
+        },
+      });
+
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.messages.at(-1)).toEqual({
+        role: "user",
+        content: "Alice (reply to @vesper_agent_bot): Follow-up rich message",
+      });
     } finally {
       store.close();
     }
