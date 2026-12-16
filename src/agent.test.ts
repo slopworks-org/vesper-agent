@@ -352,7 +352,7 @@ describe("createAgent", () => {
     expect(requests[3]?.model).toBe("model/compact");
   });
 
-  test("includes deterministic Telegram Rich Message formatting guidance in core instructions", () => {
+  test("includes deterministic Markdown-structured core instructions without forbidden-tag enumeration", () => {
     const first = getCoreSystemInstructions("vesper_bot");
     const second = getCoreSystemInstructions("vesper_bot");
     const anonymous = getCoreSystemInstructions();
@@ -362,23 +362,31 @@ describe("createAgent", () => {
     expect(anonymous).not.toContain("@");
 
     for (const instructions of [first, anonymous]) {
+      expect(instructions).toContain("## Input Context");
+      expect(instructions).toContain("## Reply Style");
+      expect(instructions).toContain("## Formatting (Telegram Rich Messages)");
+      expect(instructions).toContain("Replies are text-only");
       expect(instructions).toContain("Telegram Rich Messages");
       expect(instructions).toContain("GitHub Flavored Markdown");
-      expect(instructions).toContain("||spoilers||");
-      expect(instructions).toContain("==highlights==");
+      expect(instructions).toContain("||spoiler||");
+      expect(instructions).toContain("==highlight==");
       expect(instructions).toContain("<details><summary>");
       expect(instructions).toContain(
         "blank lines around inner Markdown blocks",
       );
       expect(instructions).toContain("<blockquote expandable>");
-      expect(instructions).toContain("HTML formatting inside");
       expect(instructions).toContain("<u>underline</u>");
+      expect(instructions).toContain(
+        "separate paragraphs and blocks with blank lines",
+      );
       expect(instructions).toContain("USD 10");
-      expect(instructions).toContain("<figure>");
-      expect(instructions).toContain("<tg-document>");
-      expect(instructions).toContain("<tg-button>");
-      expect(instructions).toContain("<tg-thinking>");
-      expect(instructions).toContain("![...](...)");
+
+      expect(instructions).not.toContain("<tg-button>");
+      expect(instructions).not.toContain("<tg-thinking>");
+      expect(instructions).not.toContain("<tg-document>");
+      expect(instructions).not.toContain("<tg-collage>");
+      expect(instructions).not.toContain("<figure>");
+      expect(instructions).not.toContain("![...](...)");
     }
   });
 });
