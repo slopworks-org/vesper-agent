@@ -3,6 +3,7 @@ import {
   type AgentImageDetail,
   createAgent,
   DEFAULT_MODEL,
+  getCoreSystemInstructions,
   type ModelCallRequest,
   type ModelClient,
   type SummaryMode,
@@ -349,5 +350,35 @@ describe("createAgent", () => {
       "Additional instructions from the bot owner:\nSpeak like a pirate.",
     );
     expect(requests[3]?.model).toBe("model/compact");
+  });
+
+  test("includes deterministic Telegram Rich Message formatting guidance in core instructions", () => {
+    const first = getCoreSystemInstructions("vesper_bot");
+    const second = getCoreSystemInstructions("vesper_bot");
+    const anonymous = getCoreSystemInstructions();
+
+    expect(first).toBe(second);
+    expect(anonymous).toBe(getCoreSystemInstructions());
+    expect(anonymous).not.toContain("@");
+
+    for (const instructions of [first, anonymous]) {
+      expect(instructions).toContain("Telegram Rich Messages");
+      expect(instructions).toContain("GitHub Flavored Markdown");
+      expect(instructions).toContain("||spoilers||");
+      expect(instructions).toContain("==highlights==");
+      expect(instructions).toContain("<details><summary>");
+      expect(instructions).toContain(
+        "blank lines around inner Markdown blocks",
+      );
+      expect(instructions).toContain("<blockquote expandable>");
+      expect(instructions).toContain("HTML formatting inside");
+      expect(instructions).toContain("<u>underline</u>");
+      expect(instructions).toContain("USD 10");
+      expect(instructions).toContain("<figure>");
+      expect(instructions).toContain("<tg-document>");
+      expect(instructions).toContain("<tg-button>");
+      expect(instructions).toContain("<tg-thinking>");
+      expect(instructions).toContain("![...](...)");
+    }
   });
 });

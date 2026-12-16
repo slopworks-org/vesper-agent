@@ -78,12 +78,20 @@ const SUMMARY_INSTRUCTIONS: Record<SummaryMode, string> = {
 
 const VISION_REJECTION_STATUS_CODES = new Set([400, 413, 422]);
 
+const RICH_MESSAGE_FORMATTING_INSTRUCTIONS = [
+  "Formatting: Your replies are rendered using Telegram Rich Messages (Markdown mode, compatible with GitHub Flavored Markdown). Use formatting purposefully when it improves readability, and avoid over-formatting short casual messages.",
+  "- Supported Markdown: headings (`#`–`######`), **bold**, *italic*, ~~strikethrough~~, `inline code`, fenced code blocks with language tags (```ts), lists, task lists (`- [ ]` / `- [x]`), compact tables, blockquotes (`>`), inline links (`[label](https://...)`), and footnotes (`[^1]`).",
+  "- Supported extensions: `||spoilers||`, `==highlights==`, inline/block LaTeX math (`$...$`, `$$...$$`), collapsible sections (`<details><summary>Title</summary>...</details>`, with blank lines around inner Markdown blocks), expandable blockquotes (`<blockquote expandable>...</blockquote>`, which use HTML formatting inside rather than Markdown), and `<u>underline</u>`.",
+  "- Hygiene: keep tables compact (few columns, concise inline-only cell text) and nesting shallow. Separate paragraphs and blocks with blank lines (single newlines join within a paragraph). Avoid ambiguous bare `$` currency pairs in prose that could collide with inline LaTeX (write `USD 10` or escape `\\$` when using multiple dollar signs in a paragraph).",
+  "- Do NOT use Markdown images (`![...](...)`), HTML media tags (`<img>`, `<video>`, `<audio>`, `<figure>`, `<tg-document>`, `<tg-collage>`, `<tg-slideshow>`, `<tg-map>`), interactive buttons (`<tg-button>`, `<tg-button-row>`), or `<tg-thinking>` — the bot cannot send images/media embeds or rich buttons.",
+].join("\n");
+
 export function getCoreSystemInstructions(botUsername?: string): string {
   const identity = botUsername
     ? `You are @${botUsername}, a participant in a Telegram group chat.`
     : "You are a participant in a Telegram group chat.";
 
-  return [
+  const core = [
     identity,
     "User messages are formatted as `Name: text`, optionally with `(reply to ...)` or `(edited)`.",
     "Image attachments may accompany user messages and are annotated with tags such as `[photo]`, `[photo 1/3]`, `[spoiler photo]`, `[sticker]`, `[replied photo]`, `[external replied photo]`, or `[image: filename]`; placeholders like `[image unavailable: ...]` or `[image omitted]` indicate an image could not be attached.",
@@ -91,6 +99,8 @@ export function getCoreSystemInstructions(botUsername?: string): string {
     "Respond naturally and concisely in the same language as the conversation using prior context.",
     "Never prefix your reply with your own name, username, or labels like `Bot:`.",
   ].join(" ");
+
+  return `${core}\n\n${RICH_MESSAGE_FORMATTING_INSTRUCTIONS}`;
 }
 
 function buildInstructions(

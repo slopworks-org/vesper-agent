@@ -423,4 +423,28 @@ describe("Telegram + OpenRouter E2E", () => {
     expect(replyText).toContain("red");
     expect(replyText).toContain("blue");
   }, 75_000);
+
+  test("replies with a native Telegram Rich Message for structured responses", async () => {
+    if (!driver || !runningBot || groupChatId === undefined) {
+      throw new Error("Rich message E2E prerequisites are not initialized.");
+    }
+
+    const reply = await driver.sendAndWait(
+      `@${runningBot.username} Format your reply using a Markdown heading titled "Status Check", a bullet list with two items ("Database" in bold and "Cache" in bold), and a short \`ts\` fenced code block containing \`const ready = true;\`.`,
+      { chatId: groupChatId, timeoutMs: 45_000 },
+    );
+
+    expect(reply.sawTyping).toBe(true);
+    expect(reply.messages.length).toBeGreaterThanOrEqual(1);
+    const first = reply.messages[0]!;
+    expect(first.isRichMessage).toBe(true);
+    expect(first.richBlockKinds.length).toBeGreaterThan(0);
+
+    const fullText = reply.messages.map((m) => m.text).join("\n");
+    expect(fullText.trim().length).toBeGreaterThan(0);
+    expect(fullText).toContain("Status Check");
+    expect(fullText).toContain("Database");
+    expect(fullText).toContain("Cache");
+    expect(fullText).toContain("const ready = true");
+  }, 60_000);
 });

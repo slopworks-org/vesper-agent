@@ -4,6 +4,7 @@ import {
   type Message,
   MtPeerNotFoundError,
   TelegramClient,
+  type tl,
   type UserTypingUpdate,
 } from "@mtcute/bun";
 import type { Bot } from "grammy";
@@ -27,6 +28,8 @@ interface ObservedMessage {
   text: string;
   entities: ObservedEntity[];
   edited: boolean;
+  isRichMessage: boolean;
+  richBlockKinds: string[];
 }
 
 export interface BotReplyResult {
@@ -165,16 +168,258 @@ export async function startLocalBot(
   };
 }
 
+function extractRichText(richText: tl.TypeRichText): string {
+  switch (richText._) {
+    case "textEmpty":
+    case "textImage":
+      return "";
+    case "textPlain":
+      return richText.text;
+    case "textConcat":
+      return richText.texts.map(extractRichText).join("");
+    case "textMath":
+      return richText.source;
+    case "textCustomEmoji":
+      return richText.alt;
+    case "textUrl":
+      return extractRichText(richText.text) || richText.url;
+    case "textEmail":
+      return extractRichText(richText.text) || richText.email;
+    case "textPhone":
+      return extractRichText(richText.text) || richText.phone;
+    case "textBold":
+    case "textItalic":
+    case "textUnderline":
+    case "textStrike":
+    case "textFixed":
+    case "textSubscript":
+    case "textSuperscript":
+    case "textMarked":
+    case "textAnchor":
+    case "textSpoiler":
+    case "textMention":
+    case "textHashtag":
+    case "textBotCommand":
+    case "textCashtag":
+    case "textAutoUrl":
+    case "textAutoEmail":
+    case "textAutoPhone":
+    case "textBankCard":
+    case "textMentionName":
+    case "textDate":
+    case "textDiff":
+    case "textButton":
+    case "textTonAddress":
+      return extractRichText(richText.text);
+  }
+}
+
+function extractPageCaption(caption: tl.TypePageCaption): string {
+  return [extractRichText(caption.text), extractRichText(caption.credit)]
+    .filter((part) => part.length > 0)
+    .join(" — ");
+}
+
+function formatListItemText(
+  content: string,
+  options: { checkbox?: boolean; checked?: boolean; num?: string },
+): string {
+  if (!content) {
+    return "";
+  }
+  const prefix = options.checkbox
+    ? options.checked
+      ? "[x] "
+      : "[ ] "
+    : options.num
+      ? `${options.num}. `
+      : "";
+  return `${prefix}${content}`;
+}
+
+function extractListItem(
+  item: tl.TypePageListItem | tl.TypePageListOrderedItem,
+): string {
+  const num = "num" in item ? item.num : undefined;
+  const content =
+    item._ === "pageListItemText" || item._ === "pageListOrderedItemText"
+      ? extractRichText(item.text)
+      : extractRichBlocks(item.blocks);
+  return formatListItemText(content, {
+    ...(item.checkbox !== undefined ? { checkbox: item.checkbox } : {}),
+    ...(item.checked !== undefined ? { checked: item.checked } : {}),
+    ...(num !== undefined ? { num } : {}),
+  });
+}
+
+function extractRichBlock(block: tl.TypePageBlock): string {
+  switch (block._) {
+    case "pageBlockUnsupported":
+    case "pageBlockDivider":
+    case "pageBlockAnchor":
+      return "";
+    case "pageBlockTitle":
+    case "pageBlockSubtitle":
+    case "pageBlockHeader":
+    case "pageBlockSubheader":
+    case "pageBlockParagraph":
+    case "pageBlockPreformatted":
+    case "pageBlockFooter":
+    case "pageBlockKicker":
+    case "pageBlockHeading1":
+    case "pageBlockHeading2":
+    case "pageBlockHeading3":
+    case "pageBlockHeading4":
+    case "pageBlockHeading5":
+    case "pageBlockHeading6":
+    case "pageBlockThinking":
+      return extractRichText(block.text);
+    case "pageBlockAuthorDate":
+      return extractRichText(block.author);
+    case "pageBlockMath":
+      return block.source;
+    case "pageBlockBlockquote":
+    case "pageBlockPullquote":
+      return [extractRichText(block.text), extractRichText(block.caption)]
+        .filter((part) => part.length > 0)
+        .join("\n");
+    case "pageBlockBlockquoteBlocks":
+      return [extractRichBlocks(block.blocks), extractRichText(block.caption)]
+        .filter((part) => part.length > 0)
+        .join("\n");
+    case "pageBlockList":
+    case "pageBlockOrderedList":
+      return block.items
+        .map(extractListItem)
+        .filter((part) => part.length > 0)
+        .join("\n");
+    case "pageBlockTable": {
+      const title = extractRichText(block.title);
+      const rows = block.rows
+        .map((row) =>
+          row.cells
+            .map((cell) => (cell.text ? extractRichText(cell.text) : ""))
+            .filter((cellText) => cellText.length > 0)
+            .join(" | "),
+        )
+        .filter((rowText) => rowText.length > 0);
+      return [title, ...rows].filter((part) => part.length > 0).join("\n");
+    }
+    case "pageBlockDetails":
+      return [extractRichText(block.title), extractRichBlocks(block.blocks)]
+        .filter((part) => part.length > 0)
+        .join("\n");
+    case "pageBlockCover":
+      return extractRichBlocks([block.cover]);
+    case "pageBlockCollage":
+    case "pageBlockSlideshow":
+      return [extractRichBlocks(block.items), extractPageCaption(block.caption)]
+        .filter((part) => part.length > 0)
+        .join("\n");
+    case "pageBlockEmbedPost":
+      return [
+        extractRichBlocks(block.blocks),
+        extractPageCaption(block.caption),
+      ]
+        .filter((part) => part.length > 0)
+        .join("\n");
+    case "pageBlockPhoto":
+    case "pageBlockVideo":
+    case "pageBlockAudio":
+    case "pageBlockDocument":
+    case "pageBlockEmbed":
+    case "pageBlockMap":
+    case "inputPageBlockMap":
+      return extractPageCaption(block.caption);
+    case "pageBlockRelatedArticles": {
+      const title = extractRichText(block.title);
+      const articles = block.articles.map((article) =>
+        [article.title, article.description, article.url]
+          .filter((part): part is string => Boolean(part && part.length > 0))
+          .join(" — "),
+      );
+      return [title, ...articles].filter((part) => part.length > 0).join("\n");
+    }
+    case "pageBlockButtonRow":
+      return block.buttons
+        .map((button) => extractRichText(button.text))
+        .filter((part) => part.length > 0)
+        .join(" ");
+    case "pageBlockChannel":
+      return "title" in block.channel ? block.channel.title : "";
+  }
+}
+
+function extractRichBlocks(blocks: readonly tl.TypePageBlock[]): string {
+  return blocks
+    .map(extractRichBlock)
+    .filter((part) => part.length > 0)
+    .join("\n");
+}
+
+function collectRichBlockKinds(blocks: readonly tl.TypePageBlock[]): string[] {
+  const kinds: string[] = [];
+  for (const block of blocks) {
+    kinds.push(block._);
+    switch (block._) {
+      case "pageBlockList":
+        for (const item of block.items) {
+          if (item._ === "pageListItemBlocks") {
+            kinds.push(...collectRichBlockKinds(item.blocks));
+          }
+        }
+        break;
+      case "pageBlockOrderedList":
+        for (const item of block.items) {
+          if (item._ === "pageListOrderedItemBlocks") {
+            kinds.push(...collectRichBlockKinds(item.blocks));
+          }
+        }
+        break;
+      case "pageBlockBlockquoteBlocks":
+      case "pageBlockDetails":
+      case "pageBlockEmbedPost":
+        kinds.push(...collectRichBlockKinds(block.blocks));
+        break;
+      case "pageBlockCollage":
+      case "pageBlockSlideshow":
+        kinds.push(...collectRichBlockKinds(block.items));
+        break;
+      case "pageBlockCover":
+        kinds.push(...collectRichBlockKinds([block.cover]));
+        break;
+      default:
+        break;
+    }
+  }
+  return kinds;
+}
+
+function extractMessageText(msg: Message): string {
+  if (msg.text.length > 0) {
+    return msg.text;
+  }
+  if (msg.richMessage) {
+    return extractRichBlocks(msg.richMessage.blocks);
+  }
+  return "";
+}
+
 function toObservedMessage(msg: Message, edited: boolean): ObservedMessage {
+  const richMessage = msg.richMessage;
   return {
     id: msg.id,
-    text: msg.text,
+    text: extractMessageText(msg),
     entities: msg.entities.map((entity) => ({
       kind: entity.kind,
       offset: entity.offset,
       length: entity.length,
     })),
     edited,
+    isRichMessage: richMessage !== null,
+    richBlockKinds: richMessage
+      ? collectRichBlockKinds(richMessage.blocks)
+      : [],
   };
 }
 
@@ -389,7 +634,7 @@ export class TelegramTestDriver {
         cleanup();
         reject(
           new Error(
-            `Expected no reply from @${this.botUsername}, but received: ${msg.text}`,
+            `Expected no reply from @${this.botUsername}, but received: ${extractMessageText(msg)}`,
           ),
         );
       };
