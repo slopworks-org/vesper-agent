@@ -3,14 +3,17 @@ import { describe, expect, test } from "bun:test";
 import { RuntimeSettingsStore } from "../settings-store.ts";
 import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
 import {
+  computeSettingsDiff,
   filterEndpointSuggestions,
-  getEndpointMetrics,
   filterModelSuggestions,
-  formatUptimePercent,
   formatLatencyMs,
   formatPricePerMillion,
   formatProviderSummaryValue,
+  formatReasoningEffortLabel,
+  formatServiceTierLabel,
   formatShortModelName,
+  formatUptimePercent,
+  getEndpointMetrics,
   validateDraftSettings,
 } from "./state.ts";
 
@@ -277,5 +280,49 @@ describe("provider formatting, filtering, and validation helpers", () => {
     const errors = validateDraftSettings(draft);
     expect(errors.modelProvider).toBeDefined();
     expect(errors.compactionProvider).toBeDefined();
+  });
+
+  test("formats, diffs, and validates reasoning effort and service tier settings", () => {
+    expect(formatReasoningEffortLabel(null)).toBe("Default");
+    expect(formatReasoningEffortLabel("none")).toBe("Off");
+    expect(formatReasoningEffortLabel("minimal")).toBe("Minimal");
+    expect(formatReasoningEffortLabel("low")).toBe("Low");
+    expect(formatReasoningEffortLabel("medium")).toBe("Medium");
+    expect(formatReasoningEffortLabel("high")).toBe("High");
+    expect(formatReasoningEffortLabel("xhigh")).toBe("XHigh");
+    expect(formatReasoningEffortLabel("max")).toBe("Max");
+
+    expect(formatServiceTierLabel("auto")).toBe("Auto");
+    expect(formatServiceTierLabel("default")).toBe("Standard");
+    expect(formatServiceTierLabel("flex")).toBe("Flex");
+    expect(formatServiceTierLabel("priority")).toBe("Priority");
+    expect(formatServiceTierLabel("ultrafast")).toBe("Ultrafast");
+
+    const saved = makeDraft();
+    const draft = makeDraft();
+    draft.modelReasoningEffort = "high";
+    draft.modelServiceTier = "priority";
+    draft.compactionReasoningEffort = "low";
+    draft.compactionServiceTier = "flex";
+
+    expect(computeSettingsDiff(saved, draft)).toEqual({
+      modelReasoningEffort: "high",
+      modelServiceTier: "priority",
+      compactionReasoningEffort: "low",
+      compactionServiceTier: "flex",
+    });
+    expect(validateDraftSettings(draft)).toEqual({});
+
+    (draft as unknown as Record<string, unknown>).modelReasoningEffort =
+      "invalid";
+    (draft as unknown as Record<string, unknown>).modelServiceTier = "fast";
+    (draft as unknown as Record<string, unknown>).compactionReasoningEffort =
+      "extreme";
+    (draft as unknown as Record<string, unknown>).compactionServiceTier = "vip";
+    const errors = validateDraftSettings(draft);
+    expect(errors.modelReasoningEffort).toBeDefined();
+    expect(errors.modelServiceTier).toBeDefined();
+    expect(errors.compactionReasoningEffort).toBeDefined();
+    expect(errors.compactionServiceTier).toBeDefined();
   });
 });

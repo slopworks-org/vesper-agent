@@ -4,6 +4,10 @@ export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash";
 
 export type SummaryMode = "episode" | "archive";
 export type AgentImageDetail = "auto" | "low" | "high" | "original";
+export type AgentReasoningEffort =
+  "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type AgentServiceTier =
+  "auto" | "default" | "flex" | "priority" | "ultrafast";
 
 export type AgentContentPart =
   | { type: "text"; text: string }
@@ -41,9 +45,13 @@ interface AgentLiveSettings {
   model: string;
   modelProvider?: string | null | undefined;
   modelProviderAllowFallbacks?: boolean | undefined;
+  modelReasoningEffort?: AgentReasoningEffort | null | undefined;
+  modelServiceTier?: AgentServiceTier | undefined;
   compactionModel?: string | null | undefined;
   compactionProvider?: string | null | undefined;
   compactionProviderAllowFallbacks?: boolean | undefined;
+  compactionReasoningEffort?: AgentReasoningEffort | null | undefined;
+  compactionServiceTier?: AgentServiceTier | undefined;
   customInstructions?: string | undefined;
 }
 
@@ -52,9 +60,13 @@ export interface AgentConfig {
   model: string;
   modelProvider?: string | undefined;
   modelProviderAllowFallbacks?: boolean | undefined;
+  modelReasoningEffort?: AgentReasoningEffort | null | undefined;
+  modelServiceTier?: AgentServiceTier | undefined;
   compactionModel?: string | undefined;
   compactionProvider?: string | undefined;
   compactionProviderAllowFallbacks?: boolean | undefined;
+  compactionReasoningEffort?: AgentReasoningEffort | null | undefined;
+  compactionServiceTier?: AgentServiceTier | undefined;
   streamIdleTimeoutMs?: number | undefined;
   rateLimitMaxRetries?: number | undefined;
   rateLimitBaseDelayMs?: number | undefined;
@@ -74,7 +86,8 @@ interface ModelProviderPreferences {
 }
 
 interface ModelReasoningConfig {
-  enabled: boolean;
+  enabled?: boolean | undefined;
+  effort?: Exclude<AgentReasoningEffort, "none"> | undefined;
 }
 
 export interface ModelCallRequest {
@@ -86,6 +99,7 @@ export interface ModelCallRequest {
   cacheControl: { type: "ephemeral" };
   provider?: ModelProviderPreferences | undefined;
   reasoning?: ModelReasoningConfig | undefined;
+  serviceTier?: Exclude<AgentServiceTier, "auto"> | undefined;
   signal?: AbortSignal;
 }
 
@@ -574,6 +588,27 @@ async function consumeModelResponseWithRateLimitRetry(
   }
 }
 
+function buildReasoningConfig(
+  effort: AgentReasoningEffort | null | undefined,
+): ModelReasoningConfig | undefined {
+  if (effort === null || effort === undefined) {
+    return undefined;
+  }
+  if (effort === "none") {
+    return { enabled: false };
+  }
+  return { effort };
+}
+
+function buildServiceTier(
+  tier: AgentServiceTier | null | undefined,
+): Exclude<AgentServiceTier, "auto"> | undefined {
+  if (!tier || tier === "auto") {
+    return undefined;
+  }
+  return tier;
+}
+
 export function createAgent(
   config: AgentConfig,
   client: ModelClient = new OpenRouter({ apiKey: config.apiKey }),
@@ -603,8 +638,12 @@ export function createAgent(
   const getLiveSettings = (): {
     model: string;
     modelProvider: ModelProviderPreferences | undefined;
+    modelReasoning: ModelReasoningConfig | undefined;
+    modelServiceTier: Exclude<AgentServiceTier, "auto"> | undefined;
     compactionModel: string;
     compactionProvider: ModelProviderPreferences | undefined;
+    compactionReasoning: ModelReasoningConfig | undefined;
+    compactionServiceTier: Exclude<AgentServiceTier, "auto"> | undefined;
     customInstructions: string | undefined;
   } => {
     const live = config.getSettings?.();
@@ -620,6 +659,16 @@ export function createAgent(
     const modelProvider = buildProviderPreferences(
       primaryProviderSlug,
       primaryAllowFallbacks,
+    );
+    const modelReasoningEffort =
+      live !== undefined && live.modelReasoningEffort !== undefined
+        ? live.modelReasoningEffort
+        : (config.modelReasoningEffort ?? null);
+    const modelReasoning = buildReasoningConfig(modelReasoningEffort);
+    const modelServiceTier = buildServiceTier(
+      live !== undefined && live.modelServiceTier !== undefined
+        ? live.modelServiceTier
+        : config.modelServiceTier,
     );
 
     const hasDedicatedCompactionModel =
@@ -641,19 +690,41 @@ export function createAgent(
             : (config.compactionProviderAllowFallbacks ?? true),
         )
       : modelProvider;
+    const compactionReasoningEffort =
+      live !== undefined && live.compactionReasoningEffort !== undefined
+        ? live.compactionReasoningEffort
+        : config.compactionReasoningEffort !== undefined
+          ? config.compactionReasoningEffort
+          : "none";
+    const compactionReasoning = buildReasoningConfig(compactionReasoningEffort);
+    const compactionServiceTier = buildServiceTier(
+      live !== undefined && live.compactionServiceTier !== undefined
+        ? live.compactionServiceTier
+        : config.compactionServiceTier,
+    );
 
     return {
       model,
       modelProvider,
+      modelReasoning,
+      modelServiceTier,
       compactionModel,
       compactionProvider,
+      compactionReasoning,
+      compactionServiceTier,
       customInstructions: live?.customInstructions,
     };
   };
 
   return {
     async reply(request: AgentReplyRequest): Promise<string> {
-      const { model, modelProvider, customInstructions } = getLiveSettings();
+      const {
+        model,
+        modelProvider,
+        modelReasoning,
+        modelServiceTier,
+        customInstructions,
+      } = getLiveSettings();
       const instructions = buildInstructions(
         request.botUsername,
         customInstructions,
@@ -663,14 +734,64 @@ export function createAgent(
         role: message.role,
         content: toInputContent(message.content),
       }));
-      const baseRequest: Omit<ModelCallRequest, "input" | "signal"> = {
+      const baseRequest: Omit<
+        ModelCallRequest,
+        "input" | "reasoning" | "signal"
+      > = {
         model,
         instructions,
         sessionId: request.sessionId,
         promptCacheKey: request.cacheKey,
         cacheControl: { type: "ephemeral" },
         ...(modelProvider ? { provider: modelProvider } : {}),
+        ...(modelServiceTier ? { serviceTier: modelServiceTier } : {}),
       };
+
+      const callWithVisionFallback = async (
+        reasoning?: ModelReasoningConfig,
+      ): Promise<string> => {
+        const requestWithReasoning: Omit<ModelCallRequest, "input" | "signal"> =
+          {
+            ...baseRequest,
+            ...(reasoning ? { reasoning } : {}),
+          };
+        try {
+          return await consumeModelResponseWithRateLimitRetry(
+            client,
+            {
+              ...requestWithReasoning,
+              input,
+            },
+            streamIdleTimeoutMs,
+            rateLimitRetryOptions,
+          );
+        } catch (error) {
+          const statusCode = getStatusCode(error);
+          if (
+            statusCode !== undefined &&
+            VISION_REJECTION_STATUS_CODES.has(statusCode) &&
+            hasImageParts(input)
+          ) {
+            console.warn(
+              `Model rejected image payload (status ${statusCode}); retrying without images.`,
+            );
+            return await consumeModelResponseWithRateLimitRetry(
+              client,
+              {
+                ...requestWithReasoning,
+                input: stripImageParts(input),
+              },
+              streamIdleTimeoutMs,
+              rateLimitRetryOptions,
+            );
+          }
+          throw error;
+        }
+      };
+
+      if (!modelReasoning) {
+        return await callWithVisionFallback();
+      }
 
       try {
         return await consumeModelResponseWithRateLimitRetry(
@@ -678,17 +799,14 @@ export function createAgent(
           {
             ...baseRequest,
             input,
+            reasoning: modelReasoning,
           },
           streamIdleTimeoutMs,
           rateLimitRetryOptions,
         );
       } catch (error) {
         const statusCode = getStatusCode(error);
-        if (
-          statusCode !== undefined &&
-          VISION_REJECTION_STATUS_CODES.has(statusCode) &&
-          hasImageParts(input)
-        ) {
+        if (statusCode === 413 && hasImageParts(input)) {
           console.warn(
             `Model rejected image payload (status ${statusCode}); retrying without images.`,
           );
@@ -697,17 +815,32 @@ export function createAgent(
             {
               ...baseRequest,
               input: stripImageParts(input),
+              reasoning: modelReasoning,
             },
             streamIdleTimeoutMs,
             rateLimitRetryOptions,
           );
+        }
+        if (
+          statusCode !== undefined &&
+          REASONING_REJECTION_STATUS_CODES.has(statusCode)
+        ) {
+          console.warn(
+            `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
+          );
+          return await callWithVisionFallback();
         }
         throw error;
       }
     },
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {
-      const { compactionModel, compactionProvider } = getLiveSettings();
+      const {
+        compactionModel,
+        compactionProvider,
+        compactionReasoning,
+        compactionServiceTier,
+      } = getLiveSettings();
       const baseRequest: Omit<ModelCallRequest, "reasoning" | "signal"> = {
         model: compactionModel,
         instructions: SUMMARY_INSTRUCTIONS[request.mode],
@@ -722,14 +855,26 @@ export function createAgent(
         promptCacheKey: `tg:compact:${request.mode}`,
         cacheControl: { type: "ephemeral" },
         ...(compactionProvider ? { provider: compactionProvider } : {}),
+        ...(compactionServiceTier
+          ? { serviceTier: compactionServiceTier }
+          : {}),
       };
+
+      if (!compactionReasoning) {
+        return await consumeModelResponseWithRateLimitRetry(
+          client,
+          baseRequest,
+          streamIdleTimeoutMs,
+          rateLimitRetryOptions,
+        );
+      }
 
       try {
         return await consumeModelResponseWithRateLimitRetry(
           client,
           {
             ...baseRequest,
-            reasoning: { enabled: false },
+            reasoning: compactionReasoning,
           },
           streamIdleTimeoutMs,
           rateLimitRetryOptions,

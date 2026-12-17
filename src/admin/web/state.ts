@@ -1,3 +1,4 @@
+import type { AgentReasoningEffort, AgentServiceTier } from "../../agent.ts";
 import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
@@ -47,9 +48,13 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "model",
   "modelProvider",
   "modelProviderAllowFallbacks",
+  "modelReasoningEffort",
+  "modelServiceTier",
   "compactionModel",
   "compactionProvider",
   "compactionProviderAllowFallbacks",
+  "compactionReasoningEffort",
+  "compactionServiceTier",
   "customInstructions",
   "repliesEnabled",
   "allowedChatIds",
@@ -139,6 +144,24 @@ function validateIdArray(
   return undefined;
 }
 
+const VALID_REASONING_EFFORTS = new Set<AgentReasoningEffort>([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
+  "auto",
+  "default",
+  "flex",
+  "priority",
+  "ultrafast",
+]);
+
 /**
  * Client-side validation mirroring server rules in `src/admin/settings-store.ts`.
  */
@@ -195,6 +218,17 @@ export function validateDraftSettings(
     }
   }
 
+  if (
+    draft.modelReasoningEffort !== null &&
+    !VALID_REASONING_EFFORTS.has(draft.modelReasoningEffort)
+  ) {
+    errors.modelReasoningEffort = "Select a valid reasoning effort level.";
+  }
+
+  if (!VALID_SERVICE_TIERS.has(draft.modelServiceTier)) {
+    errors.modelServiceTier = "Select a valid service tier.";
+  }
+
   if (draft.compactionModel !== null) {
     const cm = draft.compactionModel.trim();
     const compactionChangedFromSaved =
@@ -216,6 +250,17 @@ export function validateDraftSettings(
     if (provider.length === 0 || provider.length > 120 || /\s/.test(provider)) {
       errors.compactionProvider = "Enter a valid provider slug without spaces.";
     }
+  }
+
+  if (
+    draft.compactionReasoningEffort !== null &&
+    !VALID_REASONING_EFFORTS.has(draft.compactionReasoningEffort)
+  ) {
+    errors.compactionReasoningEffort = "Select a valid reasoning effort level.";
+  }
+
+  if (!VALID_SERVICE_TIERS.has(draft.compactionServiceTier)) {
+    errors.compactionServiceTier = "Select a valid service tier.";
   }
 
   if (draft.customInstructions.trim().length > 4_000) {
@@ -484,6 +529,44 @@ export function getEndpointMetrics(
       winner,
     };
   });
+}
+
+export function formatReasoningEffortLabel(
+  effort: AgentReasoningEffort | null,
+): string {
+  switch (effort) {
+    case null:
+      return "Default";
+    case "none":
+      return "Off";
+    case "minimal":
+      return "Minimal";
+    case "low":
+      return "Low";
+    case "medium":
+      return "Medium";
+    case "high":
+      return "High";
+    case "xhigh":
+      return "XHigh";
+    case "max":
+      return "Max";
+  }
+}
+
+export function formatServiceTierLabel(tier: AgentServiceTier): string {
+  switch (tier) {
+    case "auto":
+      return "Auto";
+    case "default":
+      return "Standard";
+    case "flex":
+      return "Flex";
+    case "priority":
+      return "Priority";
+    case "ultrafast":
+      return "Ultrafast";
+  }
 }
 
 export function formatProviderSummaryValue(

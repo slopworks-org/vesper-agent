@@ -1,4 +1,8 @@
-import type { AgentImageDetail } from "../../../agent.ts";
+import type {
+  AgentImageDetail,
+  AgentReasoningEffort,
+  AgentServiceTier,
+} from "../../../agent.ts";
 import type { AdminModelInfo } from "../../types.ts";
 import {
   createNavRow,
@@ -6,11 +10,14 @@ import {
   createSection,
   createToggleRow,
   el,
+  openSheet,
 } from "../components.ts";
 import {
   filterModelSuggestions,
   formatCompactNumber,
   formatProviderSummaryValue,
+  formatReasoningEffortLabel,
+  formatServiceTierLabel,
 } from "../state.ts";
 import { haptics } from "../tg.ts";
 import type { DraftSaveMode, ScreenContext } from "./context-types.ts";
@@ -43,6 +50,124 @@ const DETAIL_OPTIONS: ReadonlyArray<{
     subtitle: "Send full fidelity when supported by the provider",
   },
 ];
+
+interface PickerOption<T> {
+  value: T;
+  label: string;
+  subtitle: string;
+}
+
+function getReasoningEffortOptions(
+  mode: "primary" | "compaction",
+): ReadonlyArray<PickerOption<AgentReasoningEffort | null>> {
+  return [
+    {
+      value: null,
+      label: "Default",
+      subtitle: "Use the model's built-in reasoning setting",
+    },
+    {
+      value: "none",
+      label: mode === "compaction" ? "Off (Recommended)" : "Off",
+      subtitle:
+        mode === "compaction"
+          ? "Disable reasoning for fast, low-cost summaries"
+          : "Disable reasoning tokens when supported",
+    },
+    {
+      value: "minimal",
+      label: "Minimal",
+      subtitle: "Lightest reasoning pass for quick replies",
+    },
+    {
+      value: "low",
+      label: "Low",
+      subtitle: "Brief reasoning with low latency and cost",
+    },
+    {
+      value: "medium",
+      label: "Medium",
+      subtitle: "Balanced reasoning depth and response speed",
+    },
+    {
+      value: "high",
+      label: "High",
+      subtitle: "Thorough reasoning for complex questions",
+    },
+    {
+      value: "xhigh",
+      label: "XHigh",
+      subtitle: "Extended reasoning for hard tasks",
+    },
+    {
+      value: "max",
+      label: "Max",
+      subtitle: "Maximum reasoning budget supported by the model",
+    },
+  ];
+}
+
+const SERVICE_TIER_OPTIONS: ReadonlyArray<PickerOption<AgentServiceTier>> = [
+  {
+    value: "auto",
+    label: "Auto",
+    subtitle: "Let OpenRouter choose the best available tier",
+  },
+  {
+    value: "default",
+    label: "Standard",
+    subtitle: "Regular capacity and standard pricing",
+  },
+  {
+    value: "flex",
+    label: "Flex",
+    subtitle: "Lower cost with higher latency when available",
+  },
+  {
+    value: "priority",
+    label: "Priority",
+    subtitle: "Faster queue and lower latency at priority rates",
+  },
+  {
+    value: "ultrafast",
+    label: "Ultrafast",
+    subtitle: "Fastest endpoints first, falling back to priority",
+  },
+];
+
+function openOptionSheet<T>(options: {
+  host: HTMLElement;
+  opener: HTMLElement;
+  title: string;
+  ariaLabel: string;
+  items: ReadonlyArray<PickerOption<T>>;
+  selected: T;
+  footer?: string | undefined;
+  onSelect: (value: T) => void;
+}): void {
+  openSheet(options.host, options.opener, options.title, (sheet, dismiss) => {
+    const group = el("div", "tg-section");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", options.ariaLabel);
+    for (const item of options.items) {
+      group.appendChild(
+        createRadioRow({
+          label: item.label,
+          subtitle: item.subtitle,
+          selected: item.value === options.selected,
+          onSelect: () => {
+            dismiss();
+            options.onSelect(item.value);
+          },
+        }),
+      );
+    }
+    sheet.appendChild(group);
+    if (options.footer) {
+      sheet.appendChild(el("p", "tg-section-footer", options.footer));
+    }
+  });
+}
 
 let screenAbortController: AbortController | null = null;
 
@@ -439,6 +564,7 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const signal = screenAbortController.signal;
 
   const container = el("div", "screen-inner");
+  const sheetHost = el("div");
   const { draft, modelCatalog, modelCatalogStatus, modelEndpointsByModel } =
     ctx.data;
 
@@ -453,8 +579,17 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const primarySection = createSection({
     header: "Primary Model",
     rows: [],
-    errorKeys: ["model", "modelProvider"],
-    errorFooter: ctx.errors.model ?? ctx.errors.modelProvider,
+    errorKeys: [
+      "model",
+      "modelProvider",
+      "modelReasoningEffort",
+      "modelServiceTier",
+    ],
+    errorFooter:
+      ctx.errors.model ??
+      ctx.errors.modelProvider ??
+      ctx.errors.modelReasoningEffort ??
+      ctx.errors.modelServiceTier,
   });
   const primaryCard = primarySection.querySelector(
     ".tg-section",
@@ -521,6 +656,58 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   primaryProviderRow.classList.add("tg-model-provider-row");
   primaryCard.appendChild(primaryProviderRow);
 
+  const primaryEffortRow = createNavRow({
+    label: "Reasoning Effort",
+    value: formatReasoningEffortLabel(draft.modelReasoningEffort),
+    valueTone: draft.modelReasoningEffort !== null ? "accent" : "default",
+    onClick: () => {
+      openOptionSheet({
+        host: sheetHost,
+        opener: primaryEffortRow,
+        title: "Reasoning Effort",
+        ariaLabel: "Primary model reasoning effort",
+        items: getReasoningEffortOptions("primary"),
+        selected: draft.modelReasoningEffort,
+        footer:
+          "Models that do not support the selected effort level automatically fall back to their default.",
+        onSelect: (value) => {
+          ctx.updateDraft("modelReasoningEffort", value, {
+            rerender: true,
+            save: "immediate",
+          });
+        },
+      });
+    },
+  });
+  primaryEffortRow.setAttribute("aria-haspopup", "dialog");
+  primaryCard.appendChild(primaryEffortRow);
+
+  const primaryTierRow = createNavRow({
+    label: "Service Tier",
+    value: formatServiceTierLabel(draft.modelServiceTier),
+    valueTone: draft.modelServiceTier !== "auto" ? "accent" : "default",
+    onClick: () => {
+      openOptionSheet({
+        host: sheetHost,
+        opener: primaryTierRow,
+        title: "Service Tier",
+        ariaLabel: "Primary model service tier",
+        items: SERVICE_TIER_OPTIONS,
+        selected: draft.modelServiceTier,
+        footer:
+          "Priority and Ultrafast reduce latency at higher per-token rates when supported by the provider.",
+        onSelect: (value) => {
+          ctx.updateDraft("modelServiceTier", value, {
+            rerender: true,
+            save: "immediate",
+          });
+        },
+      });
+    },
+  });
+  primaryTierRow.setAttribute("aria-haspopup", "dialog");
+  primaryCard.appendChild(primaryTierRow);
+
   if (modelCatalogStatus === "loading") {
     const statusWrap = el("div");
     statusWrap.appendChild(
@@ -579,8 +766,17 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const compactionSection = createSection({
     header: "Compaction Model",
     rows: compactionRows,
-    errorKeys: ["compactionModel", "compactionProvider"],
-    errorFooter: ctx.errors.compactionModel ?? ctx.errors.compactionProvider,
+    errorKeys: [
+      "compactionModel",
+      "compactionProvider",
+      "compactionReasoningEffort",
+      "compactionServiceTier",
+    ],
+    errorFooter:
+      ctx.errors.compactionModel ??
+      ctx.errors.compactionProvider ??
+      ctx.errors.compactionReasoningEffort ??
+      ctx.errors.compactionServiceTier,
     footer:
       "Used to summarize older group messages into Tier 1 episodes and Tier 2 archives.",
   });
@@ -644,6 +840,59 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
     compactionCard.appendChild(compactionProviderRow);
   }
 
+  const compactionEffortRow = createNavRow({
+    label: "Reasoning Effort",
+    value: formatReasoningEffortLabel(draft.compactionReasoningEffort),
+    valueTone:
+      draft.compactionReasoningEffort !== "none" ? "accent" : "default",
+    onClick: () => {
+      openOptionSheet({
+        host: sheetHost,
+        opener: compactionEffortRow,
+        title: "Compaction Effort",
+        ariaLabel: "Compaction model reasoning effort",
+        items: getReasoningEffortOptions("compaction"),
+        selected: draft.compactionReasoningEffort,
+        footer:
+          "Off disables reasoning during memory compaction for faster, lower-cost summaries.",
+        onSelect: (value) => {
+          ctx.updateDraft("compactionReasoningEffort", value, {
+            rerender: true,
+            save: "immediate",
+          });
+        },
+      });
+    },
+  });
+  compactionEffortRow.setAttribute("aria-haspopup", "dialog");
+  compactionCard.appendChild(compactionEffortRow);
+
+  const compactionTierRow = createNavRow({
+    label: "Service Tier",
+    value: formatServiceTierLabel(draft.compactionServiceTier),
+    valueTone: draft.compactionServiceTier !== "auto" ? "accent" : "default",
+    onClick: () => {
+      openOptionSheet({
+        host: sheetHost,
+        opener: compactionTierRow,
+        title: "Compaction Tier",
+        ariaLabel: "Compaction model service tier",
+        items: SERVICE_TIER_OPTIONS,
+        selected: draft.compactionServiceTier,
+        footer:
+          "Background compaction is independent of primary replies; Auto or Flex avoids priority billing.",
+        onSelect: (value) => {
+          ctx.updateDraft("compactionServiceTier", value, {
+            rerender: true,
+            save: "immediate",
+          });
+        },
+      });
+    },
+  });
+  compactionTierRow.setAttribute("aria-haspopup", "dialog");
+  compactionCard.appendChild(compactionTierRow);
+
   container.appendChild(compactionSection);
 
   // Vision Detail Level
@@ -663,5 +912,6 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
     }),
   );
 
+  container.appendChild(sheetHost);
   return container;
 }
