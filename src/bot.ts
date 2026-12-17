@@ -228,6 +228,30 @@ function composeMessageBody(cues: readonly string[], text: string): string {
   return trimmed ? [...cues, trimmed].join(" ") : cues.join(" ");
 }
 
+const MAX_REPLY_EXCERPT_CHARS = 200;
+
+function formatReplyExcerpt(
+  message: Message,
+  replyTo: NonNullable<Message["reply_to_message"]>,
+): string {
+  const rawSource =
+    (!message.external_reply ? message.quote?.text?.trim() : undefined) ||
+    getMessageText(replyTo);
+  const normalized = rawSource.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return "";
+  }
+  const codePoints = Array.from(normalized);
+  const bounded =
+    codePoints.length <= MAX_REPLY_EXCERPT_CHARS
+      ? normalized
+      : `${codePoints
+          .slice(0, MAX_REPLY_EXCERPT_CHARS - 1)
+          .join("")
+          .trimEnd()}…`;
+  return bounded.replaceAll('"', '\\"');
+}
+
 function formatIncomingContent(
   message: Message,
   text: string,
@@ -242,7 +266,11 @@ function formatIncomingContent(
           ? `@${botInfo.username}`
           : "you"
         : formatSenderName(replyTo.from, replyTo.sender_chat);
-    return `${senderName} (reply to ${replyTargetName}): ${text}`;
+    const excerpt = formatReplyExcerpt(message, replyTo);
+    const replyLabel = excerpt
+      ? `${replyTargetName}: "${excerpt}"`
+      : replyTargetName;
+    return `${senderName} (reply to ${replyLabel}): ${text}`;
   }
 
   return `${senderName}: ${text}`;
@@ -761,6 +789,14 @@ async function flushMediaGroup(
       }
 
       const total = allowedItems.length;
+      const repliesEnabled = areRepliesEnabled(runtime.options);
+      const albumTriggersReply =
+        repliesEnabled &&
+        allowedItems.some(
+          (item) =>
+            item.triggered &&
+            isMessageReplyAllowed(runtime.options, item.message),
+        );
       const seenRefKeys = new Set<string>();
       let triggerTarget:
         | {
@@ -806,6 +842,10 @@ async function flushMediaGroup(
           senderName: item.senderName,
           chatTitle: getChatTitle(item.message.chat),
           createdAt: item.message.date * 1000,
+          isTrigger: albumTriggersReply,
+          triggerGroup: albumTriggersReply
+            ? item.message.media_group_id
+            : undefined,
           attachments: [...item.media.attachments, ...ref.attachments],
         });
 
@@ -824,7 +864,7 @@ async function flushMediaGroup(
         }
       }
 
-      if (!triggerTarget || !areRepliesEnabled(runtime.options)) {
+      if (!triggerTarget || !repliesEnabled) {
         return;
       }
 
@@ -997,6 +1037,10 @@ async function handleIncomingMessage(
       );
       const body = composeMessageBody([...mediaCues, ...ref.cues], text);
       const content = formatIncomingContent(message, body, senderName, ctx.me);
+      const willReply =
+        triggered &&
+        areRepliesEnabled(runtime.options) &&
+        isMessageReplyAllowed(runtime.options, message);
 
       const { inserted, seq } = runtime.store.appendEvent({
         threadKey,
@@ -1009,16 +1053,11 @@ async function handleIncomingMessage(
         senderName,
         chatTitle,
         createdAt: message.date * 1000,
+        isTrigger: willReply,
         attachments: [...media.attachments, ...ref.attachments],
       });
 
-      if (
-        !inserted ||
-        seq === null ||
-        !triggered ||
-        !areRepliesEnabled(runtime.options) ||
-        !isMessageReplyAllowed(runtime.options, message)
-      ) {
+      if (!inserted || seq === null || !willReply) {
         return;
       }
 

@@ -101,6 +101,8 @@ export interface AppendChatEventInput {
   senderName?: string | undefined;
   chatTitle?: string | undefined;
   createdAt?: number | undefined;
+  isTrigger?: boolean | undefined;
+  triggerGroup?: string | undefined;
   attachments?: readonly AppendChatAttachmentInput[] | undefined;
 }
 
@@ -329,6 +331,8 @@ interface EventRow {
   seq: number;
   role: ChatEventRole;
   content: string;
+  is_trigger: number;
+  trigger_group: string | null;
 }
 
 interface AttachmentRow {
@@ -384,6 +388,8 @@ export class ChatThreadStore {
       number | null,
       string | null,
       number,
+      number,
+      string | null,
     ]
   >;
   private readonly insertAttachmentStmt: Statement<
@@ -504,7 +510,9 @@ export class ChatThreadStore {
         reply_to_message_id INTEGER,
         sender_id INTEGER,
         sender_name TEXT,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        is_trigger INTEGER NOT NULL DEFAULT 0,
+        trigger_group TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_chat_events_thread_seq
@@ -566,6 +574,21 @@ export class ChatThreadStore {
       this.db.run("ALTER TABLE chat_threads ADD COLUMN chat_title TEXT;");
     }
 
+    // Additive migration for databases created before `is_trigger` existed.
+    const eventColumns = this.db
+      .prepare<{ name: string }, []>("PRAGMA table_info(chat_events)")
+      .all();
+    if (!eventColumns.some((column) => column.name === "is_trigger")) {
+      this.db.run(
+        "ALTER TABLE chat_events ADD COLUMN is_trigger INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+
+    // Additive migration for databases created before `trigger_group` existed.
+    if (!eventColumns.some((column) => column.name === "trigger_group")) {
+      this.db.run("ALTER TABLE chat_events ADD COLUMN trigger_group TEXT;");
+    }
+
     this.insertEventStmt = this.db.prepare(`
       INSERT OR IGNORE INTO chat_events (
         thread_key,
@@ -576,8 +599,10 @@ export class ChatThreadStore {
         reply_to_message_id,
         sender_id,
         sender_name,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        created_at,
+        is_trigger,
+        trigger_group
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     this.insertAttachmentStmt = this.db.prepare(`
@@ -630,7 +655,7 @@ export class ChatThreadStore {
     `);
 
     this.selectEventsStmt = this.db.prepare(
-      "SELECT seq, role, content FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
+      "SELECT seq, role, content, is_trigger, trigger_group FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
     );
 
     this.selectTotalEventCountStmt = this.db.prepare(
@@ -958,6 +983,8 @@ export class ChatThreadStore {
         input.senderId ?? null,
         input.senderName ?? null,
         createdAt,
+        input.isTrigger ? 1 : 0,
+        input.triggerGroup ?? null,
       );
 
       if (result.changes === 0) {
@@ -1161,7 +1188,11 @@ export class ChatThreadStore {
           retainImageTarget,
           budgets.effectiveImageWeight,
         );
-        evictedEvents = rows.slice(0, cutIndex);
+        evictedEvents = rows.slice(0, cutIndex).map((row) => ({
+          seq: row.seq,
+          role: row.role,
+          content: row.content,
+        }));
         nextStartSeq = rows[cutIndex]!.seq;
       }
 
@@ -1432,6 +1463,47 @@ function findCompactionCutIndex(
   return minCutIndex;
 }
 
+function appendTextToParts(
+  parts: PromptMessagePart[],
+  text: string,
+  separator = "\n",
+): void {
+  if (text.length === 0) {
+    return;
+  }
+  const previousPart = parts.at(-1);
+  if (previousPart?.type === "text") {
+    previousPart.text = `${previousPart.text}${separator}${text}`;
+  } else {
+    parts.push({ type: "text", text });
+  }
+}
+
+function sanitizeSectionContent(content: string): string {
+  return content.replace(
+    /^([ \t]*)(\[(?:Background group chat|Triggering message)\][ \t]*)$/gim,
+    "$1\\$2",
+  );
+}
+
+function appendRowGroupToParts(
+  parts: PromptMessagePart[],
+  rows: readonly EventRow[],
+  attachmentsByEventSeq: ReadonlyMap<number, readonly StoredAttachment[]>,
+  sanitize = false,
+): void {
+  for (const row of rows) {
+    const text = sanitize ? sanitizeSectionContent(row.content) : row.content;
+    appendTextToParts(parts, text, "\n");
+    const attachments = attachmentsByEventSeq.get(row.seq);
+    if (attachments) {
+      for (const attachment of attachments) {
+        parts.push({ type: "image", attachment });
+      }
+    }
+  }
+}
+
 function coalescePromptMessages(
   rows: readonly EventRow[],
   attachmentsByEventSeq: ReadonlyMap<number, readonly StoredAttachment[]>,
@@ -1452,32 +1524,59 @@ function coalescePromptMessages(
 
   return groups.map((group) => {
     const role = group[0]!.role;
-    const content = group.map((row) => row.content).join("\n");
     const hasAnyAttachments = group.some(
       (row) => (attachmentsByEventSeq.get(row.seq)?.length ?? 0) > 0,
     );
+    const lastRow = group.at(-1);
+
+    if (role === "user" && lastRow?.is_trigger === 1) {
+      let triggerStart = group.length - 1;
+      while (
+        lastRow.trigger_group !== null &&
+        triggerStart > 0 &&
+        group[triggerStart - 1]!.is_trigger === 1 &&
+        group[triggerStart - 1]!.trigger_group === lastRow.trigger_group
+      ) {
+        triggerStart -= 1;
+      }
+      const backgroundRows = group.slice(0, triggerStart);
+      const triggerRows = group.slice(triggerStart);
+      const triggerLines = triggerRows
+        .map((row) => sanitizeSectionContent(row.content))
+        .join("\n");
+      const content =
+        backgroundRows.length > 0
+          ? `[Background group chat]\n${backgroundRows.map((row) => sanitizeSectionContent(row.content)).join("\n")}\n\n[Triggering message]\n${triggerLines}`
+          : `[Triggering message]\n${triggerLines}`;
+
+      if (!hasAnyAttachments) {
+        return { role, content };
+      }
+
+      const parts: PromptMessagePart[] = [];
+      if (backgroundRows.length > 0) {
+        parts.push({ type: "text", text: "[Background group chat]" });
+        appendRowGroupToParts(
+          parts,
+          backgroundRows,
+          attachmentsByEventSeq,
+          true,
+        );
+        appendTextToParts(parts, "[Triggering message]", "\n\n");
+      } else {
+        parts.push({ type: "text", text: "[Triggering message]" });
+      }
+      appendRowGroupToParts(parts, triggerRows, attachmentsByEventSeq, true);
+      return { role, content, parts };
+    }
+
+    const content = group.map((row) => row.content).join("\n");
     if (!hasAnyAttachments) {
       return { role, content };
     }
 
     const parts: PromptMessagePart[] = [];
-    for (const row of group) {
-      if (row.content.length > 0) {
-        const previousPart = parts.at(-1);
-        if (previousPart?.type === "text") {
-          previousPart.text = `${previousPart.text}\n${row.content}`;
-        } else {
-          parts.push({ type: "text", text: row.content });
-        }
-      }
-      const attachments = attachmentsByEventSeq.get(row.seq);
-      if (attachments) {
-        for (const attachment of attachments) {
-          parts.push({ type: "image", attachment });
-        }
-      }
-    }
-
+    appendRowGroupToParts(parts, group, attachmentsByEventSeq);
     return { role, content, parts };
   });
 }

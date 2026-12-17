@@ -14,8 +14,8 @@ Group-chat-only Telegram bot built with [grammY](https://grammy.dev/), [`@openro
 
 ## Prompt-Cache Architecture
 
-- Thread history is stored in SQLite (`WAL` mode) as immutable canonical `content` lines (`Name: text`, `Name (reply to ...): text`, `Name (edited): text`) so past prompt items stay byte-identical across turns and restarts.
-- Consecutive user events are coalesced into a single `user` message alternating with `assistant` replies.
+- Thread history is stored in SQLite (`WAL` mode) as immutable canonical `content` lines (`Name: text`, `Name (reply to ...): text`, `Name (edited): text`) plus an `is_trigger` flag so past prompt items stay byte-identical across turns and restarts.
+- Consecutive user events are coalesced into a single `user` message alternating with `assistant` replies; when the coalesced turn ends with triggering event(s), prior passive lines are grouped under `[Background group chat]` and the triggering message (or album) under `[Triggering message]` without mutating stored `content`.
 - Context growth uses **three-resolution hierarchical semantic compaction** (`chat_compactions` + batch epoch rotation):
   - **Tier 2 — Coarse Long-Term Archive:** high-level background of distant history (enduring facts, participants, settled decisions).
   - **Tier 1 — Detailed Recent Episodes:** immutable chronological summaries of recently evicted raw batches, never re-summarized while in Tier 1.
