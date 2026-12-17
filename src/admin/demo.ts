@@ -1,9 +1,13 @@
 import { createHmac } from "node:crypto";
 import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
+import { DEFAULT_KARMA_POLICY, KarmaStore } from "../karma-store.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
-import type { OpenRouterModelsLoader } from "./openrouter-models.ts";
+import {
+  createOpenRouterDecisionModelCatalog,
+  type OpenRouterModelsLoader,
+} from "./openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./server.ts";
 import {
   resolveThreadStoreBudgets,
@@ -168,6 +172,39 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
   },
 ];
 
+export const DEMO_OPENROUTER_DECISION_MODELS: readonly AdminModelInfo[] = [
+  {
+    id: "google/gemini-decision-2",
+    name: "Google: Gemini Decision 2",
+    contextLength: 128_000,
+    supportsImages: false,
+  },
+  {
+    id: "typesafe/jev-1.16",
+    name: "TypeSafe: JEV 1.16",
+    contextLength: 64_000,
+    supportsImages: false,
+  },
+  {
+    id: "openai/gpt-6-luna-decisions",
+    name: "OpenAI: GPT-6 Luna Decisions",
+    contextLength: 128_000,
+    supportsImages: false,
+  },
+  {
+    id: "perplexity/pplx-decider-flash-v1.3:free",
+    name: "Perplexity: Decider Flash v1.3 (Free)",
+    contextLength: 64_000,
+    supportsImages: false,
+  },
+  {
+    id: "liquid/d1.3",
+    name: "Liquid: D1.3",
+    contextLength: 32_768,
+    supportsImages: false,
+  },
+];
+
 export const DEMO_OPENROUTER_ENDPOINTS: Readonly<
   Record<string, readonly AdminModelEndpointInfo[]>
 > = {
@@ -316,6 +353,7 @@ export interface DemoAdminServerHandle {
   server: AdminServerHandle;
   store: ChatThreadStore;
   settingsStore: RuntimeSettingsStore;
+  karmaStore: KarmaStore;
   stop: () => Promise<void>;
 }
 
@@ -483,6 +521,7 @@ function buildDemoShimScript(botToken: string, ownerId: number): string {
 function seedDemoData(
   store: ChatThreadStore,
   settingsStore: RuntimeSettingsStore,
+  karmaStore: KarmaStore,
   now = Date.now(),
 ): void {
   settingsStore.update({
@@ -697,6 +736,162 @@ function seedDemoData(
     chatTitle: "Weekend Hiking Crew",
     createdAt: now - 26 * 3_600_000,
   });
+
+  // Seed realistic karma states across demo users
+  const MINUTE_MS = 60_000;
+  const HOUR_MS = 3_600_000;
+  const DAY_MS = 86_400_000;
+  const policy = DEFAULT_KARMA_POLICY;
+
+  // Sam: blocked on strike 1 (3 offenses + cliff event)
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Sam,
+      senderName: "Sam",
+      threadKey: hikingKey,
+      severity: "moderate",
+      category: "insult",
+      confidence: 0.86,
+      excerpt: "@vesper_agent_bot stop pretending you know anything",
+    },
+    policy,
+    now - 2 * DAY_MS - HOUR_MS,
+  );
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Sam,
+      senderName: "Sam",
+      threadKey: hikingKey,
+      severity: "severe",
+      category: "harassment",
+      confidence: 0.94,
+      excerpt: "@vesper_agent_bot you're completely useless",
+    },
+    policy,
+    now - 2 * DAY_MS - 30 * MINUTE_MS,
+  );
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Sam,
+      senderName: "Sam",
+      threadKey: hikingKey,
+      severity: "severe",
+      category: "harassment",
+      confidence: 0.97,
+      excerpt: "@vesper_agent_bot shut up nobody asked you",
+    },
+    policy,
+    now - DAY_MS,
+  );
+
+  // Elena: cooldown (~11.4)
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Elena,
+      senderName: "Elena",
+      threadKey: designKey,
+      severity: "moderate",
+      category: "provocation",
+      confidence: 0.82,
+      excerpt: "@vesper_agent_bot nice hallucination again",
+    },
+    policy,
+    now - 4 * HOUR_MS,
+  );
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Elena,
+      senderName: "Elena",
+      threadKey: designKey,
+      severity: "moderate",
+      category: "insult",
+      confidence: 0.89,
+      excerpt: "@vesper_agent_bot why are you so dense",
+    },
+    policy,
+    now - 2 * HOUR_MS,
+  );
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Elena,
+      senderName: "Elena",
+      threadKey: designKey,
+      severity: "severe",
+      category: "harassment",
+      confidence: 0.95,
+      excerpt: "@vesper_agent_bot quit wasting everyone's time",
+    },
+    policy,
+    now - 35 * MINUTE_MS,
+  );
+  karmaStore.markReplySent(
+    demoUserIds.Elena,
+    policy,
+    { warned: true, inCooldown: true, senderName: "Elena" },
+    now - 5 * MINUTE_MS,
+  );
+
+  // Noah: warning (~26)
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Noah,
+      senderName: "Noah",
+      threadKey: engKey,
+      severity: "moderate",
+      category: "provocation",
+      confidence: 0.81,
+      excerpt: "@vesper_agent_bot that answer makes zero sense",
+    },
+    policy,
+    now - 6 * HOUR_MS,
+  );
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Noah,
+      senderName: "Noah",
+      threadKey: engKey,
+      severity: "severe",
+      category: "insult",
+      confidence: 0.9,
+      excerpt: "@vesper_agent_bot stop giving garbage replies",
+    },
+    policy,
+    now - 3 * HOUR_MS,
+  );
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Noah,
+      senderName: "Noah",
+      threadKey: engKey,
+      severity: "mild",
+      category: "insult",
+      confidence: 0.79,
+      excerpt: "@vesper_agent_bot lazy response",
+    },
+    policy,
+    now - 45 * MINUTE_MS,
+  );
+  karmaStore.markReplySent(
+    demoUserIds.Noah,
+    policy,
+    { warned: true, senderName: "Noah" },
+    now - 20 * MINUTE_MS,
+  );
+
+  // Liam: normal after older mild offense recovered to 96
+  karmaStore.recordOffense(
+    {
+      userId: demoUserIds.Liam,
+      senderName: "Liam",
+      threadKey: engKey,
+      severity: "mild",
+      category: "provocation",
+      confidence: 0.78,
+      excerpt: "@vesper_agent_bot try reading the thread first",
+    },
+    policy,
+    now - 4 * DAY_MS,
+  );
 }
 
 export async function startDemoAdminServer(options?: {
@@ -704,6 +899,7 @@ export async function startDemoAdminServer(options?: {
   port?: number | undefined;
   empty?: boolean | undefined;
   loadOpenRouterModels?: OpenRouterModelsLoader | undefined;
+  loadOpenRouterDecisionModels?: OpenRouterModelsLoader | undefined;
   loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader | undefined;
 }): Promise<DemoAdminServerHandle> {
   const host = options?.host ?? DEFAULT_DEMO_HOST;
@@ -721,9 +917,10 @@ export async function startDemoAdminServer(options?: {
   settingsStore = new RuntimeSettingsStore(store.getDatabase(), {
     maxContextChars: 120_000,
   });
+  const karmaStore = new KarmaStore(store.getDatabase());
 
   if (!options?.empty) {
-    seedDemoData(store, settingsStore);
+    seedDemoData(store, settingsStore, karmaStore);
   }
 
   const botInfo: AdminBotInfo = {
@@ -743,6 +940,12 @@ export async function startDemoAdminServer(options?: {
     },
   };
 
+  const decisionModelCatalog = createOpenRouterDecisionModelCatalog({
+    loader:
+      options?.loadOpenRouterDecisionModels ??
+      (async () => [...DEMO_OPENROUTER_DECISION_MODELS]),
+  });
+
   const server = await createAdminServer({
     host,
     port,
@@ -752,6 +955,8 @@ export async function startDemoAdminServer(options?: {
     databasePath: "./data/vesper.sqlite",
     store,
     settingsStore,
+    karmaStore,
+    decisionModelCatalog,
     agent: demoAgent,
     withThreadLock: createThreadLockRunner(),
     getBotInfo: () => botInfo,
@@ -770,6 +975,7 @@ export async function startDemoAdminServer(options?: {
     server,
     store,
     settingsStore,
+    karmaStore,
     async stop() {
       await server.stop();
       store.close();

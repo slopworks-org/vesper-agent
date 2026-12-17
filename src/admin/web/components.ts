@@ -11,6 +11,7 @@ export type IconName =
   | "image"
   | "chats"
   | "shield"
+  | "scale"
   | "pulse"
   | "lock"
   | "alert";
@@ -23,6 +24,7 @@ const ICON_SVG: Record<IconName, string> = {
   image: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-4.5-4.5L7 20"/></svg>`,
   chats: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20.5l1.5-5.3A8.5 8.5 0 1 1 21 11.5z"/></svg>`,
   shield: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.8-3 8.8-7 10-4-1.2-7-5.2-7-10V6l7-3z"/><path d="M9.5 12.2l1.8 1.8 3.6-3.8"/></svg>`,
+  scale: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M8 21h8"/><path d="M4 7h16"/><path d="M7 7l-3 7a3 3 0 0 0 6 0L7 7z"/><path d="M17 7l-3 7a3 3 0 0 0 6 0l-3-7z"/></svg>`,
   pulse: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/></svg>`,
   lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>`,
   alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.6" fill="currentColor"/></svg>`,
@@ -370,11 +372,12 @@ export function createInfoRow(options: {
   onCopy?: (() => void) | undefined;
 }): HTMLElement {
   const row = options.onCopy
-    ? el("button", "tg-row tg-row--interactive")
+    ? (() => {
+        const btn = el("button", "tg-row tg-row--interactive");
+        btn.type = "button";
+        return btn;
+      })()
     : el("div", "tg-row");
-  if (options.onCopy) {
-    (row as HTMLButtonElement).type = "button";
-  }
 
   const main = el("div", "tg-row-main");
   main.appendChild(el("span", "tg-row-label", options.label));

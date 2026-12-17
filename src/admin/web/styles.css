@@ -823,6 +823,16 @@ textarea {
   color: var(--status-warn);
 }
 
+.tg-pill--destructive {
+  background: color-mix(in srgb, var(--destructive) 16%, transparent);
+  color: var(--destructive);
+}
+
+.tg-pill--ok {
+  background: color-mix(in srgb, var(--status-ok) 16%, transparent);
+  color: var(--status-ok);
+}
+
 .tg-pill--muted {
   background: color-mix(in srgb, var(--hint) 16%, transparent);
   color: var(--subtitle);
@@ -1809,4 +1819,71 @@ html:has(.tg-endpoint-dialog[open]) {
 .tg-endpoint-dialog[aria-modal="true"] {
   z-index: 100;
   background: rgb(0 0 0 / 34%);
+}
+
+/* ==========================================================================
+   Karma & Moderation
+   ========================================================================== */
+
+.tg-karma-model-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+
+.tg-karma-quick-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+.tg-karma-quick-btn {
+  height: 36px;
+  border: 0;
+  border-radius: 9px;
+  padding: 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--hint) 15%, transparent);
+  color: var(--text);
+  cursor: pointer;
+  transition:
+    opacity 120ms ease,
+    background-color 120ms ease;
+}
+
+.tg-karma-quick-btn:active:not(:disabled) {
+  opacity: 0.7;
+}
+
+.tg-karma-quick-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tg-karma-quick-btn--destructive {
+  background: color-mix(in srgb, var(--destructive) 14%, transparent);
+  color: var(--destructive);
+}
+
+.tg-karma-quick-btn--ok {
+  background: color-mix(in srgb, var(--status-ok) 15%, transparent);
+  color: var(--status-ok);
+}
+
+.tg-karma-event-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-karma-event-left .tg-pill {
+  margin-left: 0;
 }

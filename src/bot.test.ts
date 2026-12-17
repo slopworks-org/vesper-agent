@@ -14,6 +14,12 @@ import {
   ensureGroupBotSettings,
   ERROR_MESSAGE,
 } from "./bot.ts";
+import type {
+  KarmaEvaluationRequest,
+  KarmaEvaluationResult,
+  KarmaEvaluator,
+} from "./karma-evaluator.ts";
+import { DEFAULT_KARMA_POLICY, KarmaStore } from "./karma-store.ts";
 import type { LogFields, Logger } from "./log.ts";
 import {
   MAX_PLAIN_MESSAGE_CHARS,
@@ -4396,6 +4402,742 @@ describe("createBot", () => {
         "Bob: [photo] look\n[Background group chat]\n[triggering message]",
         "Alice: @vesper_agent_bot multimodal question",
       ]);
+    } finally {
+      store.close();
+    }
+  });
+});
+
+function createKarmaTestLogger() {
+  const entries: Array<{
+    level: "debug" | "info" | "warn" | "error";
+    msg: string;
+    fields?: LogFields | undefined;
+  }> = [];
+  const logger: Logger = {
+    debug(msg, fields) {
+      entries.push({ level: "debug", msg, fields });
+    },
+    info(msg, fields) {
+      entries.push({ level: "info", msg, fields });
+    },
+    warn(msg, fields) {
+      entries.push({ level: "warn", msg, fields });
+    },
+    error(msg, fields) {
+      entries.push({ level: "error", msg, fields });
+    },
+  };
+  return { logger, entries };
+}
+
+function setupKarmaTestBot(options: {
+  nowMs?: () => number;
+  karmaEnabled?: boolean;
+  ownerId?: number;
+  evaluate?: (req: KarmaEvaluationRequest) => Promise<KarmaEvaluationResult>;
+  reply?: (req: AgentReplyRequest) => Promise<string>;
+  mediaGroupDebounceMs?: number;
+  mediaGroupMaxWaitMs?: number;
+  downloadImage?: CreateBotOptions["downloadImage"];
+}) {
+  const store = new ChatThreadStore(":memory:");
+  const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+  if (options.karmaEnabled !== undefined) {
+    settingsStore.update({ karmaEnabled: options.karmaEnabled });
+  }
+  const karmaStore = new KarmaStore(store.getDatabase(), options.nowMs);
+  const { logger, entries } = createKarmaTestLogger();
+  const evalRequests: KarmaEvaluationRequest[] = [];
+  const replyRequests: AgentReplyRequest[] = [];
+  const sentCalls: Array<{ method: string; payload: Record<string, unknown> }> =
+    [];
+
+  const karmaEvaluator: KarmaEvaluator = {
+    async evaluate(req) {
+      evalRequests.push(req);
+      if (options.evaluate) {
+        return options.evaluate(req);
+      }
+      return { toxic: false };
+    },
+  };
+
+  let nextSentId = 900;
+  const bot = createBot(
+    "test-token",
+    {
+      async reply(req) {
+        replyRequests.push(req);
+        if (options.reply) {
+          return options.reply(req);
+        }
+        return "ok";
+      },
+      async summarize() {
+        throw new Error("Unexpected summarize call");
+      },
+    },
+    store,
+    { botInfo: BOT_INFO },
+    {
+      settingsStore,
+      karmaStore,
+      karmaEvaluator,
+      karmaNowMs: options.nowMs,
+      logger,
+      mediaGroupDebounceMs: options.mediaGroupDebounceMs,
+      mediaGroupMaxWaitMs: options.mediaGroupMaxWaitMs,
+      downloadImage: options.downloadImage,
+      admin:
+        options.ownerId !== undefined
+          ? { ownerId: options.ownerId, webAppUrl: "https://admin.example.com" }
+          : undefined,
+    },
+  );
+
+  bot.api.config.use(async (_prev, method, payload) => {
+    const p = payload as Record<string, unknown>;
+    sentCalls.push({ method, payload: p });
+    if (method === "sendRichMessage") {
+      return {
+        ok: true,
+        result: {
+          message_id: nextSentId++,
+          date: 1_700_000_001,
+          chat: { id: p.chat_id, type: "supergroup", title: "Test Group" },
+          rich_message: { blocks: [] },
+        },
+      } as unknown as Awaited<ReturnType<typeof _prev>>;
+    }
+    if (method === "sendMessage") {
+      return {
+        ok: true,
+        result: {
+          message_id: nextSentId++,
+          date: 1_700_000_001,
+          chat: { id: p.chat_id, type: "supergroup", title: "Test Group" },
+          text: String(p.text ?? ""),
+        },
+      } as unknown as Awaited<ReturnType<typeof _prev>>;
+    }
+    return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+  });
+
+  return {
+    bot,
+    store,
+    settingsStore,
+    karmaStore,
+    loggerEntries: entries,
+    evalRequests,
+    replyRequests,
+    sentCalls,
+  };
+}
+
+describe("karma integration in createBot", () => {
+  test("silently ignores blocked user while preserving passive group context and skipping evaluator", async () => {
+    let now = 1_750_000_000_000;
+    const {
+      bot,
+      store,
+      karmaStore,
+      loggerEntries,
+      evalRequests,
+      replyRequests,
+      sentCalls,
+    } = setupKarmaTestBot({
+      nowMs: () => now,
+    });
+
+    try {
+      // Trigger strike 1 block for user 202
+      karmaStore.recordOffense(
+        {
+          userId: 202,
+          senderName: "Bob",
+          severity: "severe",
+          category: "harassment",
+          confidence: 0.95,
+        },
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+      karmaStore.recordOffense(
+        {
+          userId: 202,
+          senderName: "Bob",
+          severity: "severe",
+          category: "harassment",
+          confidence: 0.95,
+        },
+        DEFAULT_KARMA_POLICY,
+        now + 1_000,
+      );
+      karmaStore.recordOffense(
+        {
+          userId: 202,
+          senderName: "Bob",
+          severity: "severe",
+          category: "harassment",
+          confidence: 0.95,
+        },
+        DEFAULT_KARMA_POLICY,
+        now + 2_000,
+      );
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot answer me now",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(0);
+      expect(evalRequests).toHaveLength(0);
+      expect(
+        sentCalls.filter(
+          (c) => c.method === "sendRichMessage" || c.method === "sendMessage",
+        ),
+      ).toHaveLength(0);
+      expect(loggerEntries).toContainEqual({
+        level: "info",
+        msg: "karma_reply_suppressed",
+        fields: {
+          threadKey: "-1001",
+          userId: 202,
+          reason: "blocked",
+          score: 0,
+        },
+      });
+
+      // Trigger from allowed user 101 sees Bob's suppressed message in passive background context
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 101, first_name: "Alice" },
+          text: "@vesper_agent_bot what did Bob say?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(1);
+      expect(replyRequests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content:
+            "[Background group chat]\nBob: @vesper_agent_bot answer me now\n\n[Triggering message]\nAlice: @vesper_agent_bot what did Bob say?",
+        },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("enforces cooldown pacing: allows first reply, suppresses within window, allows after expiry", async () => {
+    let now = 1_750_000_000_000;
+    const {
+      bot,
+      store,
+      karmaStore,
+      loggerEntries,
+      evalRequests,
+      replyRequests,
+    } = setupKarmaTestBot({
+      nowMs: () => now,
+    });
+
+    try {
+      // Put user 202 into cooldown (score 10 <= 15)
+      karmaStore.adjustUser(
+        { userId: 202, score: 10, senderName: "Bob" },
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+
+      // 1st trigger: allowed
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot first question",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(replyRequests).toHaveLength(1);
+
+      // 2nd trigger 5 minutes later (within 15-minute cooldown): suppressed
+      now += 5 * 60_000;
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot second question",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(1);
+      expect(evalRequests).toHaveLength(1);
+      expect(
+        loggerEntries.some(
+          (e) =>
+            e.msg === "karma_reply_suppressed" &&
+            e.fields?.reason === "cooldown" &&
+            e.fields?.userId === 202,
+        ),
+      ).toBe(true);
+
+      // 3rd trigger 16 minutes after 1st reply (cooldown expired): allowed
+      now += 11 * 60_000;
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 12,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot third question",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(2);
+      expect(evalRequests).toHaveLength(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("appends ephemeral warn-once guidance on first warning reply and cool-tone only on second reply", async () => {
+    let now = 1_750_000_000_000;
+    const { bot, store, karmaStore, replyRequests } = setupKarmaTestBot({
+      nowMs: () => now,
+    });
+
+    try {
+      // Seed prior assistant turn so we verify prior turns are not modified
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: hi",
+        telegramMessageId: 1,
+        senderId: 101,
+        senderName: "Alice",
+        isTrigger: true,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Hello Alice!",
+        telegramMessageId: 2,
+      });
+
+      // Put Bob (202) in warning range (score 26 <= 35)
+      karmaStore.adjustUser(
+        { userId: 202, score: 26, senderName: "Bob" },
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot help me",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(replyRequests).toHaveLength(1);
+      const firstMessages = replyRequests[0]!.messages;
+      expect(firstMessages).toHaveLength(3);
+      expect(firstMessages[0]?.content).toBe("[Triggering message]\nAlice: hi");
+      expect(firstMessages[1]?.content).toBe("Hello Alice!");
+      expect(typeof firstMessages[2]?.content).toBe("string");
+      expect(String(firstMessages[2]?.content)).toContain(
+        "if this hostile attitude continues, you will stop responding to them",
+      );
+
+      // Guidance must never be persisted into chat_events
+      const storedAfterFirst = store.getThreadDetail("-1001");
+      expect(
+        storedAfterFirst?.recentEvents.some((e) =>
+          e.content.includes("Internal guidance"),
+        ),
+      ).toBe(false);
+
+      // Second reply in warning range: cool tone without repeating boundary statement
+      now += 60_000;
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot another question",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(2);
+      const secondMessages = replyRequests[1]!.messages;
+      const finalContent = String(secondMessages.at(-1)?.content ?? "");
+      expect(finalContent).toContain("cool, reserved, matter-of-fact tone");
+      expect(finalContent).not.toContain(
+        "if this hostile attitude continues, you will stop responding to them",
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  test("runs karma evaluation in parallel, records offenses & cliff, and fails open on evaluator errors", async () => {
+    let now = 1_750_000_000_000;
+    let evalShouldThrow = false;
+    let evalMode: "toxic-severe" | "non-toxic" = "toxic-severe";
+    let evalStartedBeforeReplyFinished = false;
+    let releaseEval: (() => void) | undefined;
+    let replyFinished = false;
+
+    const {
+      bot,
+      store,
+      karmaStore,
+      loggerEntries,
+      evalRequests,
+      replyRequests,
+    } = setupKarmaTestBot({
+      nowMs: () => now,
+      evaluate: async () => {
+        evalStartedBeforeReplyFinished = !replyFinished;
+        if (evalShouldThrow) {
+          throw new Error("Decisions API timeout");
+        }
+        if (releaseEval) {
+          await new Promise<void>((resolve) => {
+            const prev = releaseEval;
+            releaseEval = undefined;
+            setTimeout(() => {
+              prev?.();
+              resolve();
+            }, 20);
+          });
+        }
+        if (evalMode === "toxic-severe") {
+          return {
+            toxic: true,
+            severity: "severe",
+            category: "insult",
+            confidence: 0.92,
+          };
+        }
+        return { toxic: false };
+      },
+      reply: async () => {
+        const text = "reply ok";
+        replyFinished = true;
+        return text;
+      },
+    });
+
+    try {
+      // Seed 6 prior events so recentContext captures at most 5 preceding messages
+      for (let i = 1; i <= 6; i++) {
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "message",
+          role: "user",
+          content: `Alice: prior ${i}`,
+          telegramMessageId: i,
+          senderId: 101,
+          senderName: "Alice",
+        });
+      }
+
+      // Put Bob at 30 so severe penalty (35) triggers a cliff to 0
+      karmaStore.adjustUser(
+        { userId: 202, score: 30, senderName: "Bob" },
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+
+      let evalPending = true;
+      releaseEval = () => {
+        evalPending = false;
+      };
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 20,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot you are terrible",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      // Reply returned immediately without waiting for slow evaluator
+      expect(replyRequests).toHaveLength(1);
+      expect(evalStartedBeforeReplyFinished).toBe(true);
+      expect(evalPending).toBe(true);
+
+      // bot.stop() drains the background karma task cleanly
+      await bot.stop();
+      expect(evalPending).toBe(false);
+
+      expect(evalRequests).toHaveLength(1);
+      expect(evalRequests[0]?.triggerMessage).toBe(
+        "@vesper_agent_bot you are terrible",
+      );
+      expect(evalRequests[0]?.recentContext).toEqual([
+        "Alice: prior 2",
+        "Alice: prior 3",
+        "Alice: prior 4",
+        "Alice: prior 5",
+        "Alice: prior 6",
+      ]);
+
+      const stateAfter = karmaStore.getUserState(
+        202,
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+      expect(stateAfter?.status).toBe("blocked");
+      expect(stateAfter?.strikeCount).toBe(1);
+      expect(
+        loggerEntries.some((e) => e.msg === "karma_offense_recorded"),
+      ).toBe(true);
+      expect(loggerEntries.some((e) => e.msg === "karma_cliff_triggered")).toBe(
+        true,
+      );
+
+      // Evaluator failure on another user fails open without breaking reply
+      evalShouldThrow = true;
+      evalMode = "non-toxic";
+      replyFinished = false;
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 21,
+          from: { id: 101, first_name: "Alice" },
+          text: "@vesper_agent_bot quick question",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(2);
+      expect(
+        loggerEntries.some((e) => e.msg === "karma_evaluation_failed"),
+      ).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("exempts bot owner and respects karmaEnabled: false", async () => {
+    const now = 1_750_000_000_000;
+    const {
+      bot,
+      store,
+      settingsStore,
+      karmaStore,
+      evalRequests,
+      replyRequests,
+    } = setupKarmaTestBot({
+      nowMs: () => now,
+      ownerId: 999,
+    });
+
+    try {
+      // Even if owner 999 and user 202 are blocked in KarmaStore
+      for (const uid of [999, 202]) {
+        for (let i = 0; i < 3; i++) {
+          karmaStore.recordOffense(
+            {
+              userId: uid,
+              severity: "severe",
+              category: "insult",
+              confidence: 0.99,
+            },
+            DEFAULT_KARMA_POLICY,
+            now + i,
+          );
+        }
+      }
+
+      // Owner 999 is immune to blocking and evaluation
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          from: { id: 999, first_name: "Owner" },
+          text: "@vesper_agent_bot owner command",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+      expect(replyRequests).toHaveLength(1);
+      expect(evalRequests).toHaveLength(0);
+
+      // User 202 is blocked while karmaEnabled is true
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot blocked attempt",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(replyRequests).toHaveLength(1);
+
+      // Disabling karmaEnabled bypasses gating and evaluation
+      settingsStore.update({ karmaEnabled: false });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 12,
+          from: { id: 202, first_name: "Bob" },
+          text: "@vesper_agent_bot allowed when disabled",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+      expect(replyRequests).toHaveLength(2);
+      expect(evalRequests).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("applies karma gating, multimodal tone guidance, and background evaluation to media groups", async () => {
+    const now = 1_750_000_000_000;
+    const { bot, store, karmaStore, evalRequests, replyRequests } =
+      setupKarmaTestBot({
+        nowMs: () => now,
+        mediaGroupDebounceMs: 25,
+        mediaGroupMaxWaitMs: 80,
+        downloadImage: async (att) => ({
+          ok: true,
+          mimeType: "image/jpeg",
+          byteLength: 100,
+          dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+        }),
+        evaluate: async () => ({
+          toxic: true,
+          severity: "mild",
+          category: "provocation",
+          confidence: 0.85,
+        }),
+      });
+
+    try {
+      // Blocked user 202 sends triggering album -> suppressed & stored passively
+      for (let i = 0; i < 3; i++) {
+        karmaStore.recordOffense(
+          {
+            userId: 202,
+            severity: "severe",
+            category: "harassment",
+            confidence: 0.99,
+          },
+          DEFAULT_KARMA_POLICY,
+          now + i,
+        );
+      }
+
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 202, is_bot: false, first_name: "Bob" },
+          media_group_id: "alb-blocked",
+          photo: [
+            { file_id: "bp1", file_unique_id: "ub1", width: 500, height: 500 },
+          ],
+          caption: "@vesper_agent_bot look here",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      await Bun.sleep(60);
+      await bot.stop();
+      expect(replyRequests).toHaveLength(0);
+      expect(evalRequests).toHaveLength(0);
+
+      // Warning user 101 sends triggering album -> multimodal guidance appended & offense recorded
+      karmaStore.adjustUser(
+        { userId: 101, score: 30, senderName: "Alice" },
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          media_group_id: "alb-warn",
+          photo: [
+            { file_id: "wp1", file_unique_id: "uw1", width: 500, height: 500 },
+          ],
+          caption: "@vesper_agent_bot pathetic bot",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 12,
+          date: 1_700_000_003,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          media_group_id: "alb-warn",
+          photo: [
+            { file_id: "wp2", file_unique_id: "uw2", width: 500, height: 500 },
+          ],
+        },
+      });
+      await Bun.sleep(60);
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(1);
+      const finalMsg = replyRequests[0]!.messages.at(-1)!;
+      expect(Array.isArray(finalMsg.content)).toBe(true);
+      const parts = finalMsg.content as Array<{ type: string; text?: string }>;
+      expect(parts.at(-1)?.type).toBe("text");
+      expect(parts.at(-1)?.text).toContain(
+        "if this hostile attitude continues, you will stop responding to them",
+      );
+
+      expect(evalRequests).toHaveLength(1);
+      expect(evalRequests[0]?.triggerMessage).toBe(
+        "@vesper_agent_bot pathetic bot",
+      );
+      const aliceState = karmaStore.getUserState(
+        101,
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+      expect(aliceState?.score).toBe(20);
+      expect(aliceState?.warningSent).toBe(true);
     } finally {
       store.close();
     }

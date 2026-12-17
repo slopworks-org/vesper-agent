@@ -1,6 +1,11 @@
 import type { AgentReasoningEffort } from "../agent.ts";
 import type { CompactThreadResult } from "../compaction.ts";
 import type {
+  KarmaEventRecord,
+  KarmaSummary,
+  KarmaUserState,
+} from "../karma-store.ts";
+import type {
   KnownUserSummary,
   StoreStats,
   ThreadDetail,
@@ -45,6 +50,19 @@ export interface AdminStateResponse {
   coreInstructions: string;
   threads: AdminThreadSummary[];
   knownUsers: KnownUserSummary[];
+  karmaSummary: KarmaSummary;
+}
+
+export interface AdminKarmaListResponse {
+  summary: KarmaSummary;
+  users: KarmaUserState[];
+}
+
+export interface AdminKarmaUserDetailResponse {
+  user: KarmaUserState;
+  tracked: boolean;
+  events: KarmaEventRecord[];
+  summary: KarmaSummary;
 }
 
 export interface AdminSettingsResponse {

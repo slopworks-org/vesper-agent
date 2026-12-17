@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  DEMO_OPENROUTER_DECISION_MODELS,
   DEMO_OPENROUTER_ENDPOINTS,
   DEMO_OPENROUTER_MODELS,
   DEMO_PRIMARY_THREAD_KEY,
@@ -7,6 +8,8 @@ import {
   startDemoAdminServer,
 } from "./demo.ts";
 import type {
+  AdminKarmaListResponse,
+  AdminKarmaUserDetailResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
 } from "./types.ts";
@@ -58,6 +61,12 @@ describe("startDemoAdminServer", () => {
         allowedUserIds: number[];
       };
       overriddenKeys: string[];
+      karmaSummary: {
+        trackedCount: number;
+        warningCount: number;
+        cooldownCount: number;
+        blockedCount: number;
+      };
     };
     expect(state.threads.length).toBe(4);
     expect(
@@ -73,6 +82,47 @@ describe("startDemoAdminServer", () => {
     ).toBe(true);
     expect(state.overriddenKeys).toContain("allowedUserIds");
     expect(state.overriddenKeys.length).toBeGreaterThan(0);
+    expect(state.karmaSummary).toEqual({
+      trackedCount: 4,
+      warningCount: 1,
+      cooldownCount: 1,
+      blockedCount: 1,
+    });
+
+    const karmaListRes = await fetch(`${baseUrl}/api/karma`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(karmaListRes.status).toBe(200);
+    const karmaList = (await karmaListRes.json()) as AdminKarmaListResponse;
+    expect(karmaList.summary).toEqual(state.karmaSummary);
+    expect(karmaList.users.map((u) => u.status)).toEqual([
+      "blocked",
+      "cooldown",
+      "warning",
+      "normal",
+    ]);
+
+    const blockedUser = karmaList.users[0]!;
+    const karmaDetailRes = await fetch(
+      `${baseUrl}/api/karma/users/${blockedUser.userId}`,
+      { headers: { Authorization: `tma ${demoInitData}` } },
+    );
+    expect(karmaDetailRes.status).toBe(200);
+    const karmaDetail =
+      (await karmaDetailRes.json()) as AdminKarmaUserDetailResponse;
+    expect(karmaDetail.tracked).toBe(true);
+    expect(karmaDetail.events.some((e) => e.kind === "cliff")).toBe(true);
+
+    const decisionModelsRes = await fetch(`${baseUrl}/api/karma/models`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(decisionModelsRes.status).toBe(200);
+    const decisionModelsBody =
+      (await decisionModelsRes.json()) as AdminModelsResponse;
+    expect(decisionModelsBody.available).toBe(true);
+    expect(decisionModelsBody.models).toEqual([
+      ...DEMO_OPENROUTER_DECISION_MODELS,
+    ]);
 
     const detailRes = await fetch(
       `${baseUrl}/api/threads/${encodeURIComponent(DEMO_PRIMARY_THREAD_KEY)}`,
@@ -152,11 +202,37 @@ describe("startDemoAdminServer", () => {
         allowedUserIds: number[];
       };
       overriddenKeys: string[];
+      karmaSummary: {
+        trackedCount: number;
+        warningCount: number;
+        cooldownCount: number;
+        blockedCount: number;
+      };
     };
     expect(state.threads).toEqual([]);
     expect(state.knownUsers).toEqual([]);
     expect(state.settings.allowedChatIds).toEqual([]);
     expect(state.settings.allowedUserIds).toEqual([]);
     expect(state.overriddenKeys).toEqual([]);
+    expect(state.karmaSummary).toEqual({
+      trackedCount: 0,
+      warningCount: 0,
+      cooldownCount: 0,
+      blockedCount: 0,
+    });
+
+    const emptyKarmaRes = await fetch(`${baseUrl}/api/karma`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(emptyKarmaRes.status).toBe(200);
+    expect(await emptyKarmaRes.json()).toEqual({
+      summary: {
+        trackedCount: 0,
+        warningCount: 0,
+        cooldownCount: 0,
+        blockedCount: 0,
+      },
+      users: [],
+    });
   });
 });

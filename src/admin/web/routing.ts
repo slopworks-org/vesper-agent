@@ -1,14 +1,29 @@
 import type { ProviderTarget, Route } from "./state.ts";
 
 const NESTED_SCREENS = new Set<
-  Exclude<Route["name"], "home" | "thread-detail" | "provider">
->(["model", "prompt", "access", "context", "media", "threads", "diagnostics"]);
+  Exclude<Route["name"], "home" | "thread-detail" | "provider" | "karma-user">
+>([
+  "model",
+  "prompt",
+  "access",
+  "context",
+  "media",
+  "threads",
+  "karma",
+  "diagnostics",
+]);
 
 function isNestedScreen(
   screen: string,
-): screen is Exclude<Route["name"], "home" | "thread-detail" | "provider"> {
+): screen is Exclude<
+  Route["name"],
+  "home" | "thread-detail" | "provider" | "karma-user"
+> {
   return NESTED_SCREENS.has(
-    screen as Exclude<Route["name"], "home" | "thread-detail" | "provider">,
+    screen as Exclude<
+      Route["name"],
+      "home" | "thread-detail" | "provider" | "karma-user"
+    >,
   );
 }
 
@@ -49,6 +64,15 @@ export function parseRouteFromSearch(
       return { name: "thread-detail", threadKey };
     }
   }
+  if (screen === "karma-user") {
+    const rawUserId = params.get("userId");
+    if (rawUserId && /^\d+$/.test(rawUserId)) {
+      const userId = Number(rawUserId);
+      if (Number.isSafeInteger(userId) && userId > 0) {
+        return { name: "karma-user", userId };
+      }
+    }
+  }
   return { name: "home" };
 }
 
@@ -65,6 +89,9 @@ export function buildNavStackForRoute(route: Route): Route[] {
   if (route.name === "provider") {
     return [{ name: "home" }, { name: "model" }, route];
   }
+  if (route.name === "karma-user") {
+    return [{ name: "home" }, { name: "karma" }, route];
+  }
   return [{ name: "home" }, route];
 }
 
@@ -80,22 +107,31 @@ export function buildRouteUrl(
     params.delete("screen");
     params.delete("thread");
     params.delete("target");
+    params.delete("userId");
   } else if (route.name === "thread-detail") {
     params.set("screen", "thread-detail");
     params.set("thread", route.threadKey);
     params.delete("target");
+    params.delete("userId");
   } else if (route.name === "provider") {
     params.set("screen", "provider");
     params.delete("thread");
+    params.delete("userId");
     if (route.target === "compaction") {
       params.set("target", "compaction");
     } else {
       params.delete("target");
     }
+  } else if (route.name === "karma-user") {
+    params.set("screen", "karma-user");
+    params.set("userId", String(route.userId));
+    params.delete("thread");
+    params.delete("target");
   } else {
     params.set("screen", route.name);
     params.delete("thread");
     params.delete("target");
+    params.delete("userId");
   }
   const query = params.toString();
   return `${locationLike.pathname}${query ? `?${query}` : ""}${locationLike.hash}`;
@@ -113,6 +149,9 @@ export function routesEqual(a: Route, b: Route): boolean {
   }
   if (a.name === "provider" && b.name === "provider") {
     return a.target === b.target;
+  }
+  if (a.name === "karma-user" && b.name === "karma-user") {
+    return a.userId === b.userId;
   }
   return true;
 }

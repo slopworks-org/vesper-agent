@@ -288,6 +288,20 @@ function makeSettings(
     maxPhotoDimension: 1_536,
     mediaGroupDebounceMs: 650,
     mediaGroupMaxWaitMs: 2_500,
+    karmaEnabled: true,
+    karmaModel: "google/gemini-decision-2",
+    karmaWarningThreshold: 35,
+    karmaCooldownThreshold: 15,
+    karmaCooldownMinutes: 15,
+    karmaRecoveryPerDay: 2,
+    karmaRecoveryPauseHours: 24,
+    karmaPenaltyMild: 10,
+    karmaPenaltyModerate: 18,
+    karmaPenaltySevere: 35,
+    karmaFirstBlockDays: 7,
+    karmaSecondBlockDays: 30,
+    karmaProbationScore: 40,
+    karmaConfidenceThreshold: 75,
     ...overrides,
   };
 }
@@ -348,6 +362,23 @@ function createHarness(options?: {
       modelCatalog: [],
       modelCatalogStatus: "idle",
       modelEndpointsByModel: endpointsMap,
+      karmaSummary: {
+        trackedCount: 0,
+        warningCount: 0,
+        cooldownCount: 0,
+        blockedCount: 0,
+      },
+      karmaUsers: [],
+      karmaUsersLoaded: false,
+      karmaUsersLoading: false,
+      karmaUsersError: null,
+      decisionModels: [],
+      decisionModelsAvailable: false,
+      decisionModelsLoading: false,
+      karmaUserDetails: {},
+      karmaUserDetailLoading: null,
+      karmaUserDetailError: null,
+      karmaUserBusy: false,
     },
     errors: {},
     navigate: () => {},
@@ -381,6 +412,11 @@ function createHarness(options?: {
     loadModelEndpoints: async (model, opts) => {
       loadCalls.push({ model, force: opts?.force });
     },
+    loadKarmaUsers: async () => {},
+    loadDecisionModels: async () => {},
+    loadKarmaUserDetail: async () => {},
+    adjustKarmaUser: async () => true,
+    resetKarmaUser: async () => true,
   };
 
   root = renderProviderScreen(ctx, target) as unknown as MockElement;

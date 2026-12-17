@@ -27,6 +27,7 @@ export interface AutosaveSnapshot {
 export interface AutosaveControllerOptions {
   getData: () => AppData | null;
   getValidModelIds?: (() => ReadonlySet<string> | null) | undefined;
+  getValidDecisionModelIds?: (() => ReadonlySet<string> | null) | undefined;
   savePatch: (
     patch: Partial<RuntimeSettings>,
   ) => Promise<AdminSettingsResponse>;
@@ -98,10 +99,23 @@ export function createAutosaveController(
     return null;
   };
 
+  const getValidDecisionModelIds = (
+    data: AppData,
+  ): ReadonlySet<string> | null => {
+    if (options.getValidDecisionModelIds) {
+      return options.getValidDecisionModelIds();
+    }
+    if (data.decisionModelsAvailable && data.decisionModels.length > 0) {
+      return new Set(data.decisionModels.map((model) => model.id));
+    }
+    return null;
+  };
+
   const getMergedErrors = (data: AppData): Record<string, string> => ({
     ...options.getServerErrors(),
     ...validateDraftSettings(data.draft, {
       validModelIds: getValidModelIds(data),
+      validDecisionModelIds: getValidDecisionModelIds(data),
       saved: data.saved,
     }),
   });

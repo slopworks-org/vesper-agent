@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
+import { DEFAULT_KARMA_POLICY, KarmaStore } from "../karma-store.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import { signInitData } from "./auth.test.ts";
 import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
 import type { OpenRouterModelsLoader } from "./openrouter-models.ts";
-import { type AdminServerHandle, createAdminServer } from "./server.ts";
+import {
+  type AdminServerHandle,
+  createAdminServer,
+  type OpenRouterModelCatalog,
+} from "./server.ts";
 import {
   resolveThreadStoreBudgets,
   RuntimeSettingsStore,
@@ -13,6 +18,8 @@ import {
 import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
+  AdminKarmaListResponse,
+  AdminKarmaUserDetailResponse,
   AdminModelEndpointInfo,
   AdminModelEndpointsResponse,
   AdminModelInfo,
@@ -100,6 +107,21 @@ const DEFAULT_TEST_ENDPOINTS: Record<string, AdminModelEndpointInfo[]> = {
   ],
 };
 
+const DEFAULT_TEST_DECISION_MODELS: AdminModelInfo[] = [
+  {
+    id: "google/gemini-decision-2",
+    name: "Google: Gemini Decision 2",
+    contextLength: 128_000,
+    supportsImages: false,
+  },
+  {
+    id: "typesafe/jev-1.16",
+    name: "TypeSafe: JEV 1.16",
+    contextLength: 64_000,
+    supportsImages: false,
+  },
+];
+
 let activeServer: AdminServerHandle | undefined;
 let activeStore: ChatThreadStore | undefined;
 
@@ -118,6 +140,8 @@ async function startTestAdminServer(options?: {
   openRouterModelsCacheTtlMs?: number;
   loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader;
   openRouterEndpointsCacheTtlMs?: number;
+  decisionModelCatalog?: OpenRouterModelCatalog;
+  nowMs?: () => number;
 }) {
   let settingsStore: RuntimeSettingsStore | undefined;
   const store = new ChatThreadStore(":memory:", {
@@ -132,6 +156,7 @@ async function startTestAdminServer(options?: {
   settingsStore = new RuntimeSettingsStore(store.getDatabase(), {
     maxContextChars: options?.maxContextChars ?? 120_000,
   });
+  const karmaStore = new KarmaStore(store.getDatabase(), options?.nowMs);
 
   const agent: Agent = {
     async reply() {
@@ -152,6 +177,17 @@ async function startTestAdminServer(options?: {
     databasePath: ":memory:",
     store,
     settingsStore,
+    karmaStore,
+    decisionModelCatalog: options?.decisionModelCatalog ?? {
+      async getCatalog() {
+        return {
+          models: [...DEFAULT_TEST_DECISION_MODELS],
+          idSet: new Set(DEFAULT_TEST_DECISION_MODELS.map((m) => m.id)),
+          available: true,
+          cachedAt: NOW_SEC * 1000,
+        };
+      },
+    },
     agent,
     withThreadLock: createThreadLockRunner(),
     getBotInfo: () => ({
@@ -175,6 +211,7 @@ async function startTestAdminServer(options?: {
       };
     },
     nowSec: () => NOW_SEC,
+    nowMs: options?.nowMs,
     loadOpenRouterModels:
       options?.loadOpenRouterModels ?? (async () => [...DEFAULT_TEST_MODELS]),
     openRouterModelsCacheTtlMs: options?.openRouterModelsCacheTtlMs,
@@ -205,6 +242,7 @@ async function startTestAdminServer(options?: {
     handle,
     store,
     settingsStore,
+    karmaStore,
     ownerAuth,
     otherUserAuth,
     getReapplyCalls: () => reapplyCalls,
@@ -788,5 +826,287 @@ describe("createAdminServer", () => {
     expect(goodCompactionProvider.status).toBe(200);
     expect(settingsStore.get().compactionProvider).toBe("google-ai-studio");
     expect(settingsStore.get().compactionProviderAllowFallbacks).toBe(true);
+  });
+
+  test("serves karma summary in /api/state, lists users, fetches detail with fallback name, and handles adjust/reset validation", async () => {
+    const fixedNow = NOW_SEC * 1000;
+    const { handle, store, karmaStore, ownerAuth } = await startTestAdminServer(
+      {
+        nowMs: () => fixedNow,
+      },
+    );
+
+    // Untracked known user in thread_store
+    store.appendEvent({
+      threadKey: "-1001",
+      kind: "message",
+      role: "user",
+      content: "Alice: Hi",
+      telegramMessageId: 1,
+      senderId: 101_001,
+      senderName: "Alice",
+      createdAt: fixedNow - 60_000,
+    });
+
+    // Tracked user in warning state
+    karmaStore.adjustUser(
+      { userId: 202_002, score: 25, senderName: "Bob", note: "seed warning" },
+      DEFAULT_KARMA_POLICY,
+      fixedNow - 10_000,
+    );
+
+    // Blocked user
+    for (let i = 0; i < 3; i++) {
+      karmaStore.recordOffense(
+        {
+          userId: 303_003,
+          senderName: "Mallory",
+          severity: "severe",
+          category: "harassment",
+          confidence: 0.95,
+          excerpt: "abusive text",
+        },
+        DEFAULT_KARMA_POLICY,
+        fixedNow - (3 - i) * 1_000,
+      );
+    }
+
+    const stateRes = await fetch(`${handle.url}/api/state`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as AdminStateResponse;
+    expect(state.karmaSummary).toEqual({
+      trackedCount: 2,
+      warningCount: 1,
+      cooldownCount: 0,
+      blockedCount: 1,
+    });
+
+    // GET /api/karma
+    const listRes = await fetch(`${handle.url}/api/karma`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as AdminKarmaListResponse;
+    expect(listBody.summary).toEqual(state.karmaSummary);
+    expect(listBody.users.map((u) => u.userId)).toEqual([303_003, 202_002]);
+
+    // Invalid userId checks
+    for (const badId of ["0", "-5", "abc", "1.5"]) {
+      const badRes = await fetch(`${handle.url}/api/karma/users/${badId}`, {
+        headers: { Authorization: ownerAuth },
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Untracked known user gets fallbackSenderName
+    const untrackedRes = await fetch(`${handle.url}/api/karma/users/101001`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(untrackedRes.status).toBe(200);
+    const untrackedBody =
+      (await untrackedRes.json()) as AdminKarmaUserDetailResponse;
+    expect(untrackedBody.tracked).toBe(false);
+    expect(untrackedBody.user.userId).toBe(101_001);
+    expect(untrackedBody.user.senderName).toBe("Alice");
+    expect(untrackedBody.user.score).toBe(100);
+    expect(untrackedBody.events).toEqual([]);
+
+    // POST /adjust validation errors
+    const invalidAdjustPayloads: unknown[] = [
+      {},
+      { unblock: false },
+      { delta: 5, score: 50 },
+      { score: -1 },
+      { score: 101 },
+      { delta: 101 },
+      { delta: -101 },
+      { unblock: "yes" },
+      { score: 50, note: "x".repeat(201) },
+    ];
+    for (const payload of invalidAdjustPayloads) {
+      const badAdj = await fetch(
+        `${handle.url}/api/karma/users/202002/adjust`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: ownerAuth,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        },
+      );
+      expect(badAdj.status).toBe(400);
+    }
+
+    // Adjust by delta (+20 -> 45, normal)
+    const deltaRes = await fetch(
+      `${handle.url}/api/karma/users/202002/adjust`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ delta: 20, note: "good behavior" }),
+      },
+    );
+    expect(deltaRes.status).toBe(200);
+    const deltaBody = (await deltaRes.json()) as AdminKarmaUserDetailResponse;
+    expect(deltaBody.tracked).toBe(true);
+    expect(deltaBody.user.score).toBe(45);
+    expect(deltaBody.user.status).toBe("normal");
+    expect(deltaBody.summary.warningCount).toBe(0);
+
+    // Adjust by explicit score (10 -> cooldown)
+    const scoreRes = await fetch(
+      `${handle.url}/api/karma/users/202002/adjust`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ score: 10, note: "manual penalty" }),
+      },
+    );
+    expect(scoreRes.status).toBe(200);
+    const scoreBody = (await scoreRes.json()) as AdminKarmaUserDetailResponse;
+    expect(scoreBody.user.score).toBe(10);
+    expect(scoreBody.user.status).toBe("cooldown");
+
+    // Unblock blocked user 303003 -> probationScore (40)
+    const unblockRes = await fetch(
+      `${handle.url}/api/karma/users/303003/adjust`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ unblock: true, note: "appeal accepted" }),
+      },
+    );
+    expect(unblockRes.status).toBe(200);
+    const unblockBody =
+      (await unblockRes.json()) as AdminKarmaUserDetailResponse;
+    expect(unblockBody.user.status).toBe("normal");
+    expect(unblockBody.user.score).toBe(DEFAULT_KARMA_POLICY.probationScore);
+    expect(unblockBody.summary.blockedCount).toBe(0);
+
+    // Reset user (supports empty body and note body, rejects >200 char note)
+    const badResetRes = await fetch(
+      `${handle.url}/api/karma/users/202002/reset`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ note: "n".repeat(201) }),
+      },
+    );
+    expect(badResetRes.status).toBe(400);
+
+    const emptyResetRes = await fetch(
+      `${handle.url}/api/karma/users/202002/reset`,
+      {
+        method: "POST",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(emptyResetRes.status).toBe(200);
+    const emptyResetBody =
+      (await emptyResetRes.json()) as AdminKarmaUserDetailResponse;
+    expect(emptyResetBody.user.score).toBe(100);
+    expect(emptyResetBody.user.strikeCount).toBe(0);
+    expect(emptyResetBody.events[0]?.kind).toBe("admin_reset");
+  });
+
+  test("serves GET /api/karma/models with refresh flag and validates karmaModel on PATCH /api/settings", async () => {
+    const refreshCalls: boolean[] = [];
+    let catalogAvailable = true;
+    const { handle, settingsStore, ownerAuth } = await startTestAdminServer({
+      decisionModelCatalog: {
+        async getCatalog(opts) {
+          refreshCalls.push(Boolean(opts?.forceRefresh));
+          if (!catalogAvailable) {
+            return {
+              models: [],
+              idSet: new Set<string>(),
+              available: false,
+              cachedAt: null,
+            };
+          }
+          return {
+            models: [...DEFAULT_TEST_DECISION_MODELS],
+            idSet: new Set(DEFAULT_TEST_DECISION_MODELS.map((m) => m.id)),
+            available: true,
+            cachedAt: NOW_SEC * 1000,
+          };
+        },
+      },
+    });
+
+    const modelsRes = await fetch(`${handle.url}/api/karma/models`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(modelsRes.status).toBe(200);
+    const modelsBody = (await modelsRes.json()) as AdminModelsResponse;
+    expect(modelsBody.available).toBe(true);
+    expect(modelsBody.models).toEqual(DEFAULT_TEST_DECISION_MODELS);
+
+    const refreshRes = await fetch(`${handle.url}/api/karma/models?refresh=1`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(refreshRes.status).toBe(200);
+    expect(refreshCalls).toEqual([false, true]);
+
+    // Rejects unknown karmaModel when decision catalog is available
+    const initialKarmaModel = settingsStore.get().karmaModel;
+    const badKarmaModelRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ karmaModel: "unknown/decision-model" }),
+    });
+    expect(badKarmaModelRes.status).toBe(400);
+    const badKarmaBody = (await badKarmaModelRes.json()) as {
+      code?: string;
+      fieldErrors?: Record<string, string>;
+    };
+    expect(badKarmaBody.code).toBe("validation_error");
+    expect(badKarmaBody.fieldErrors?.karmaModel).toBe(
+      "Unknown OpenRouter model ID.",
+    );
+    expect(settingsStore.get().karmaModel).toBe(initialKarmaModel);
+
+    // Accepts known karmaModel
+    const goodKarmaModelRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ karmaModel: "typesafe/jev-1.16" }),
+    });
+    expect(goodKarmaModelRes.status).toBe(200);
+    expect(settingsStore.get().karmaModel).toBe("typesafe/jev-1.16");
+
+    // Falls back to syntax validation when decision catalog is unavailable
+    catalogAvailable = false;
+    const fallbackRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ karmaModel: "custom/fallback-decision" }),
+    });
+    expect(fallbackRes.status).toBe(200);
+    expect(settingsStore.get().karmaModel).toBe("custom/fallback-decision");
   });
 });

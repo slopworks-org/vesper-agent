@@ -79,6 +79,23 @@ function createTestHarness(options?: {
     modelCatalog: options?.modelCatalog ?? [],
     modelCatalogStatus: options?.modelCatalogStatus ?? "idle",
     modelEndpointsByModel: new Map(),
+    karmaSummary: {
+      trackedCount: 0,
+      warningCount: 0,
+      cooldownCount: 0,
+      blockedCount: 0,
+    },
+    karmaUsers: [],
+    karmaUsersLoaded: false,
+    karmaUsersLoading: false,
+    karmaUsersError: null,
+    decisionModels: [],
+    decisionModelsAvailable: false,
+    decisionModelsLoading: false,
+    karmaUserDetails: {},
+    karmaUserDetailLoading: null,
+    karmaUserDetailError: null,
+    karmaUserBusy: false,
   };
 
   let serverErrors: Record<string, string> = {};
