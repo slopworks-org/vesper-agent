@@ -89,6 +89,27 @@ export interface AdminModelsResponse {
   cachedAt: number | null;
 }
 
+export interface AdminModelEndpointInfo {
+  tag: string;
+  providerName: string;
+  quantization: string | null;
+  serviceTier: string | null;
+  contextLength: number | null;
+  promptPricePerMillion: number | null;
+  completionPricePerMillion: number | null;
+  latencyMsP50: number | null;
+  throughputTpsP50: number | null;
+  uptimePercent: number | null;
+  status: number | null;
+}
+
+export interface AdminModelEndpointsResponse {
+  model: string;
+  endpoints: AdminModelEndpointInfo[];
+  available: boolean;
+  cachedAt: number | null;
+}
+
 export interface AdminErrorResponse {
   error: string;
   code?: string | undefined;

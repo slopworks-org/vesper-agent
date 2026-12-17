@@ -3,6 +3,7 @@ import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
+  AdminModelEndpointsResponse,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
   AdminSettingsResponse,
@@ -88,6 +89,19 @@ export const adminApi = {
 
   listModels(): Promise<AdminModelsResponse> {
     return requestJson<AdminModelsResponse>("./api/models");
+  },
+
+  listModelEndpoints(
+    model: string,
+    options?: { refresh?: boolean | undefined },
+  ): Promise<AdminModelEndpointsResponse> {
+    const params = new URLSearchParams({ model });
+    if (options?.refresh) {
+      params.set("refresh", "1");
+    }
+    return requestJson<AdminModelEndpointsResponse>(
+      `./api/models/endpoints?${params.toString()}`,
+    );
   },
 
   updateSettings(

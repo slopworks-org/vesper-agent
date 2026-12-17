@@ -18,7 +18,9 @@ describe("parseRouteFromSearch", () => {
   });
 
   test("parses every valid nested screen", () => {
-    const screens: Array<Exclude<Route["name"], "home" | "thread-detail">> = [
+    const screens: Array<
+      Exclude<Route["name"], "home" | "thread-detail" | "provider">
+    > = [
       "model",
       "prompt",
       "access",
@@ -32,6 +34,25 @@ describe("parseRouteFromSearch", () => {
         name: screen,
       });
     }
+  });
+
+  test("parses provider screen for primary and compaction targets", () => {
+    expect(parseRouteFromSearch("?screen=provider")).toEqual({
+      name: "provider",
+      target: "primary",
+    });
+    expect(parseRouteFromSearch("?screen=provider&target=primary")).toEqual({
+      name: "provider",
+      target: "primary",
+    });
+    expect(parseRouteFromSearch("?screen=provider&target=compaction")).toEqual({
+      name: "provider",
+      target: "compaction",
+    });
+    expect(parseRouteFromSearch("?screen=provider&target=unknown")).toEqual({
+      name: "provider",
+      target: "primary",
+    });
   });
 
   test("parses thread-detail with explicit, encoded, and fallback thread keys", () => {
@@ -94,6 +115,22 @@ describe("buildNavStackForRoute", () => {
       { name: "home" },
       { name: "threads" },
       { name: "thread-detail", threadKey: "chat:-100123:topic:4" },
+    ]);
+
+    expect(
+      buildNavStackForRoute({ name: "provider", target: "primary" }),
+    ).toEqual([
+      { name: "home" },
+      { name: "model" },
+      { name: "provider", target: "primary" },
+    ]);
+
+    expect(
+      buildNavStackForRoute({ name: "provider", target: "compaction" }),
+    ).toEqual([
+      { name: "home" },
+      { name: "model" },
+      { name: "provider", target: "compaction" },
     ]);
   });
 });
@@ -165,10 +202,37 @@ describe("buildRouteUrl", () => {
       ),
     ).toBe(`/${hash}`);
   });
+
+  test("builds and cleans provider target query params", () => {
+    expect(
+      buildRouteUrl(
+        { pathname: "/", search: "?theme=dark", hash },
+        { name: "provider", target: "primary" },
+      ),
+    ).toBe(`/?theme=dark&screen=provider${hash}`);
+
+    expect(
+      buildRouteUrl(
+        { pathname: "/", search: "?theme=dark", hash },
+        { name: "provider", target: "compaction" },
+      ),
+    ).toBe(`/?theme=dark&screen=provider&target=compaction${hash}`);
+
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?theme=dark&screen=provider&target=compaction",
+          hash,
+        },
+        { name: "model" },
+      ),
+    ).toBe(`/?theme=dark&screen=model${hash}`);
+  });
 });
 
 describe("routesEqual", () => {
-  test("compares standard and thread-detail routes accurately", () => {
+  test("compares standard, thread-detail, and provider routes accurately", () => {
     expect(routesEqual({ name: "home" }, { name: "home" })).toBe(true);
     expect(routesEqual({ name: "home" }, { name: "threads" })).toBe(false);
     expect(
@@ -187,6 +251,18 @@ describe("routesEqual", () => {
       routesEqual(
         { name: "thread-detail", threadKey: "abc" },
         { name: "threads" },
+      ),
+    ).toBe(false);
+    expect(
+      routesEqual(
+        { name: "provider", target: "primary" },
+        { name: "provider", target: "primary" },
+      ),
+    ).toBe(true);
+    expect(
+      routesEqual(
+        { name: "provider", target: "primary" },
+        { name: "provider", target: "compaction" },
       ),
     ).toBe(false);
   });

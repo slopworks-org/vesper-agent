@@ -22,7 +22,9 @@ export interface Config {
   telegramBotToken: string;
   openRouterApiKey: string;
   openRouterModel: string;
+  openRouterProvider?: string | undefined;
   openRouterCompactionModel: string;
+  openRouterCompactionProvider?: string | undefined;
   databasePath: string;
   maxContextChars: number;
   logFormat: LogFormat;
@@ -154,8 +156,11 @@ export function loadConfig(
   const telegramBotToken = readRequiredEnv(env, "TELEGRAM_BOT_TOKEN");
   const openRouterApiKey = readRequiredEnv(env, "OPENROUTER_API_KEY");
   const openRouterModel = env.OPENROUTER_MODEL?.trim() || DEFAULT_MODEL;
+  const openRouterProvider = env.OPENROUTER_PROVIDER?.trim() || undefined;
   const openRouterCompactionModel =
     env.OPENROUTER_COMPACTION_MODEL?.trim() || openRouterModel;
+  const openRouterCompactionProvider =
+    env.OPENROUTER_COMPACTION_PROVIDER?.trim() || undefined;
   const databasePath = env.DATABASE_PATH?.trim() || DEFAULT_DATABASE_PATH;
   const maxContextChars = readOptionalPositiveIntEnv(
     env,
@@ -177,6 +182,12 @@ export function loadConfig(
     http,
   };
 
+  if (openRouterProvider !== undefined) {
+    config.openRouterProvider = openRouterProvider;
+  }
+  if (openRouterCompactionProvider !== undefined) {
+    config.openRouterCompactionProvider = openRouterCompactionProvider;
+  }
   if (admin !== undefined) {
     config.admin = admin;
   }

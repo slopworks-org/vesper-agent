@@ -1,11 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  DEMO_OPENROUTER_ENDPOINTS,
   DEMO_OPENROUTER_MODELS,
   DEMO_PRIMARY_THREAD_KEY,
   type DemoAdminServerHandle,
   startDemoAdminServer,
 } from "./demo.ts";
-import type { AdminModelsResponse } from "./types.ts";
+import type {
+  AdminModelEndpointsResponse,
+  AdminModelsResponse,
+} from "./types.ts";
 
 let demoHandle: DemoAdminServerHandle | undefined;
 
@@ -110,6 +114,19 @@ describe("startDemoAdminServer", () => {
     expect(badModelBody.fieldErrors?.model).toBe(
       "Unknown OpenRouter model ID.",
     );
+
+    const endpointsRes = await fetch(
+      `${baseUrl}/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}`,
+      { headers: { Authorization: `tma ${demoInitData}` } },
+    );
+    expect(endpointsRes.status).toBe(200);
+    const endpointsBody =
+      (await endpointsRes.json()) as AdminModelEndpointsResponse;
+    expect(endpointsBody.available).toBe(true);
+    expect(endpointsBody.endpoints.length).toBe(
+      DEMO_OPENROUTER_ENDPOINTS["deepseek/deepseek-v4.1-flash"]!.length,
+    );
+    expect(endpointsBody.endpoints[0]?.tag).toBe("modelrun/fp8");
   });
 
   test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {

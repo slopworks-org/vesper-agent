@@ -1,12 +1,17 @@
 import type { AgentImageDetail } from "../../../agent.ts";
 import type { AdminModelInfo } from "../../types.ts";
 import {
+  createNavRow,
   createRadioRow,
   createSection,
   createToggleRow,
   el,
 } from "../components.ts";
-import { filterModelSuggestions, formatCompactNumber } from "../state.ts";
+import {
+  filterModelSuggestions,
+  formatCompactNumber,
+  formatProviderSummaryValue,
+} from "../state.ts";
 import { haptics } from "../tg.ts";
 import type { DraftSaveMode, ScreenContext } from "./context-types.ts";
 
@@ -414,13 +419,28 @@ function createModelCombobox(options: {
   };
 }
 
+function formatInheritedLabel(model: string, provider: string | null): string {
+  return provider ? `Inheriting ${model} · ${provider}` : `Inheriting ${model}`;
+}
+
+function formatProviderSubtitle(
+  provider: string | null,
+  allowFallbacks: boolean,
+): string | undefined {
+  if (!provider) {
+    return undefined;
+  }
+  return `${provider} · ${allowFallbacks ? "Fallbacks allowed" : "Strict pin"}`;
+}
+
 export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   screenAbortController?.abort();
   screenAbortController = new AbortController();
   const signal = screenAbortController.signal;
 
   const container = el("div", "screen-inner");
-  const { draft, modelCatalog, modelCatalogStatus } = ctx.data;
+  const { draft, modelCatalog, modelCatalogStatus, modelEndpointsByModel } =
+    ctx.data;
 
   const catalogById = new Map<string, AdminModelInfo>();
   for (const item of modelCatalog) {
@@ -433,8 +453,8 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const primarySection = createSection({
     header: "Primary Model",
     rows: [],
-    errorKeys: ["model"],
-    errorFooter: ctx.errors.model,
+    errorKeys: ["model", "modelProvider"],
+    errorFooter: ctx.errors.model ?? ctx.errors.modelProvider,
   });
   const primaryCard = primarySection.querySelector(
     ".tg-section",
@@ -453,18 +473,54 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
     initialError: ctx.errors.model,
     signal,
     onValueChange: (val, save) => {
-      ctx.updateDraft("model", val, { save });
+      const trimmed = val.trim();
+      const switchedModel =
+        trimmed !== ctx.data.draft.model.trim() &&
+        (save === "immediate" || catalogById.has(trimmed));
+      if (switchedModel && ctx.data.draft.modelProvider !== null) {
+        ctx.updateDraftBatch(
+          { model: val, modelProvider: null },
+          { rerender: save === "immediate", save },
+        );
+        if (save === "immediate") {
+          ctx.showToast("Provider pin cleared for new model");
+        }
+      } else {
+        ctx.updateDraft("model", val, { save });
+      }
+      if (switchedModel && trimmed) {
+        void ctx.loadModelEndpoints(trimmed);
+      }
       if (
         ctx.data.draft.compactionModel === null &&
         compactionToggleSubtitleEl
       ) {
-        compactionToggleSubtitleEl.textContent = `Inheriting ${val}`;
+        compactionToggleSubtitleEl.textContent = formatInheritedLabel(
+          val,
+          ctx.data.draft.modelProvider,
+        );
       }
     },
     onBlur: ctx.flushSave,
   });
 
   primaryCard.append(...primaryCombobox.elements);
+  const primaryEndpoints = modelEndpointsByModel.get(
+    draft.model.trim(),
+  )?.endpoints;
+  const primaryProviderRow = createNavRow({
+    label: "Provider",
+    subtitle: formatProviderSubtitle(
+      draft.modelProvider,
+      draft.modelProviderAllowFallbacks,
+    ),
+    value: formatProviderSummaryValue(draft.modelProvider, primaryEndpoints),
+    valueTone: draft.modelProvider ? "accent" : "default",
+    onClick: () => ctx.navigate({ name: "provider", target: "primary" }),
+  });
+  primaryProviderRow.classList.add("tg-model-provider-row");
+  primaryCard.appendChild(primaryProviderRow);
+
   if (modelCatalogStatus === "loading") {
     const statusWrap = el("div");
     statusWrap.appendChild(
@@ -495,15 +551,25 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const compactionToggleRow = createToggleRow({
     label: "Use Primary Model",
     subtitle: inheritsPrimary
-      ? `Inheriting ${draft.model}`
+      ? formatInheritedLabel(draft.model, draft.modelProvider)
       : "Using dedicated model for memory compaction",
     checked: inheritsPrimary,
     onChange: (checked) => {
-      ctx.updateDraft(
-        "compactionModel",
-        checked ? null : (ctx.data.defaults.compactionModel ?? draft.model),
-        { rerender: true },
-      );
+      if (checked) {
+        ctx.updateDraftBatch(
+          { compactionModel: null, compactionProvider: null },
+          { rerender: true },
+        );
+      } else {
+        const nextCompactionModel =
+          ctx.data.defaults.compactionModel ?? draft.model;
+        ctx.updateDraft("compactionModel", nextCompactionModel, {
+          rerender: true,
+        });
+        if (nextCompactionModel.trim()) {
+          void ctx.loadModelEndpoints(nextCompactionModel.trim());
+        }
+      }
     },
   });
   compactionToggleSubtitleEl =
@@ -513,8 +579,8 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const compactionSection = createSection({
     header: "Compaction Model",
     rows: compactionRows,
-    errorKeys: ["compactionModel"],
-    errorFooter: ctx.errors.compactionModel,
+    errorKeys: ["compactionModel", "compactionProvider"],
+    errorFooter: ctx.errors.compactionModel ?? ctx.errors.compactionProvider,
     footer:
       "Used to summarize older group messages into Tier 1 episodes and Tier 2 archives.",
   });
@@ -534,11 +600,48 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
       initialError: ctx.errors.compactionModel,
       signal,
       onValueChange: (val, save) => {
-        ctx.updateDraft("compactionModel", val, { save });
+        const trimmed = val.trim();
+        const prev = ctx.data.draft.compactionModel?.trim() ?? "";
+        const switchedModel =
+          trimmed !== prev &&
+          (save === "immediate" || catalogById.has(trimmed));
+        if (switchedModel && ctx.data.draft.compactionProvider !== null) {
+          ctx.updateDraftBatch(
+            { compactionModel: val, compactionProvider: null },
+            { rerender: save === "immediate", save },
+          );
+          if (save === "immediate") {
+            ctx.showToast("Provider pin cleared for new compaction model");
+          }
+        } else {
+          ctx.updateDraft("compactionModel", val, { save });
+        }
+        if (switchedModel && trimmed) {
+          void ctx.loadModelEndpoints(trimmed);
+        }
       },
       onBlur: ctx.flushSave,
     });
     compactionCard.append(...compactionCombobox.elements);
+
+    const compactionModelId = (draft.compactionModel ?? "").trim();
+    const compactionEndpoints =
+      modelEndpointsByModel.get(compactionModelId)?.endpoints;
+    const compactionProviderRow = createNavRow({
+      label: "Provider",
+      subtitle: formatProviderSubtitle(
+        draft.compactionProvider,
+        draft.compactionProviderAllowFallbacks,
+      ),
+      value: formatProviderSummaryValue(
+        draft.compactionProvider,
+        compactionEndpoints,
+      ),
+      valueTone: draft.compactionProvider ? "accent" : "default",
+      onClick: () => ctx.navigate({ name: "provider", target: "compaction" }),
+    });
+    compactionProviderRow.classList.add("tg-model-provider-row");
+    compactionCard.appendChild(compactionProviderRow);
   }
 
   container.appendChild(compactionSection);

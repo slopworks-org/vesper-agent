@@ -1,15 +1,19 @@
 import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
+  AdminModelEndpointInfo,
   AdminModelInfo,
   AdminStatus,
   AdminThreadDetail,
   AdminThreadSummary,
 } from "../types.ts";
 
+export type ProviderTarget = "primary" | "compaction";
+
 export type Route =
   | { name: "home" }
   | { name: "model" }
+  | { name: "provider"; target: ProviderTarget }
   | { name: "prompt" }
   | { name: "access" }
   | { name: "context" }
@@ -17,6 +21,12 @@ export type Route =
   | { name: "threads" }
   | { name: "thread-detail"; threadKey: string }
   | { name: "diagnostics" };
+
+export interface ModelEndpointsEntry {
+  endpoints: AdminModelEndpointInfo[];
+  status: "loading" | "ready" | "unavailable";
+  cachedAt: number | null;
+}
 
 export interface AppData {
   status: AdminStatus;
@@ -30,11 +40,16 @@ export interface AppData {
   threadDetails: Map<string, AdminThreadDetail>;
   modelCatalog: AdminModelInfo[];
   modelCatalogStatus: "idle" | "loading" | "ready" | "unavailable";
+  modelEndpointsByModel: Map<string, ModelEndpointsEntry>;
 }
 
 const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "model",
+  "modelProvider",
+  "modelProviderAllowFallbacks",
   "compactionModel",
+  "compactionProvider",
+  "compactionProviderAllowFallbacks",
   "customInstructions",
   "repliesEnabled",
   "allowedChatIds",
@@ -173,6 +188,13 @@ export function validateDraftSettings(
     errors.model = "Unknown OpenRouter model ID.";
   }
 
+  if (draft.modelProvider !== null) {
+    const provider = draft.modelProvider.trim();
+    if (provider.length === 0 || provider.length > 120 || /\s/.test(provider)) {
+      errors.modelProvider = "Enter a valid provider slug without spaces.";
+    }
+  }
+
   if (draft.compactionModel !== null) {
     const cm = draft.compactionModel.trim();
     const compactionChangedFromSaved =
@@ -186,6 +208,13 @@ export function validateDraftSettings(
       !validModelIds.has(cm)
     ) {
       errors.compactionModel = "Unknown OpenRouter model ID.";
+    }
+  }
+
+  if (draft.compactionProvider !== null) {
+    const provider = draft.compactionProvider.trim();
+    if (provider.length === 0 || provider.length > 120 || /\s/.test(provider)) {
+      errors.compactionProvider = "Enter a valid provider slug without spaces.";
     }
   }
 
@@ -373,6 +402,130 @@ export function formatRelativeTime(timestampMs: number): string {
 export function formatShortModelName(slug: string): string {
   const slash = slug.indexOf("/");
   return slash >= 0 ? slug.slice(slash + 1) : slug;
+}
+
+export function formatLatencyMs(ms: number): string {
+  const seconds = ms / 1_000;
+  if (seconds >= 10) {
+    return `${Math.round(seconds)}s`;
+  }
+  if (seconds >= 1) {
+    return `${Number(seconds.toFixed(1))}s`;
+  }
+  return `${Number(seconds.toFixed(2))}s`;
+}
+
+export function formatPricePerMillion(price: number): string {
+  if (price === 0) {
+    return "$0";
+  }
+  if (price >= 10) {
+    return `$${Number(price.toFixed(1))}`;
+  }
+  if (price >= 0.1) {
+    return `$${price.toFixed(2)}`;
+  }
+  return `$${Number(price.toFixed(3))}`;
+}
+
+export function formatUptimePercent(percent: number): string {
+  return percent >= 99.95 ? "100%" : `${Number(percent.toFixed(1))}%`;
+}
+
+const endpointMetrics = [
+  {
+    label: "First token",
+    key: "latencyMsP50",
+    format: formatLatencyMs,
+    higher: false,
+  },
+  {
+    label: "Throughput",
+    key: "throughputTpsP50",
+    format: (value: number) => `${Math.round(value)} tok/s`,
+    higher: true,
+  },
+  {
+    label: "Input / 1M",
+    key: "promptPricePerMillion",
+    format: formatPricePerMillion,
+    higher: false,
+  },
+  {
+    label: "Output / 1M",
+    key: "completionPricePerMillion",
+    format: formatPricePerMillion,
+    higher: false,
+  },
+  {
+    label: "Uptime",
+    key: "uptimePercent",
+    format: formatUptimePercent,
+    higher: true,
+  },
+] as const;
+
+export function getEndpointMetrics(
+  left: AdminModelEndpointInfo,
+  right?: AdminModelEndpointInfo,
+) {
+  return endpointMetrics.map(({ label, key, format, higher }) => {
+    const a = left[key];
+    const b = right?.[key] ?? null;
+    let winner: "left" | "right" | null = null;
+    if (a !== null && b !== null && a !== b) {
+      const leftWins = higher ? a > b : a < b;
+      winner = leftWins ? "left" : "right";
+    }
+    return {
+      label,
+      left: a === null ? null : format(a),
+      right: b === null ? null : format(b),
+      winner,
+    };
+  });
+}
+
+export function formatProviderSummaryValue(
+  provider: string | null,
+  endpoints?: readonly AdminModelEndpointInfo[],
+): string {
+  if (!provider) {
+    return "Auto";
+  }
+  const exact = endpoints?.find((endpoint) => endpoint.tag === provider);
+  if (exact) {
+    return exact.providerName;
+  }
+  const byBaseSlug = endpoints?.find(
+    (endpoint) => endpoint.tag.split("/")[0] === provider,
+  );
+  if (byBaseSlug) {
+    return byBaseSlug.providerName;
+  }
+  return provider;
+}
+
+export function filterEndpointSuggestions(
+  endpoints: readonly AdminModelEndpointInfo[],
+  query: string,
+): AdminModelEndpointInfo[] {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) {
+    return [...endpoints];
+  }
+  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  return endpoints.filter((endpoint) => {
+    const haystack = [
+      endpoint.providerName,
+      endpoint.tag,
+      endpoint.quantization ?? "",
+      endpoint.serviceTier ?? "",
+    ]
+      .join(" ")
+      .toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
 }
 
 export function filterModelSuggestions(

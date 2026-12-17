@@ -130,6 +130,26 @@ describe("loadConfig", () => {
     expect(blank.openRouterCompactionModel).toBe("main/model");
   });
 
+  test("parses optional OPENROUTER_PROVIDER and OPENROUTER_COMPACTION_PROVIDER", () => {
+    const configured = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      OPENROUTER_PROVIDER: "  modelrun/fp8  ",
+      OPENROUTER_COMPACTION_PROVIDER: "  google-ai-studio  ",
+    });
+    expect(configured.openRouterProvider).toBe("modelrun/fp8");
+    expect(configured.openRouterCompactionProvider).toBe("google-ai-studio");
+
+    const blank = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      OPENROUTER_PROVIDER: "   ",
+      OPENROUTER_COMPACTION_PROVIDER: "",
+    });
+    expect(blank.openRouterProvider).toBeUndefined();
+    expect(blank.openRouterCompactionProvider).toBeUndefined();
+  });
+
   test("parses MAX_CONTEXT_CHARS when valid, falls back when blank, and rejects invalid values", () => {
     const custom = loadConfig({
       TELEGRAM_BOT_TOKEN: "123:abc",

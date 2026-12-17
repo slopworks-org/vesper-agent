@@ -352,6 +352,155 @@ describe("createAgent", () => {
     expect(requests[3]?.model).toBe("model/compact");
   });
 
+  test("applies pinned provider preferences (strict and fallback), preserves on vision retry, and handles compaction inheritance", async () => {
+    const requests: ModelCallRequest[] = [];
+    let shouldRejectVision = false;
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const client: ModelClient = {
+        callModel(request) {
+          requests.push(request);
+          return {
+            async getText() {
+              if (shouldRejectVision) {
+                shouldRejectVision = false;
+                const err = new Error("Unsupported image") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 400;
+                throw err;
+              }
+              return "ok";
+            },
+          };
+        },
+      };
+
+      let live: {
+        model: string;
+        modelProvider: string | null;
+        modelProviderAllowFallbacks: boolean;
+        compactionModel: string | null;
+        compactionProvider: string | null;
+        compactionProviderAllowFallbacks: boolean;
+      } = {
+        model: "deepseek/deepseek-v4.1-flash",
+        modelProvider: "modelrun/fp8",
+        modelProviderAllowFallbacks: false,
+        compactionModel: null,
+        compactionProvider: null,
+        compactionProviderAllowFallbacks: false,
+      };
+
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          getSettings: () => live,
+        },
+        client,
+      );
+
+      // Strict pin on reply + preserved across vision-rejection retry + inherited by compaction
+      shouldRejectVision = true;
+      await agent.reply({
+        sessionId: "tg:-1",
+        cacheKey: "tg:-1:e1",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Alice: hi" },
+              { type: "image", imageUrl: "data:image/png;base64,AAA" },
+            ],
+          },
+        ],
+      });
+      await agent.summarize({
+        mode: "episode",
+        threadKey: "-1",
+        content: "Alice: hi",
+        targetChars: 100,
+      });
+
+      expect(requests[0]?.provider).toEqual({
+        order: ["modelrun/fp8"],
+        only: ["modelrun/fp8"],
+        allowFallbacks: false,
+      });
+      expect(requests[1]?.provider).toEqual({
+        order: ["modelrun/fp8"],
+        only: ["modelrun/fp8"],
+        allowFallbacks: false,
+      });
+      expect(requests[2]?.model).toBe("deepseek/deepseek-v4.1-flash");
+      expect(requests[2]?.provider).toEqual({
+        order: ["modelrun/fp8"],
+        only: ["modelrun/fp8"],
+        allowFallbacks: false,
+      });
+
+      // Fallback enabled + dedicated compaction model without provider pin (should NOT inherit primary provider)
+      live = {
+        model: "deepseek/deepseek-v4.1-flash",
+        modelProvider: "modelrun/fp8",
+        modelProviderAllowFallbacks: true,
+        compactionModel: "google/gemini-2.5-flash",
+        compactionProvider: null,
+        compactionProviderAllowFallbacks: false,
+      };
+
+      await agent.reply({
+        sessionId: "tg:-1",
+        cacheKey: "tg:-1:e1",
+        messages: [{ role: "user", content: "Alice: second" }],
+      });
+      await agent.summarize({
+        mode: "episode",
+        threadKey: "-1",
+        content: "Alice: second",
+        targetChars: 100,
+      });
+
+      expect(requests[3]?.provider).toEqual({
+        order: ["modelrun/fp8"],
+        allowFallbacks: true,
+      });
+      expect(requests[4]?.model).toBe("google/gemini-2.5-flash");
+      expect(requests[4]?.provider).toBeUndefined();
+
+      // Dedicated compaction model with its own pinned provider
+      live = {
+        ...live,
+        modelProvider: null,
+        compactionProvider: "google-ai-studio",
+        compactionProviderAllowFallbacks: false,
+      };
+
+      await agent.reply({
+        sessionId: "tg:-1",
+        cacheKey: "tg:-1:e1",
+        messages: [{ role: "user", content: "Alice: third" }],
+      });
+      await agent.summarize({
+        mode: "episode",
+        threadKey: "-1",
+        content: "Alice: third",
+        targetChars: 100,
+      });
+
+      expect(requests[5]?.provider).toBeUndefined();
+      expect(requests[6]?.provider).toEqual({
+        order: ["google-ai-studio"],
+        only: ["google-ai-studio"],
+        allowFallbacks: false,
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   test("includes deterministic Markdown-structured core instructions without forbidden-tag enumeration", () => {
     const first = getCoreSystemInstructions("vesper_bot");
     const second = getCoreSystemInstructions("vesper_bot");

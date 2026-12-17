@@ -211,6 +211,55 @@ describe("RuntimeSettingsStore", () => {
     db.close();
   });
 
+  test("persists, validates, and resets provider pinning settings", () => {
+    const db = new Database(":memory:");
+    const store = new RuntimeSettingsStore(db, {
+      model: "deepseek/deepseek-v4.1-flash",
+      modelProvider: "modelrun/fp8",
+    });
+
+    expect(store.get().modelProvider).toBe("modelrun/fp8");
+    expect(store.get().modelProviderAllowFallbacks).toBe(false);
+    expect(store.get().compactionProvider).toBeNull();
+    expect(store.get().compactionProviderAllowFallbacks).toBe(false);
+
+    const updated = store.update({
+      modelProvider: "  deepinfra/fp8  ",
+      modelProviderAllowFallbacks: true,
+      compactionModel: "google/gemini-2.5-flash",
+      compactionProvider: "google-ai-studio",
+      compactionProviderAllowFallbacks: true,
+    });
+    expect(updated.settings.modelProvider).toBe("deepinfra/fp8");
+    expect(updated.settings.modelProviderAllowFallbacks).toBe(true);
+    expect(updated.settings.compactionProvider).toBe("google-ai-studio");
+    expect(updated.settings.compactionProviderAllowFallbacks).toBe(true);
+
+    // Clearing provider with empty string normalizes to null
+    const cleared = store.update({
+      modelProvider: "",
+      compactionProvider: null,
+    });
+    expect(cleared.settings.modelProvider).toBeNull();
+    expect(cleared.settings.compactionProvider).toBeNull();
+
+    // Rejects invalid provider slugs and non-boolean fallback flags
+    try {
+      store.update({
+        modelProvider: "has spaces",
+        modelProviderAllowFallbacks: "yes",
+      });
+      throw new Error("Expected validation failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SettingsValidationError);
+      const fieldErrors = (error as SettingsValidationError).fieldErrors;
+      expect(fieldErrors.modelProvider).toBeDefined();
+      expect(fieldErrors.modelProviderAllowFallbacks).toBeDefined();
+    }
+
+    db.close();
+  });
+
   test("resolves thread store budgets dynamically including zero summary budget", () => {
     const db = new Database(":memory:");
     const store = new RuntimeSettingsStore(db);

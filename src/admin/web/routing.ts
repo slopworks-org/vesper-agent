@@ -1,15 +1,19 @@
-import type { Route } from "./state.ts";
+import type { ProviderTarget, Route } from "./state.ts";
 
 const NESTED_SCREENS = new Set<
-  Exclude<Route["name"], "home" | "thread-detail">
+  Exclude<Route["name"], "home" | "thread-detail" | "provider">
 >(["model", "prompt", "access", "context", "media", "threads", "diagnostics"]);
 
 function isNestedScreen(
   screen: string,
-): screen is Exclude<Route["name"], "home" | "thread-detail"> {
+): screen is Exclude<Route["name"], "home" | "thread-detail" | "provider"> {
   return NESTED_SCREENS.has(
-    screen as Exclude<Route["name"], "home" | "thread-detail">,
+    screen as Exclude<Route["name"], "home" | "thread-detail" | "provider">,
   );
+}
+
+function parseProviderTarget(raw: string | null): ProviderTarget {
+  return raw === "compaction" ? "compaction" : "primary";
 }
 
 /**
@@ -26,6 +30,12 @@ export function parseRouteFromSearch(
   }
   if (isNestedScreen(screen)) {
     return { name: screen };
+  }
+  if (screen === "provider") {
+    return {
+      name: "provider",
+      target: parseProviderTarget(params.get("target")),
+    };
   }
   if (screen === "thread-detail") {
     const rawThread = params.get("thread");
@@ -52,6 +62,9 @@ export function buildNavStackForRoute(route: Route): Route[] {
   if (route.name === "thread-detail") {
     return [{ name: "home" }, { name: "threads" }, route];
   }
+  if (route.name === "provider") {
+    return [{ name: "home" }, { name: "model" }, route];
+  }
   return [{ name: "home" }, route];
 }
 
@@ -66,12 +79,23 @@ export function buildRouteUrl(
   if (route.name === "home") {
     params.delete("screen");
     params.delete("thread");
+    params.delete("target");
   } else if (route.name === "thread-detail") {
     params.set("screen", "thread-detail");
     params.set("thread", route.threadKey);
+    params.delete("target");
+  } else if (route.name === "provider") {
+    params.set("screen", "provider");
+    params.delete("thread");
+    if (route.target === "compaction") {
+      params.set("target", "compaction");
+    } else {
+      params.delete("target");
+    }
   } else {
     params.set("screen", route.name);
     params.delete("thread");
+    params.delete("target");
   }
   const query = params.toString();
   return `${locationLike.pathname}${query ? `?${query}` : ""}${locationLike.hash}`;
@@ -86,6 +110,9 @@ export function routesEqual(a: Route, b: Route): boolean {
   }
   if (a.name === "thread-detail" && b.name === "thread-detail") {
     return a.threadKey === b.threadKey;
+  }
+  if (a.name === "provider" && b.name === "provider") {
+    return a.target === b.target;
   }
   return true;
 }

@@ -1,4 +1,4 @@
-import type { RuntimeSettings } from "../settings-store.ts";
+import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import { adminApi, ApiError } from "./api.ts";
 import {
   type AutosaveSnapshot,
@@ -26,6 +26,10 @@ import { renderHomeScreen } from "./screens/home.ts";
 import { renderMediaScreen } from "./screens/media.ts";
 import { cleanupModelScreen, renderModelScreen } from "./screens/model.ts";
 import { renderPromptScreen } from "./screens/prompt.ts";
+import {
+  renderProviderScreen,
+  resetProviderScreenState,
+} from "./screens/provider.ts";
 import {
   renderThreadDetailScreen,
   renderThreadsScreen,
@@ -63,6 +67,7 @@ let data: AppData | null = null;
 let serverErrors: Record<string, string> = {};
 let validModelIds: ReadonlySet<string> | null = null;
 let modelCatalogPromise: Promise<void> | null = null;
+const modelEndpointsPromises = new Map<string, Promise<void>>();
 let isResetting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let savingDelayTimer: ReturnType<typeof setTimeout> | undefined;
@@ -210,12 +215,15 @@ function blurActiveElement(): void {
   }
 }
 
-function syncAccessScreenReset(
-  fromRoute: Route | undefined,
-  toRoute: Route,
-): void {
+function syncScreenResets(fromRoute: Route | undefined, toRoute: Route): void {
   if (fromRoute?.name === "access" || toRoute.name === "access") {
     resetAccessScreenState();
+  }
+  if (
+    fromRoute?.name === "provider" &&
+    (toRoute.name !== "provider" || toRoute.target !== fromRoute.target)
+  ) {
+    resetProviderScreenState();
   }
 }
 
@@ -587,6 +595,7 @@ async function handleResetAllSettings(): Promise<void> {
     data.overriddenKeys = updated.overriddenKeys;
     serverErrors = {};
     resetAccessScreenState();
+    resetProviderScreenState();
     haptics.success();
     renderCurrentScreen("none");
     syncChrome();
@@ -859,6 +868,103 @@ async function handleLoadModelCatalog(options?: {
   return request;
 }
 
+async function handleLoadModelEndpoints(
+  modelId: string,
+  options?: { force?: boolean },
+): Promise<void> {
+  if (!data) {
+    return;
+  }
+  const normalized = modelId.trim();
+  if (!normalized || !normalized.includes("/")) {
+    return;
+  }
+  const existingPromise = modelEndpointsPromises.get(normalized);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const existingEntry = data.modelEndpointsByModel.get(normalized);
+  if (!options?.force && existingEntry?.status === "ready") {
+    return;
+  }
+
+  const currentData = data;
+  currentData.modelEndpointsByModel.set(normalized, {
+    endpoints: existingEntry?.endpoints ?? [],
+    status: "loading",
+    cachedAt: existingEntry?.cachedAt ?? null,
+  });
+
+  const route = currentRoute();
+  if (route.name === "provider") {
+    renderCurrentScreen("none");
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.listModelEndpoints(normalized, {
+        refresh: options?.force,
+      });
+      if (data !== currentData) {
+        return;
+      }
+      currentData.modelEndpointsByModel.set(normalized, {
+        endpoints: res.available ? res.endpoints : [],
+        status: res.available ? "ready" : "unavailable",
+        cachedAt: res.cachedAt,
+      });
+    } catch {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.modelEndpointsByModel.set(normalized, {
+        endpoints: [],
+        status: "unavailable",
+        cachedAt: null,
+      });
+    } finally {
+      if (modelEndpointsPromises.get(normalized) === request) {
+        modelEndpointsPromises.delete(normalized);
+      }
+      if (data === currentData) {
+        const activeRoute = currentRoute();
+        if (activeRoute.name === "provider") {
+          const scrollY = getScrollY();
+          renderCurrentScreen("none");
+          applyScrollTop(scrollY);
+        } else if (activeRoute.name === "model") {
+          rerenderModelPreservingFocus();
+        }
+      }
+    }
+  })();
+
+  modelEndpointsPromises.set(normalized, request);
+  return request;
+}
+
+function prefetchEndpointsForRoute(route: Route): void {
+  if (!data) {
+    return;
+  }
+  if (route.name === "model") {
+    void handleLoadModelCatalog();
+    if (data.draft.modelProvider) {
+      void handleLoadModelEndpoints(data.draft.model);
+    }
+    if (data.draft.compactionModel && data.draft.compactionProvider) {
+      void handleLoadModelEndpoints(data.draft.compactionModel);
+    }
+  } else if (route.name === "provider") {
+    const targetModel =
+      route.target === "compaction"
+        ? (data.draft.compactionModel ?? data.draft.model)
+        : data.draft.model;
+    void handleLoadModelEndpoints(targetModel);
+  }
+}
+
 function navigate(route: Route): void {
   autosave.flush();
   const top = navStack.at(-1);
@@ -869,7 +975,7 @@ function navigate(route: Route): void {
     top.scrollY = getScrollY();
   }
   pendingHistoryBacks = 0;
-  syncAccessScreenReset(top?.route, route);
+  syncScreenResets(top?.route, route);
   const historyBacked = pushHistoryForRoute(route);
   navStack.push({ route, scrollY: 0, historyBacked });
   if (route.name === "thread-detail") {
@@ -877,9 +983,7 @@ function navigate(route: Route): void {
       skipInitialRender: true,
     });
   }
-  if (route.name === "model") {
-    void handleLoadModelCatalog();
-  }
+  prefetchEndpointsForRoute(route);
   blurActiveElement();
   renderCurrentScreen("push");
   syncChrome();
@@ -905,12 +1009,12 @@ function goBack(): void {
   const popped = navStack.pop();
   const target = navStack.at(-1);
   if (target) {
-    syncAccessScreenReset(popped?.route, target.route);
-    if (target.route.name === "model") {
-      void handleLoadModelCatalog();
-    }
+    syncScreenResets(popped?.route, target.route);
+    prefetchEndpointsForRoute(target.route);
   } else if (popped?.route.name === "access") {
     resetAccessScreenState();
+  } else if (popped?.route.name === "provider") {
+    resetProviderScreenState();
   }
   replaceHistoryForCurrentRoute();
   blurActiveElement();
@@ -952,10 +1056,8 @@ function handlePopState(event: PopStateEvent): void {
     navStack.splice(existingIndex + 1);
     const target = navStack[existingIndex];
     if (target) {
-      syncAccessScreenReset(previousTop?.route, target.route);
-      if (target.route.name === "model") {
-        void handleLoadModelCatalog();
-      }
+      syncScreenResets(previousTop?.route, target.route);
+      prefetchEndpointsForRoute(target.route);
     }
     blurActiveElement();
     renderCurrentScreen("pop");
@@ -967,13 +1069,14 @@ function handlePopState(event: PopStateEvent): void {
   if (previousTop) {
     previousTop.scrollY = getScrollY();
   }
-  syncAccessScreenReset(previousTop?.route, nextRoute);
+  syncScreenResets(previousTop?.route, nextRoute);
 
   const homeScrollY =
     navStack[0]?.route.name === "home" ? navStack[0].scrollY : 0;
   if (
-    nextRoute.name === "thread-detail" &&
-    previousTop?.route.name === "threads"
+    (nextRoute.name === "thread-detail" &&
+      previousTop?.route.name === "threads") ||
+    (nextRoute.name === "provider" && previousTop?.route.name === "model")
   ) {
     navStack.push({
       route: nextRoute,
@@ -999,9 +1102,7 @@ function handlePopState(event: PopStateEvent): void {
       skipInitialRender: true,
     });
   }
-  if (nextRoute.name === "model") {
-    void handleLoadModelCatalog();
-  }
+  prefetchEndpointsForRoute(nextRoute);
   blurActiveElement();
   renderCurrentScreen("push");
   syncChrome();
@@ -1036,6 +1137,31 @@ function createScreenContext(): ScreenContext {
       }
       syncChrome();
     },
+    updateDraftBatch(
+      patch: Partial<RuntimeSettings>,
+      options?: { rerender?: boolean; save?: DraftSaveMode },
+    ) {
+      if (isResetting) {
+        return;
+      }
+      const keys = Object.keys(patch) as RuntimeSettingKey[];
+      if (keys.length === 0) {
+        return;
+      }
+      for (const key of keys) {
+        (currentData.draft as Record<RuntimeSettingKey, unknown>)[key] =
+          patch[key];
+      }
+      const mode =
+        options?.save ?? (options?.rerender ? "immediate" : "debounced");
+      autosave.notifyDraftChanges(keys, mode);
+      if (options?.rerender) {
+        renderCurrentScreen("none");
+      } else {
+        syncInlineErrors();
+      }
+      syncChrome();
+    },
     flushSave: () => {
       autosave.flush();
     },
@@ -1050,6 +1176,7 @@ function createScreenContext(): ScreenContext {
     compactThread: handleCompactThread,
     clearThread: handleClearThread,
     loadModelCatalog: handleLoadModelCatalog,
+    loadModelEndpoints: handleLoadModelEndpoints,
   };
 }
 
@@ -1073,6 +1200,9 @@ function renderCurrentScreen(
       break;
     case "model":
       content = renderModelScreen(ctx);
+      break;
+    case "provider":
+      content = renderProviderScreen(ctx, route.target);
       break;
     case "prompt":
       content = renderPromptScreen(ctx);
@@ -1141,22 +1271,25 @@ async function boot(): Promise<void> {
       threadDetails: new Map(),
       modelCatalog: [],
       modelCatalogStatus: "idle",
+      modelEndpointsByModel: new Map(),
     };
     serverErrors = {};
     validModelIds = null;
     modelCatalogPromise = null;
+    modelEndpointsPromises.clear();
     const initialRoute = applyInitialRouteFromQuery();
     if (initialRoute.name === "access") {
       resetAccessScreenState();
+    }
+    if (initialRoute.name === "provider") {
+      resetProviderScreenState();
     }
     if (initialRoute.name === "thread-detail") {
       void handleLoadThreadDetail(initialRoute.threadKey, {
         skipInitialRender: true,
       });
     }
-    if (initialRoute.name === "model") {
-      void handleLoadModelCatalog();
-    }
+    prefetchEndpointsForRoute(initialRoute);
     renderCurrentScreen("fade");
     syncChrome();
     scrollAfterTransition(0);
