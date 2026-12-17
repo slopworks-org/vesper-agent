@@ -23,7 +23,11 @@ const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 4_000;
 export interface RuntimeSettings {
   // AI & Model
   model: string;
+  modelProvider: string | null;
+  modelProviderAllowFallbacks: boolean;
   compactionModel: string | null;
+  compactionProvider: string | null;
+  compactionProviderAllowFallbacks: boolean;
   customInstructions: string;
 
   // Bot Behavior & Access
@@ -54,7 +58,9 @@ export type RuntimeSettingKey = keyof RuntimeSettings;
 
 export interface RuntimeSettingsDefaultsInput {
   model?: string | undefined;
+  modelProvider?: string | null | undefined;
   compactionModel?: string | null | undefined;
+  compactionProvider?: string | null | undefined;
   maxContextChars?: number | undefined;
 }
 
@@ -83,7 +89,11 @@ const VALID_IMAGE_DETAILS = new Set<AgentImageDetail>([
 
 const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "model",
+  "modelProvider",
+  "modelProviderAllowFallbacks",
   "compactionModel",
+  "compactionProvider",
+  "compactionProviderAllowFallbacks",
   "customInstructions",
   "repliesEnabled",
   "allowedChatIds",
@@ -112,14 +122,25 @@ interface SettingRow {
 }
 
 function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
+  const compactionModel =
+    input.compactionModel === undefined || input.compactionModel === null
+      ? null
+      : input.compactionModel.trim() || null;
   return {
     model: input.model?.trim() || DEFAULT_MODEL,
-    compactionModel:
-      input.compactionModel === undefined
+    modelProvider:
+      input.modelProvider === undefined || input.modelProvider === null
         ? null
-        : input.compactionModel === null
-          ? null
-          : input.compactionModel.trim() || null,
+        : input.modelProvider.trim() || null,
+    modelProviderAllowFallbacks: false,
+    compactionModel,
+    compactionProvider:
+      compactionModel === null ||
+      input.compactionProvider === undefined ||
+      input.compactionProvider === null
+        ? null
+        : input.compactionProvider.trim() || null,
+    compactionProviderAllowFallbacks: false,
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],
@@ -168,6 +189,20 @@ function validateModelSlug(value: unknown, field: string): string | null {
   }
   if (/\s/.test(trimmed)) {
     return "Model ID must not contain whitespace.";
+  }
+  return null;
+}
+
+function validateProviderSlug(value: unknown, field: string): string | null {
+  if (typeof value !== "string") {
+    return `${field} must be a string.`;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 120) {
+    return "Provider slug must be between 1 and 120 characters.";
+  }
+  if (/\s/.test(trimmed)) {
+    return "Provider slug must not contain whitespace.";
   }
   return null;
 }
@@ -254,6 +289,29 @@ function validateRuntimeSettingsPatch(
         break;
       }
 
+      case "modelProvider": {
+        if (rawValue === null || rawValue === "") {
+          next.modelProvider = null;
+        } else {
+          const error = validateProviderSlug(rawValue, "modelProvider");
+          if (error) {
+            fieldErrors.modelProvider = error;
+          } else {
+            next.modelProvider = (rawValue as string).trim();
+          }
+        }
+        break;
+      }
+
+      case "modelProviderAllowFallbacks": {
+        if (typeof rawValue !== "boolean") {
+          fieldErrors.modelProviderAllowFallbacks = "Must be true or false.";
+        } else {
+          next.modelProviderAllowFallbacks = rawValue;
+        }
+        break;
+      }
+
       case "compactionModel": {
         if (rawValue === null || rawValue === "") {
           next.compactionModel = null;
@@ -264,6 +322,30 @@ function validateRuntimeSettingsPatch(
           } else {
             next.compactionModel = (rawValue as string).trim();
           }
+        }
+        break;
+      }
+
+      case "compactionProvider": {
+        if (rawValue === null || rawValue === "") {
+          next.compactionProvider = null;
+        } else {
+          const error = validateProviderSlug(rawValue, "compactionProvider");
+          if (error) {
+            fieldErrors.compactionProvider = error;
+          } else {
+            next.compactionProvider = (rawValue as string).trim();
+          }
+        }
+        break;
+      }
+
+      case "compactionProviderAllowFallbacks": {
+        if (typeof rawValue !== "boolean") {
+          fieldErrors.compactionProviderAllowFallbacks =
+            "Must be true or false.";
+        } else {
+          next.compactionProviderAllowFallbacks = rawValue;
         }
         break;
       }

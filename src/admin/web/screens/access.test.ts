@@ -251,7 +251,11 @@ function makeDefaultSettings(
 ): RuntimeSettings {
   return {
     model: "deepseek/deepseek-v4.1-flash",
+    modelProvider: null,
+    modelProviderAllowFallbacks: false,
     compactionModel: null,
+    compactionProvider: null,
+    compactionProviderAllowFallbacks: false,
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],
@@ -334,12 +338,23 @@ function createHarness(options?: {
       threadDetails: new Map(),
       modelCatalog: [],
       modelCatalogStatus: "idle",
+      modelEndpointsByModel: new Map(),
     },
     errors: options?.errors ?? {},
     navigate: () => {},
     updateDraft: (key, value, opts) => {
       ctx.data.draft[key] = value;
       updateDraftCalls.push({ key, value });
+      if (opts?.rerender) {
+        rerenders += 1;
+        currentRoot = renderAccessScreen(ctx) as unknown as MockElement;
+      }
+    },
+    updateDraftBatch: (patch, opts) => {
+      for (const [key, value] of Object.entries(patch)) {
+        (ctx.data.draft as unknown as Record<string, unknown>)[key] = value;
+        updateDraftCalls.push({ key, value });
+      }
       if (opts?.rerender) {
         rerenders += 1;
         currentRoot = renderAccessScreen(ctx) as unknown as MockElement;
@@ -359,6 +374,7 @@ function createHarness(options?: {
     compactThread: async () => {},
     clearThread: async () => {},
     loadModelCatalog: async () => {},
+    loadModelEndpoints: async () => {},
   };
 
   const render = (): MockElement => {

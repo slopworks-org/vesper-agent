@@ -50,6 +50,9 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         createNavRow({
           icon: { name: "spark", tone: "blue" },
           label: "AI & Model",
+          subtitle: draft.modelProvider
+            ? `Provider: ${draft.modelProvider}`
+            : undefined,
           value: formatShortModelName(draft.model),
           onClick: () => ctx.navigate({ name: "model" }),
         }),

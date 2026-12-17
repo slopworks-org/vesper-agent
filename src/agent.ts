@@ -39,20 +39,34 @@ export interface Agent {
 
 interface AgentLiveSettings {
   model: string;
+  modelProvider?: string | null | undefined;
+  modelProviderAllowFallbacks?: boolean | undefined;
   compactionModel?: string | null | undefined;
+  compactionProvider?: string | null | undefined;
+  compactionProviderAllowFallbacks?: boolean | undefined;
   customInstructions?: string | undefined;
 }
 
 export interface AgentConfig {
   apiKey: string;
   model: string;
+  modelProvider?: string | undefined;
+  modelProviderAllowFallbacks?: boolean | undefined;
   compactionModel?: string | undefined;
+  compactionProvider?: string | undefined;
+  compactionProviderAllowFallbacks?: boolean | undefined;
   getSettings?: (() => AgentLiveSettings) | undefined;
 }
 
 type AgentInputMessage =
   | (EasyInputMessage & { role: "user" })
   | (EasyInputMessage & { role: "assistant" });
+
+interface ModelProviderPreferences {
+  order: string[];
+  only?: string[] | undefined;
+  allowFallbacks: boolean;
+}
 
 export interface ModelCallRequest {
   model: string;
@@ -61,6 +75,7 @@ export interface ModelCallRequest {
   sessionId: string;
   promptCacheKey: string;
   cacheControl: { type: "ephemeral" };
+  provider?: ModelProviderPreferences | undefined;
 }
 
 export interface ModelClient {
@@ -171,31 +186,85 @@ function getStatusCode(error: unknown): number | undefined {
   return typeof statusCode === "number" ? statusCode : undefined;
 }
 
+function buildProviderPreferences(
+  provider: string | null | undefined,
+  allowFallbacks: boolean,
+): ModelProviderPreferences | undefined {
+  const slug = provider?.trim();
+  if (!slug) {
+    return undefined;
+  }
+  if (allowFallbacks) {
+    return {
+      order: [slug],
+      allowFallbacks: true,
+    };
+  }
+  return {
+    order: [slug],
+    only: [slug],
+    allowFallbacks: false,
+  };
+}
+
 export function createAgent(
   config: AgentConfig,
   client: ModelClient = new OpenRouter({ apiKey: config.apiKey }),
 ): Agent {
   const getLiveSettings = (): {
     model: string;
+    modelProvider: ModelProviderPreferences | undefined;
     compactionModel: string;
+    compactionProvider: ModelProviderPreferences | undefined;
     customInstructions: string | undefined;
   } => {
     const live = config.getSettings?.();
     const model = live?.model ?? config.model;
+    const primaryProviderSlug =
+      live !== undefined
+        ? (live.modelProvider ?? null)
+        : (config.modelProvider ?? null);
+    const primaryAllowFallbacks =
+      live !== undefined
+        ? (live.modelProviderAllowFallbacks ?? false)
+        : (config.modelProviderAllowFallbacks ?? false);
+    const modelProvider = buildProviderPreferences(
+      primaryProviderSlug,
+      primaryAllowFallbacks,
+    );
+
+    const hasDedicatedCompactionModel =
+      live !== undefined
+        ? live.compactionModel !== null && live.compactionModel !== undefined
+        : config.compactionModel !== undefined &&
+          config.compactionModel !== config.model;
     const compactionModel =
       live !== undefined
         ? (live.compactionModel ?? model)
         : (config.compactionModel ?? model);
+    const compactionProvider = hasDedicatedCompactionModel
+      ? buildProviderPreferences(
+          live !== undefined
+            ? (live.compactionProvider ?? null)
+            : (config.compactionProvider ?? null),
+          live !== undefined
+            ? (live.compactionProviderAllowFallbacks ?? false)
+            : (config.compactionProviderAllowFallbacks ?? false),
+        )
+      : modelProvider;
+
     return {
       model,
+      modelProvider,
       compactionModel,
+      compactionProvider,
       customInstructions: live?.customInstructions,
     };
   };
 
   return {
     async reply(request: AgentReplyRequest): Promise<string> {
-      const { model, customInstructions } = getLiveSettings();
+      const { model, modelProvider, customInstructions } = getLiveSettings();
       const instructions = buildInstructions(
         request.botUsername,
         customInstructions,
@@ -205,15 +274,19 @@ export function createAgent(
         role: message.role,
         content: toInputContent(message.content),
       }));
+      const baseRequest: Omit<ModelCallRequest, "input"> = {
+        model,
+        instructions,
+        sessionId: request.sessionId,
+        promptCacheKey: request.cacheKey,
+        cacheControl: { type: "ephemeral" },
+        ...(modelProvider ? { provider: modelProvider } : {}),
+      };
 
       try {
         const result = client.callModel({
-          model,
-          instructions,
+          ...baseRequest,
           input,
-          sessionId: request.sessionId,
-          promptCacheKey: request.cacheKey,
-          cacheControl: { type: "ephemeral" },
         });
 
         const text = await result.getText();
@@ -229,12 +302,8 @@ export function createAgent(
             `Model rejected image payload (status ${statusCode}); retrying without images.`,
           );
           const fallbackResult = client.callModel({
-            model,
-            instructions,
+            ...baseRequest,
             input: stripImageParts(input),
-            sessionId: request.sessionId,
-            promptCacheKey: request.cacheKey,
-            cacheControl: { type: "ephemeral" },
           });
           const text = await fallbackResult.getText();
           return text.trim();
@@ -244,7 +313,7 @@ export function createAgent(
     },
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {
-      const { compactionModel } = getLiveSettings();
+      const { compactionModel, compactionProvider } = getLiveSettings();
       const result = client.callModel({
         model: compactionModel,
         instructions: SUMMARY_INSTRUCTIONS[request.mode],
@@ -258,6 +327,7 @@ export function createAgent(
         sessionId: `tg:${request.threadKey}:compact`,
         promptCacheKey: `tg:compact:${request.mode}`,
         cacheControl: { type: "ephemeral" },
+        ...(compactionProvider ? { provider: compactionProvider } : {}),
       });
 
       const text = await result.getText();

@@ -59,22 +59,30 @@ async function main(): Promise<void> {
 
   settingsStore = new RuntimeSettingsStore(store.getDatabase(), {
     model: config.openRouterModel,
+    modelProvider: config.openRouterProvider ?? null,
     compactionModel:
       config.openRouterCompactionModel === config.openRouterModel
         ? null
         : config.openRouterCompactionModel,
+    compactionProvider: config.openRouterCompactionProvider ?? null,
     maxContextChars: config.maxContextChars,
   });
 
   const agent = createAgent({
     apiKey: config.openRouterApiKey,
     model: config.openRouterModel,
+    modelProvider: config.openRouterProvider,
     compactionModel: config.openRouterCompactionModel,
+    compactionProvider: config.openRouterCompactionProvider,
     getSettings: () => {
       const live = settingsStore.get();
       return {
         model: live.model,
+        modelProvider: live.modelProvider,
+        modelProviderAllowFallbacks: live.modelProviderAllowFallbacks,
         compactionModel: live.compactionModel,
+        compactionProvider: live.compactionProvider,
+        compactionProviderAllowFallbacks: live.compactionProviderAllowFallbacks,
         customInstructions: live.customInstructions,
       };
     },
@@ -152,6 +160,7 @@ async function main(): Promise<void> {
         ownerId: config.admin.ownerId,
         webAppUrl: config.admin.webAppUrl,
         databasePath: config.databasePath,
+        openRouterApiKey: config.openRouterApiKey,
         store,
         settingsStore,
         agent,

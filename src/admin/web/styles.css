@@ -1399,3 +1399,89 @@ textarea {
   cursor: pointer;
   flex-shrink: 0;
 }
+
+/* ==========================================================================
+   OpenRouter Provider Pinning
+   ========================================================================== */
+
+.tg-subscreen-heading-wrap {
+  padding-bottom: 10px;
+}
+
+.tg-subscreen-heading-wrap .tg-subscreen-heading {
+  padding-bottom: 2px;
+}
+
+.tg-subscreen-subtitle {
+  padding: 0 20px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--subtitle);
+  overflow-wrap: anywhere;
+}
+
+.tg-model-provider-row {
+  border-top: 0.5px solid var(--separator);
+}
+
+.tg-model-provider-row::before {
+  display: none;
+}
+
+.tg-row-label--mono {
+  font-family: var(--font-mono);
+  font-size: 15px;
+}
+
+.tg-endpoint-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.tg-row + .tg-endpoint-list {
+  border-top: 0.5px solid var(--separator);
+}
+
+.tg-endpoint-row {
+  align-items: center;
+}
+
+.tg-endpoint-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tg-endpoint-name {
+  min-width: 0;
+}
+
+.tg-endpoint-pill {
+  margin-left: 0;
+}
+
+.tg-endpoint-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tg-endpoint-latency {
+  font-size: 14px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--subtitle);
+  white-space: nowrap;
+}
+
+.tg-endpoint-latency--ok {
+  color: var(--status-ok);
+}
+
+.tg-endpoint-latency--warn {
+  color: var(--status-warn);
+}

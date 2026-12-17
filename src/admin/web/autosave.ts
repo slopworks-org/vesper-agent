@@ -43,6 +43,10 @@ export interface AutosaveController {
     key: RuntimeSettingKey,
     mode: "immediate" | "debounced" | "deferred",
   ) => void;
+  notifyDraftChanges: (
+    keys: readonly RuntimeSettingKey[],
+    mode: "immediate" | "debounced" | "deferred",
+  ) => void;
   flush: () => void;
   retry: () => void;
   resync: () => void;
@@ -332,21 +336,27 @@ export function createAutosaveController(
     emitState();
   };
 
-  const notifyDraftChange = (
-    key: RuntimeSettingKey,
+  const notifyDraftChanges = (
+    keys: readonly RuntimeSettingKey[],
     mode: "immediate" | "debounced" | "deferred",
   ): void => {
     const data = options.getData();
-    if (!data) {
+    if (!data || keys.length === 0) {
       return;
     }
 
-    keyVersions[key] = (keyVersions[key] ?? 0) + 1;
-
     const currentServerErrors = options.getServerErrors();
-    if (Object.hasOwn(currentServerErrors, key)) {
-      const nextServerErrors = { ...currentServerErrors };
-      delete nextServerErrors[key];
+    let nextServerErrors: Record<string, string> | null = null;
+    for (const key of keys) {
+      keyVersions[key] = (keyVersions[key] ?? 0) + 1;
+      if (Object.hasOwn(currentServerErrors, key)) {
+        if (nextServerErrors === null) {
+          nextServerErrors = { ...currentServerErrors };
+        }
+        delete nextServerErrors[key];
+      }
+    }
+    if (nextServerErrors !== null) {
       options.setServerErrors(nextServerErrors);
     }
 
@@ -406,6 +416,13 @@ export function createAutosaveController(
       status = { kind: "pending" };
     }
     emitState();
+  };
+
+  const notifyDraftChange = (
+    key: RuntimeSettingKey,
+    mode: "immediate" | "debounced" | "deferred",
+  ): void => {
+    notifyDraftChanges([key], mode);
   };
 
   const flush = (): void => {
@@ -499,6 +516,7 @@ export function createAutosaveController(
   return {
     getSnapshot,
     notifyDraftChange,
+    notifyDraftChanges,
     flush,
     retry,
     resync,

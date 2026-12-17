@@ -2,13 +2,18 @@ import { createHmac } from "node:crypto";
 import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { ChatThreadStore } from "../thread-store.ts";
+import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
 import type { OpenRouterModelsLoader } from "./openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./server.ts";
 import {
   resolveThreadStoreBudgets,
   RuntimeSettingsStore,
 } from "./settings-store.ts";
-import type { AdminBotInfo, AdminModelInfo } from "./types.ts";
+import type {
+  AdminBotInfo,
+  AdminModelEndpointInfo,
+  AdminModelInfo,
+} from "./types.ts";
 
 const DEMO_BOT_TOKEN = "000000:VESPER_DEMO_TOKEN";
 const DEMO_OWNER_ID = 100_424_242;
@@ -94,6 +99,147 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     supportsImages: true,
   },
 ];
+
+export const DEMO_OPENROUTER_ENDPOINTS: Readonly<
+  Record<string, readonly AdminModelEndpointInfo[]>
+> = {
+  "deepseek/deepseek-v4.1-flash": [
+    {
+      tag: "modelrun/fp8",
+      providerName: "ModelRun",
+      quantization: "fp8",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.14,
+      completionPricePerMillion: 0.42,
+      latencyMsP50: 450,
+      throughputTpsP50: 148,
+      uptimePercent: 100,
+      status: 0,
+    },
+    {
+      tag: "parasail/fast",
+      providerName: "Parasail",
+      quantization: "fp8",
+      serviceTier: "priority",
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.45,
+      completionPricePerMillion: 1.8,
+      latencyMsP50: 550,
+      throughputTpsP50: 162,
+      uptimePercent: 100,
+      status: 0,
+    },
+    {
+      tag: "deepinfra/fp8",
+      providerName: "DeepInfra",
+      quantization: "fp8",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.14,
+      completionPricePerMillion: 0.42,
+      latencyMsP50: 620,
+      throughputTpsP50: 112,
+      uptimePercent: 99.6,
+      status: 0,
+    },
+    {
+      tag: "modelrun/fp4",
+      providerName: "ModelRun",
+      quantization: "fp4",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.12,
+      completionPricePerMillion: 0.36,
+      latencyMsP50: 740,
+      throughputTpsP50: 134,
+      uptimePercent: 99.8,
+      status: 0,
+    },
+    {
+      tag: "particle-ai",
+      providerName: "Particle AI",
+      quantization: "fp8",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.15,
+      completionPricePerMillion: 0.45,
+      latencyMsP50: 4_000,
+      throughputTpsP50: 44,
+      uptimePercent: 98.2,
+      status: 0,
+    },
+  ],
+  "anthropic/claude-sonnet-4.6": [
+    {
+      tag: "anthropic",
+      providerName: "Anthropic",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_000_000,
+      promptPricePerMillion: 3,
+      completionPricePerMillion: 15,
+      latencyMsP50: 820,
+      throughputTpsP50: 76,
+      uptimePercent: 100,
+      status: 0,
+    },
+    {
+      tag: "google-vertex/global",
+      providerName: "Google",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_000_000,
+      promptPricePerMillion: 3,
+      completionPricePerMillion: 15,
+      latencyMsP50: 1_150,
+      throughputTpsP50: 68,
+      uptimePercent: 99.9,
+      status: 0,
+    },
+    {
+      tag: "amazon-bedrock",
+      providerName: "Amazon Bedrock",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_000_000,
+      promptPricePerMillion: 3,
+      completionPricePerMillion: 15,
+      latencyMsP50: 1_340,
+      throughputTpsP50: 62,
+      uptimePercent: 99.7,
+      status: 0,
+    },
+  ],
+  "google/gemini-2.5-flash": [
+    {
+      tag: "google-ai-studio",
+      providerName: "Google AI Studio",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.15,
+      completionPricePerMillion: 0.6,
+      latencyMsP50: 380,
+      throughputTpsP50: 185,
+      uptimePercent: 100,
+      status: 0,
+    },
+    {
+      tag: "google-vertex/global",
+      providerName: "Google",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.15,
+      completionPricePerMillion: 0.6,
+      latencyMsP50: 510,
+      throughputTpsP50: 164,
+      uptimePercent: 99.9,
+      status: 0,
+    },
+  ],
+};
 
 const DEFAULT_DEMO_HOST = "127.0.0.1";
 const DEFAULT_DEMO_PORT = 8788;
@@ -490,6 +636,7 @@ export async function startDemoAdminServer(options?: {
   port?: number | undefined;
   empty?: boolean | undefined;
   loadOpenRouterModels?: OpenRouterModelsLoader | undefined;
+  loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader | undefined;
 }): Promise<DemoAdminServerHandle> {
   const host = options?.host ?? DEFAULT_DEMO_HOST;
   const port = options?.port ?? DEFAULT_DEMO_PORT;
@@ -545,6 +692,9 @@ export async function startDemoAdminServer(options?: {
     loadOpenRouterModels:
       options?.loadOpenRouterModels ??
       (async () => [...DEMO_OPENROUTER_MODELS]),
+    loadOpenRouterModelEndpoints:
+      options?.loadOpenRouterModelEndpoints ??
+      (async (modelId) => [...(DEMO_OPENROUTER_ENDPOINTS[modelId] ?? [])]),
     demoShimScript: () => buildDemoShimScript(DEMO_BOT_TOKEN, DEMO_OWNER_ID),
   });
 

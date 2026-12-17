@@ -78,6 +78,7 @@ function createTestHarness(options?: {
     threadDetails: new Map(),
     modelCatalog: options?.modelCatalog ?? [],
     modelCatalogStatus: options?.modelCatalogStatus ?? "idle",
+    modelEndpointsByModel: new Map(),
   };
 
   let serverErrors: Record<string, string> = {};

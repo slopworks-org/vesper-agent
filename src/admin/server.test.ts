@@ -3,6 +3,7 @@ import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import { signInitData } from "./auth.test.ts";
+import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
 import type { OpenRouterModelsLoader } from "./openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./server.ts";
 import {
@@ -12,6 +13,8 @@ import {
 import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
+  AdminModelEndpointInfo,
+  AdminModelEndpointsResponse,
   AdminModelInfo,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
@@ -51,6 +54,52 @@ const DEFAULT_TEST_MODELS: AdminModelInfo[] = [
   },
 ];
 
+const DEFAULT_TEST_ENDPOINTS: Record<string, AdminModelEndpointInfo[]> = {
+  "deepseek/deepseek-v4.1-flash": [
+    {
+      tag: "modelrun/fp8",
+      providerName: "ModelRun",
+      quantization: "fp8",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.14,
+      completionPricePerMillion: 0.42,
+      latencyMsP50: 450,
+      throughputTpsP50: 148,
+      uptimePercent: 100,
+      status: 0,
+    },
+    {
+      tag: "particle-ai",
+      providerName: "Particle AI",
+      quantization: "fp8",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.15,
+      completionPricePerMillion: 0.45,
+      latencyMsP50: 4_000,
+      throughputTpsP50: 44,
+      uptimePercent: 98.2,
+      status: 0,
+    },
+  ],
+  "google/gemini-2.5-flash": [
+    {
+      tag: "google-ai-studio",
+      providerName: "Google AI Studio",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.15,
+      completionPricePerMillion: 0.6,
+      latencyMsP50: 380,
+      throughputTpsP50: 185,
+      uptimePercent: 100,
+      status: 0,
+    },
+  ],
+};
+
 let activeServer: AdminServerHandle | undefined;
 let activeStore: ChatThreadStore | undefined;
 
@@ -67,6 +116,8 @@ async function startTestAdminServer(options?: {
   webAppUrl?: string;
   loadOpenRouterModels?: OpenRouterModelsLoader;
   openRouterModelsCacheTtlMs?: number;
+  loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader;
+  openRouterEndpointsCacheTtlMs?: number;
 }) {
   let settingsStore: RuntimeSettingsStore | undefined;
   const store = new ChatThreadStore(":memory:", {
@@ -127,6 +178,10 @@ async function startTestAdminServer(options?: {
     loadOpenRouterModels:
       options?.loadOpenRouterModels ?? (async () => [...DEFAULT_TEST_MODELS]),
     openRouterModelsCacheTtlMs: options?.openRouterModelsCacheTtlMs,
+    loadOpenRouterModelEndpoints:
+      options?.loadOpenRouterModelEndpoints ??
+      (async (modelId) => [...(DEFAULT_TEST_ENDPOINTS[modelId] ?? [])]),
+    openRouterEndpointsCacheTtlMs: options?.openRouterEndpointsCacheTtlMs,
   });
   activeServer = handle;
 
@@ -616,5 +671,121 @@ describe("createAdminServer", () => {
       },
     );
     expect(fallbackSyntaxErrorRes.status).toBe(400);
+  });
+
+  test("serves GET /api/models/endpoints and validates pinned providers on PATCH /api/settings", async () => {
+    let endpointLoads = 0;
+    const { handle, ownerAuth, settingsStore } = await startTestAdminServer({
+      loadOpenRouterModelEndpoints: async (modelId) => {
+        endpointLoads += 1;
+        return [...(DEFAULT_TEST_ENDPOINTS[modelId] ?? [])];
+      },
+    });
+
+    // Rejects missing or malformed model query
+    const badQueryRes = await fetch(`${handle.url}/api/models/endpoints`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(badQueryRes.status).toBe(400);
+
+    // Returns sorted endpoints and caches
+    const res1 = await fetch(
+      `${handle.url}/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}`,
+      { headers: { Authorization: ownerAuth } },
+    );
+    expect(res1.status).toBe(200);
+    const body1 = (await res1.json()) as AdminModelEndpointsResponse;
+    expect(body1.available).toBe(true);
+    expect(body1.endpoints.map((e) => e.tag)).toEqual([
+      "modelrun/fp8",
+      "particle-ai",
+    ]);
+    expect(endpointLoads).toBe(1);
+
+    // refresh=1 bypasses cache
+    const res2 = await fetch(
+      `${handle.url}/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}&refresh=1`,
+      { headers: { Authorization: ownerAuth } },
+    );
+    expect(res2.status).toBe(200);
+    expect(endpointLoads).toBe(2);
+
+    // Accepts exact endpoint tag and base provider slug
+    const pinTagRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        modelProvider: "modelrun/fp8",
+        modelProviderAllowFallbacks: false,
+      }),
+    });
+    expect(pinTagRes.status).toBe(200);
+    expect(settingsStore.get().modelProvider).toBe("modelrun/fp8");
+
+    const pinBaseRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ modelProvider: "modelrun" }),
+    });
+    expect(pinBaseRes.status).toBe(200);
+    expect(settingsStore.get().modelProvider).toBe("modelrun");
+
+    // Rejects unavailable provider atomically
+    const invalidProviderRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        modelProvider: "nonexistent-provider",
+        repliesEnabled: false,
+      }),
+    });
+    expect(invalidProviderRes.status).toBe(400);
+    const invalidBody = (await invalidProviderRes.json()) as {
+      fieldErrors?: Record<string, string>;
+    };
+    expect(invalidBody.fieldErrors?.modelProvider).toBe(
+      "Provider is not available for this model.",
+    );
+    expect(settingsStore.get().repliesEnabled).toBe(true);
+    expect(settingsStore.get().modelProvider).toBe("modelrun");
+
+    // Rejects incompatible compaction provider and accepts valid one
+    const badCompactionProvider = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        compactionModel: "google/gemini-2.5-flash",
+        compactionProvider: "modelrun/fp8",
+      }),
+    });
+    expect(badCompactionProvider.status).toBe(400);
+
+    const goodCompactionProvider = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        compactionModel: "google/gemini-2.5-flash",
+        compactionProvider: "google-ai-studio",
+        compactionProviderAllowFallbacks: true,
+      }),
+    });
+    expect(goodCompactionProvider.status).toBe(200);
+    expect(settingsStore.get().compactionProvider).toBe("google-ai-studio");
+    expect(settingsStore.get().compactionProviderAllowFallbacks).toBe(true);
   });
 });

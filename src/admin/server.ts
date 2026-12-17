@@ -10,6 +10,11 @@ import { type Logger, serializeError } from "../log.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
 import {
+  createOpenRouterEndpointsCatalog,
+  type OpenRouterModelEndpointsLoader,
+  parseOpenRouterModelSlug,
+} from "./openrouter-endpoints.ts";
+import {
   createOpenRouterModelCatalog,
   type OpenRouterModelsLoader,
 } from "./openrouter-models.ts";
@@ -22,6 +27,7 @@ import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
+  AdminModelEndpointsResponse,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
   AdminSettingsResponse,
@@ -70,8 +76,11 @@ export interface AdminServerOptions {
   startedAt?: number | undefined;
   nowSec?: (() => number) | undefined;
   nowMs?: (() => number) | undefined;
+  openRouterApiKey?: string | undefined;
   loadOpenRouterModels?: OpenRouterModelsLoader | undefined;
   openRouterModelsCacheTtlMs?: number | undefined;
+  loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader | undefined;
+  openRouterEndpointsCacheTtlMs?: number | undefined;
   checkHealth?: (() => boolean) | undefined;
   logger?: Logger | undefined;
   demoShimScript?: (() => string) | undefined;
@@ -240,6 +249,13 @@ export async function createAdminServer(
     nowMs: options.nowMs,
     logger: options.logger,
   });
+  const endpointsCatalog = createOpenRouterEndpointsCatalog({
+    apiKey: options.openRouterApiKey,
+    loader: options.loadOpenRouterModelEndpoints,
+    ttlMs: options.openRouterEndpointsCacheTtlMs,
+    nowMs: options.nowMs,
+    logger: options.logger,
+  });
 
   const buildStatus = (): AdminStatus => ({
     appVersion: pkg.version,
@@ -277,6 +293,7 @@ export async function createAdminServer(
   const handleApiRequest = async (
     request: Request,
     pathname: string,
+    searchParams: URLSearchParams,
   ): Promise<Response> => {
     const rawInitData = parseTmaAuthorizationHeader(
       request.headers.get("authorization"),
@@ -330,6 +347,23 @@ export async function createAdminServer(
       return jsonResponse(payload);
     }
 
+    if (method === "GET" && pathname === "/api/models/endpoints") {
+      const rawModel = searchParams.get("model")?.trim() ?? "";
+      if (!parseOpenRouterModelSlug(rawModel)) {
+        return errorResponse(400, "Invalid OpenRouter model ID.");
+      }
+      const rawRefresh = searchParams.get("refresh")?.trim().toLowerCase();
+      const force = rawRefresh === "1" || rawRefresh === "true";
+      const result = await endpointsCatalog.getEndpoints(rawModel, { force });
+      const payload: AdminModelEndpointsResponse = {
+        model: result.model,
+        endpoints: result.endpoints,
+        available: result.available,
+        cachedAt: result.cachedAt,
+      };
+      return jsonResponse(payload);
+    }
+
     if (method === "PATCH" && pathname === "/api/settings") {
       try {
         const body = await readJsonBody(request);
@@ -355,6 +389,55 @@ export async function createAdminServer(
             ) {
               fieldErrors.compactionModel = "Unknown OpenRouter model ID.";
             }
+          }
+        }
+
+        const validatePrimaryProvider =
+          (Object.hasOwn(patchRecord, "modelProvider") ||
+            Object.hasOwn(patchRecord, "model")) &&
+          !fieldErrors.model &&
+          !fieldErrors.modelProvider &&
+          next.modelProvider !== null;
+        const validateCompactionProvider =
+          (Object.hasOwn(patchRecord, "compactionProvider") ||
+            Object.hasOwn(patchRecord, "compactionModel")) &&
+          !fieldErrors.compactionModel &&
+          !fieldErrors.compactionProvider &&
+          next.compactionModel !== null &&
+          next.compactionProvider !== null;
+
+        if (
+          validatePrimaryProvider &&
+          next.modelProvider !== null &&
+          parseOpenRouterModelSlug(next.model)
+        ) {
+          const endpoints = await endpointsCatalog.getEndpoints(next.model);
+          if (
+            endpoints.available &&
+            endpoints.endpoints.length > 0 &&
+            !endpoints.validSlugs.has(next.modelProvider)
+          ) {
+            fieldErrors.modelProvider =
+              "Provider is not available for this model.";
+          }
+        }
+
+        if (
+          validateCompactionProvider &&
+          next.compactionModel !== null &&
+          next.compactionProvider !== null &&
+          parseOpenRouterModelSlug(next.compactionModel)
+        ) {
+          const endpoints = await endpointsCatalog.getEndpoints(
+            next.compactionModel,
+          );
+          if (
+            endpoints.available &&
+            endpoints.endpoints.length > 0 &&
+            !endpoints.validSlugs.has(next.compactionProvider)
+          ) {
+            fieldErrors.compactionProvider =
+              "Provider is not available for this compaction model.";
           }
         }
 
@@ -552,7 +635,7 @@ export async function createAdminServer(
         }
 
         if (pathname.startsWith("/api/")) {
-          return await handleApiRequest(request, pathname);
+          return await handleApiRequest(request, pathname, url.searchParams);
         }
 
         if (

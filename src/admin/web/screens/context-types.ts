@@ -12,6 +12,10 @@ export interface ScreenContext {
     value: RuntimeSettings[K],
     options?: { rerender?: boolean; save?: DraftSaveMode },
   ) => void;
+  updateDraftBatch: (
+    patch: Partial<RuntimeSettings>,
+    options?: { rerender?: boolean; save?: DraftSaveMode },
+  ) => void;
   flushSave: () => void;
   rerender: () => void;
   showToast: (message: string) => void;
@@ -21,4 +25,8 @@ export interface ScreenContext {
   compactThread: (threadKey: string) => Promise<void>;
   clearThread: (threadKey: string) => Promise<void>;
   loadModelCatalog: (options?: { force?: boolean }) => Promise<void>;
+  loadModelEndpoints: (
+    model: string,
+    options?: { force?: boolean },
+  ) => Promise<void>;
 }

@@ -1,9 +1,14 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { RuntimeSettingsStore } from "../settings-store.ts";
-import type { AdminModelInfo } from "../types.ts";
+import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
 import {
+  filterEndpointSuggestions,
   filterModelSuggestions,
+  formatEndpointMetrics,
+  formatLatencyMs,
+  formatPricePerMillion,
+  formatProviderSummaryValue,
   formatShortModelName,
   validateDraftSettings,
 } from "./state.ts";
@@ -158,5 +163,84 @@ describe("validateDraftSettings model catalog validation", () => {
     expect(
       validateDraftSettings(draft, { validModelIds, saved }).compactionModel,
     ).toBe("Unknown OpenRouter model ID.");
+  });
+});
+
+describe("provider formatting, filtering, and validation helpers", () => {
+  const endpoints: AdminModelEndpointInfo[] = [
+    {
+      tag: "modelrun/fp8",
+      providerName: "ModelRun",
+      quantization: "fp8",
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.14,
+      completionPricePerMillion: 0.42,
+      latencyMsP50: 450,
+      throughputTpsP50: 148,
+      uptimePercent: 100,
+      status: 0,
+    },
+    {
+      tag: "particle-ai",
+      providerName: "Particle AI",
+      quantization: null,
+      serviceTier: null,
+      contextLength: 1_048_576,
+      promptPricePerMillion: 0.15,
+      completionPricePerMillion: 0.45,
+      latencyMsP50: 4_000,
+      throughputTpsP50: 44,
+      uptimePercent: 98.2,
+      status: 0,
+    },
+  ];
+
+  test("formats latencies, prices, endpoint metrics, and provider summaries", () => {
+    expect(formatLatencyMs(450)).toBe("0.45s");
+    expect(formatLatencyMs(740)).toBe("0.74s");
+    expect(formatLatencyMs(1_500)).toBe("1.5s");
+    expect(formatLatencyMs(4_000)).toBe("4s");
+    expect(formatLatencyMs(12_300)).toBe("12s");
+
+    expect(formatPricePerMillion(0)).toBe("$0");
+    expect(formatPricePerMillion(0.025)).toBe("$0.025");
+    expect(formatPricePerMillion(0.14)).toBe("$0.14");
+    expect(formatPricePerMillion(15)).toBe("$15");
+
+    expect(formatEndpointMetrics(endpoints[0]!)).toBe(
+      "modelrun/fp8 · 148 tok/s · $0.14/$0.42 · 100%",
+    );
+    expect(formatProviderSummaryValue(null, endpoints)).toBe("Auto");
+    expect(formatProviderSummaryValue("modelrun/fp8", endpoints)).toBe(
+      "ModelRun",
+    );
+    expect(formatProviderSummaryValue("modelrun", endpoints)).toBe("ModelRun");
+    expect(formatProviderSummaryValue("custom/tag", endpoints)).toBe(
+      "custom/tag",
+    );
+  });
+
+  test("filters endpoints by provider name, tag, quantization, and tier", () => {
+    expect(filterEndpointSuggestions(endpoints, "")).toHaveLength(2);
+    expect(
+      filterEndpointSuggestions(endpoints, "modelrun fp8").map((e) => e.tag),
+    ).toEqual(["modelrun/fp8"]);
+    expect(
+      filterEndpointSuggestions(endpoints, "particle").map((e) => e.tag),
+    ).toEqual(["particle-ai"]);
+  });
+
+  test("validates modelProvider and compactionProvider syntax in draft settings", () => {
+    const draft = makeDraft();
+    draft.modelProvider = "modelrun/fp8";
+    draft.compactionProvider = "google-ai-studio";
+    expect(validateDraftSettings(draft)).toEqual({});
+
+    draft.modelProvider = "bad provider";
+    draft.compactionProvider = "also bad";
+    const errors = validateDraftSettings(draft);
+    expect(errors.modelProvider).toBeDefined();
+    expect(errors.compactionProvider).toBeDefined();
   });
 });
