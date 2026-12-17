@@ -432,6 +432,60 @@ export function formatUptimePercent(percent: number): string {
   return percent >= 99.95 ? "100%" : `${Number(percent.toFixed(1))}%`;
 }
 
+const endpointMetrics = [
+  {
+    label: "First token",
+    key: "latencyMsP50",
+    format: formatLatencyMs,
+    higher: false,
+  },
+  {
+    label: "Throughput",
+    key: "throughputTpsP50",
+    format: (value: number) => `${Math.round(value)} tok/s`,
+    higher: true,
+  },
+  {
+    label: "Input / 1M",
+    key: "promptPricePerMillion",
+    format: formatPricePerMillion,
+    higher: false,
+  },
+  {
+    label: "Output / 1M",
+    key: "completionPricePerMillion",
+    format: formatPricePerMillion,
+    higher: false,
+  },
+  {
+    label: "Uptime",
+    key: "uptimePercent",
+    format: formatUptimePercent,
+    higher: true,
+  },
+] as const;
+
+export function getEndpointMetrics(
+  left: AdminModelEndpointInfo,
+  right?: AdminModelEndpointInfo,
+) {
+  return endpointMetrics.map(({ label, key, format, higher }) => {
+    const a = left[key];
+    const b = right?.[key] ?? null;
+    let winner: "left" | "right" | null = null;
+    if (a !== null && b !== null && a !== b) {
+      const leftWins = higher ? a > b : a < b;
+      winner = leftWins ? "left" : "right";
+    }
+    return {
+      label,
+      left: a === null ? null : format(a),
+      right: b === null ? null : format(b),
+      winner,
+    };
+  });
+}
+
 export function formatProviderSummaryValue(
   provider: string | null,
   endpoints?: readonly AdminModelEndpointInfo[],

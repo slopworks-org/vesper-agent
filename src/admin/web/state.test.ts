@@ -4,6 +4,7 @@ import { RuntimeSettingsStore } from "../settings-store.ts";
 import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
 import {
   filterEndpointSuggestions,
+  getEndpointMetrics,
   filterModelSuggestions,
   formatUptimePercent,
   formatLatencyMs,
@@ -219,6 +220,40 @@ describe("provider formatting, filtering, and validation helpers", () => {
     expect(formatProviderSummaryValue("custom/tag", endpoints)).toBe(
       "custom/tag",
     );
+  });
+
+  test("compares raw metrics in the correct direction and skips ties and missing values", () => {
+    const a = endpoints[0]!;
+    const b = {
+      ...a,
+      latencyMsP50: 300,
+      throughputTpsP50: 0,
+      promptPricePerMillion: 0,
+      completionPricePerMillion: null,
+      uptimePercent: 99,
+    };
+    expect(getEndpointMetrics(a, b).map((metric) => metric.winner)).toEqual([
+      "right",
+      "left",
+      "right",
+      null,
+      "left",
+    ]);
+    expect(getEndpointMetrics(b, a).map((metric) => metric.winner)).toEqual([
+      "left",
+      "right",
+      "left",
+      null,
+      "right",
+    ]);
+    expect(
+      getEndpointMetrics(a, a).every((metric) => metric.winner === null),
+    ).toBe(true);
+    expect(
+      getEndpointMetrics(a).every(
+        (metric) => metric.right === null && metric.winner === null,
+      ),
+    ).toBe(true);
   });
 
   test("filters endpoints by provider name, tag, quantization, and tier", () => {

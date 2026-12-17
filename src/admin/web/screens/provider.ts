@@ -8,154 +8,421 @@ import {
 } from "../components.ts";
 import {
   filterEndpointSuggestions,
-  formatPricePerMillion,
-  formatUptimePercent,
-  formatLatencyMs,
+  getEndpointMetrics,
   type ProviderTarget,
 } from "../state.ts";
 import { haptics } from "../tg.ts";
 import type { ScreenContext } from "./context-types.ts";
 
-const ENDPOINT_CHECKMARK_SVG = `<svg class="tg-checkmark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5l4 4 8-8.5"/></svg>`;
-
-let filterQuery = "";
+let challengerTag: string | null = null;
 let customSlugDraft = "";
 let customSlugError: string | null = null;
 
 export function resetProviderScreenState(): void {
-  filterQuery = "";
+  challengerTag = null;
   customSlugDraft = "";
   customSlugError = null;
 }
 
-function getLatencyToneClass(latencyMs: number): string {
-  if (latencyMs < 1_000) {
-    return " tg-endpoint-latency--ok";
-  }
-  if (latencyMs >= 2_500) {
-    return " tg-endpoint-latency--warn";
-  }
-  return "";
+function endpointName(endpoint: AdminModelEndpointInfo): string {
+  return [endpoint.providerName, endpoint.quantization?.toUpperCase()]
+    .filter(Boolean)
+    .join(" ");
 }
 
-function createEndpointRow(options: {
-  endpoint: AdminModelEndpointInfo;
-  selected: boolean;
-  onSelect: () => void;
-}): HTMLButtonElement {
-  const { endpoint, selected } = options;
-  const row = el("button", "tg-row tg-row--interactive tg-endpoint-row");
-  row.type = "button";
-  row.setAttribute("role", "radio");
-  row.setAttribute("aria-checked", String(selected));
-  row.dataset.endpointTag = endpoint.tag;
+function endpointGrade(endpoint: AdminModelEndpointInfo): string {
+  const tier = endpoint.serviceTier;
+  return [
+    endpoint.quantization?.toUpperCase(),
+    tier && tier.charAt(0).toUpperCase() + tier.slice(1),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
-  const main = el("div", "tg-row-main");
-  const titleLine = el("div", "tg-endpoint-title");
-  titleLine.appendChild(
-    el("span", "tg-row-label tg-endpoint-name", endpoint.providerName),
+function isDegraded(endpoint: AdminModelEndpointInfo): boolean {
+  return endpoint.status !== null && endpoint.status < 0;
+}
+
+function createAvatar(name: string): HTMLElement {
+  const tones = ["orange", "purple", "blue", "indigo", "gray", "green", "teal"];
+  let hash = 0;
+  for (const char of name) {
+    hash = (hash * 33 + char.charCodeAt(0)) >>> 0;
+  }
+  const initials = name
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .split(/[\s-]+/)
+    .slice(0, 2)
+    .map((word) => word.charAt(0))
+    .join("")
+    .toUpperCase();
+  const avatar = el(
+    "span",
+    `tg-icon-badge tg-icon-badge--${tones[hash % tones.length]} tg-endpoint-avatar`,
+    initials,
   );
+  avatar.setAttribute("aria-hidden", "true");
+  return avatar;
+}
 
-  if (endpoint.quantization) {
-    titleLine.appendChild(el("span", "tg-model-badge", endpoint.quantization));
-  }
-  if (endpoint.serviceTier) {
-    titleLine.appendChild(
-      el(
-        "span",
-        `tg-model-badge${
-          endpoint.serviceTier === "priority" ? " tg-model-badge--vision" : ""
-        }`,
-        endpoint.serviceTier,
-      ),
-    );
-  }
-  if (endpoint.status !== null && endpoint.status < 0) {
-    titleLine.appendChild(
-      el("span", "tg-pill tg-pill--warn tg-endpoint-pill", "Degraded"),
-    );
-  }
-  main.appendChild(titleLine);
-
-  main.appendChild(
-    el("span", "tg-row-subtitle tg-row-subtitle--mono", endpoint.tag),
+function pinButton(
+  endpoint: AdminModelEndpointInfo,
+  onPin: () => void,
+): HTMLButtonElement {
+  const button = el(
+    "button",
+    "tg-endpoint-pin",
+    `Pin ${endpointName(endpoint)}`,
   );
-  row.appendChild(main);
+  button.type = "button";
+  button.title = endpoint.tag;
+  button.addEventListener("click", onPin);
+  return button;
+}
 
-  const trailing = el("div", "tg-endpoint-trailing");
-  if (endpoint.latencyMsP50 !== null) {
-    const latencyEl = el(
-      "span",
-      `tg-endpoint-latency${getLatencyToneClass(endpoint.latencyMsP50)}`,
-      formatLatencyMs(endpoint.latencyMsP50),
-    );
-    latencyEl.title = "Median time to first token (last 30m)";
-    const latency = el("span", "tg-endpoint-stat");
-    latency.append(el("span", "tg-endpoint-caption", "TTFT"), latencyEl);
-    trailing.appendChild(latency);
-  }
-  trailing.insertAdjacentHTML("beforeend", ENDPOINT_CHECKMARK_SVG);
-  const check = trailing.lastElementChild;
-  if (check && selected) {
-    check.classList.add("tg-checkmark--visible");
-  }
-  row.appendChild(trailing);
-
-  const {
-    throughputTpsP50,
-    promptPricePerMillion,
-    completionPricePerMillion,
-    uptimePercent,
-  } = endpoint;
-  const speed =
-    throughputTpsP50 !== null && throughputTpsP50 > 0
-      ? Math.round(throughputTpsP50).toString()
-      : null;
-  if (
-    speed !== null ||
-    promptPricePerMillion !== null ||
-    completionPricePerMillion !== null ||
-    uptimePercent !== null
-  ) {
-    const stats = el("div", "tg-endpoint-stats");
-    const addStat = (label: string, value: string | null): void => {
-      const stat = el("span", "tg-endpoint-stat");
-      stat.append(
-        el("span", "tg-endpoint-caption", label),
-        el(
-          "span",
-          value === null ? "tg-endpoint-missing" : undefined,
-          value ?? "–",
-        ),
-      );
-      stats.appendChild(stat);
-    };
-    addStat("tok/s", speed);
-    addStat(
-      "Input / 1M",
-      promptPricePerMillion === null
-        ? null
-        : formatPricePerMillion(promptPricePerMillion),
-    );
-    addStat(
-      "Output / 1M",
-      completionPricePerMillion === null
-        ? null
-        : formatPricePerMillion(completionPricePerMillion),
-    );
-    addStat(
-      "Uptime",
-      uptimePercent === null ? null : formatUptimePercent(uptimePercent),
-    );
-    row.appendChild(stats);
-  }
-
-  row.addEventListener("click", () => {
-    haptics.selection();
-    options.onSelect();
+function openSheet(
+  host: HTMLElement,
+  opener: HTMLElement,
+  title: string,
+  render: (content: HTMLElement, dismiss: () => void) => void,
+): void {
+  const dialog = el("dialog", "tg-endpoint-dialog");
+  dialog.setAttribute("aria-label", title);
+  const sheet = el("div", "tg-endpoint-sheet");
+  const heading = el("div", "tg-endpoint-sheet-title", title);
+  const done = el("button", "tg-text-btn", "Done");
+  done.type = "button";
+  const dismiss = (): void => {
+    dialog.close?.();
+    host.replaceChildren();
+    opener.focus?.({ preventScroll: true });
+  };
+  done.addEventListener("click", dismiss);
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    dismiss();
   });
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dismiss();
+  });
+  heading.appendChild(done);
+  sheet.appendChild(heading);
+  render(sheet, dismiss);
+  dialog.appendChild(sheet);
+  host.replaceChildren(dialog);
+  // A modal dialog keeps keyboard focus and interactions inside the sheet.
+  if (typeof dialog.showModal === "function") {
+    dialog.showModal();
+  } else {
+    dialog.setAttribute("open", "");
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    done.focus?.();
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        dismiss();
+      } else if (event.key === "Tab") {
+        const last = Array.from(
+          dialog.querySelectorAll<HTMLElement>("button, input"),
+        ).at(-1);
+        if (last && event.target === (event.shiftKey ? done : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : done).focus();
+        }
+      }
+    });
+  }
+}
 
-  return row;
+function renderDetails(
+  sheet: HTMLElement,
+  endpoint: AdminModelEndpointInfo,
+  pinned: boolean,
+  onPin: () => void,
+): void {
+  const identity = el("div", "tg-endpoint-identity");
+  const name = el("div", "tg-row-main", endpoint.providerName);
+  name.appendChild(
+    el("span", "tg-row-subtitle", pinned ? "Pinned endpoint" : "OpenRouter"),
+  );
+  identity.append(createAvatar(endpoint.providerName), name);
+  const details = el("div", "tg-section");
+  const add = (
+    label: string,
+    value: string | null,
+    className = "tg-endpoint-value",
+  ): void => {
+    const row = el("div", "tg-row");
+    row.append(
+      el("span", undefined, label),
+      el("span", className, value ?? "—"),
+    );
+    details.appendChild(row);
+  };
+  add("Endpoint", endpoint.tag, "tg-endpoint-value tg-row-subtitle--mono");
+  add("Precision", endpointGrade(endpoint) || null);
+  if (endpoint.contextLength !== null) {
+    add(
+      "Context length",
+      `${endpoint.contextLength.toLocaleString("en-US")} tokens`,
+    );
+  }
+  if (isDegraded(endpoint)) {
+    add("Status", "Degraded", "tg-pill tg-pill--warn");
+  } else {
+    add("Status", endpoint.status === null ? "Unknown" : "Available");
+  }
+  for (const metric of getEndpointMetrics(endpoint)) {
+    add(metric.label, metric.left);
+  }
+  sheet.append(identity, details);
+  if (!pinned) sheet.appendChild(pinButton(endpoint, onPin));
+}
+
+function renderPicker(
+  sheet: HTMLElement,
+  challengers: AdminModelEndpointInfo[],
+  selected: AdminModelEndpointInfo,
+  choose: (endpoint: AdminModelEndpointInfo) => void,
+): void {
+  const input = el("input", "tg-endpoint-search");
+  input.type = "search";
+  input.placeholder = "Filter providers…";
+  input.setAttribute("aria-label", "Filter providers");
+  const results = el("div", "tg-section tg-endpoint-results");
+  results.setAttribute("role", "radiogroup");
+  results.setAttribute("aria-label", "Challengers");
+  const filter = (): void => {
+    const matches = filterEndpointSuggestions(challengers, input.value);
+    results.replaceChildren();
+    results.scrollTop = 0;
+    for (const endpoint of matches) {
+      const row = createRadioRow({
+        label: [
+          endpoint.providerName,
+          endpointGrade(endpoint),
+          isDegraded(endpoint) ? "Degraded" : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        subtitle: endpoint.tag,
+        monospaceSubtitle: true,
+        selected: endpoint === selected,
+        onSelect: () => choose(endpoint),
+      });
+      results.appendChild(row);
+    }
+    if (!matches.length) {
+      results.appendChild(
+        el("div", "tg-row tg-row--empty", "No matching endpoints."),
+      );
+    }
+  };
+  input.addEventListener("input", filter);
+  filter();
+  sheet.append(input, results);
+}
+
+function createEndpointHeader(
+  endpoint: AdminModelEndpointInfo,
+  label: "Pinned" | "First" | "Fastest" | "Compare" | "",
+  host: HTMLElement,
+  pin: (endpoint: AdminModelEndpointInfo) => void,
+): HTMLElement {
+  const cell = el("th");
+  cell.scope = "col";
+  const button = el("button", "tg-endpoint-header");
+  button.type = "button";
+  button.setAttribute("aria-haspopup", "dialog");
+  button.title = `Details for ${endpoint.tag}`;
+  const role = el("span", "tg-endpoint-role", label);
+  if (label === "Pinned") {
+    role.classList.add("tg-endpoint-role--pinned");
+    role.insertAdjacentHTML(
+      "afterbegin",
+      '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="m15 3 6 6-2 1-4 4v4l-3-3-7 7-2-2 7-7-4-4h4l4-4z"/></svg>',
+    );
+  }
+  if (label) button.appendChild(role);
+  button.append(
+    createAvatar(endpoint.providerName),
+    el("strong", undefined, endpoint.providerName),
+  );
+  const grade = endpointGrade(endpoint);
+  if (grade) button.appendChild(el("span", "tg-row-subtitle", grade));
+  if (isDegraded(endpoint)) {
+    button.appendChild(el("span", "tg-pill tg-pill--warn", "Degraded"));
+  }
+  button.addEventListener("click", () => {
+    openSheet(host, button, "Endpoint details", (sheet, dismiss) => {
+      renderDetails(sheet, endpoint, label === "Pinned", () => {
+        dismiss();
+        pin(endpoint);
+      });
+    });
+  });
+  cell.appendChild(button);
+  return cell;
+}
+
+function appendMetricRows(
+  table: HTMLTableElement,
+  left: AdminModelEndpointInfo,
+  right: AdminModelEndpointInfo | undefined,
+): void {
+  for (const metric of getEndpointMetrics(left, right)) {
+    if (metric.left === null && metric.right === null) continue;
+    const row = el("tr");
+    const label = el("th", undefined, metric.label);
+    label.scope = "row";
+    row.appendChild(label);
+    const addCell = (value: string | null, best: boolean): void => {
+      const cell = el(
+        "td",
+        best ? "tg-endpoint-best" : undefined,
+        value ?? "—",
+      );
+      if (best) cell.setAttribute("aria-label", `${value}, better result`);
+      row.appendChild(cell);
+    };
+    addCell(metric.left, metric.winner === "left");
+    if (right) addCell(metric.right, metric.winner === "right");
+    table.appendChild(row);
+  }
+}
+
+function renderComparison(
+  section: HTMLElement,
+  card: HTMLElement,
+  endpoints: AdminModelEndpointInfo[],
+  pinned: AdminModelEndpointInfo | undefined,
+  selectProvider: (tag: string) => void,
+): void {
+  // The catalog already ranks healthy endpoints first, then by median latency.
+  const left = pinned ?? endpoints[0]!;
+  const challengers = endpoints.filter((endpoint) => endpoint !== left);
+  const host = el("div");
+  const actions = el("div", "tg-endpoint-actions");
+  const table = el("table", "tg-endpoint-table");
+  table.setAttribute("aria-label", "Endpoint metrics");
+  card.appendChild(table);
+  const pager = el("div", "tg-endpoint-pager");
+  const jump = endpoints.length > 5;
+  const position = el(jump ? "button" : "span", "tg-endpoint-position");
+  const announcement = el("span", "tg-endpoint-announcement");
+  announcement.setAttribute("role", "status");
+  let index = Math.max(
+    0,
+    challengers.findIndex((endpoint) => endpoint.tag === challengerTag),
+  );
+
+  const pin = (endpoint: AdminModelEndpointInfo): void => {
+    haptics.selection();
+    challengerTag =
+      endpoint === left ? (challengers[index]?.tag ?? null) : left.tag;
+    selectProvider(endpoint.tag);
+    document
+      .querySelector?.<HTMLButtonElement>(".tg-endpoint-header")
+      ?.focus?.({ preventScroll: true });
+  };
+
+  const draw = (): void => {
+    const right = challengers[index];
+    challengerTag = right?.tag ?? null;
+    const head = el("tr");
+    const role = pinned
+      ? "Pinned"
+      : !right
+        ? ""
+        : left.latencyMsP50 === null
+          ? "First"
+          : "Fastest";
+    head.append(
+      el("th", undefined, "Endpoint"),
+      createEndpointHeader(left, role, host, pin),
+    );
+    if (right) {
+      head.appendChild(createEndpointHeader(right, "Compare", host, pin));
+    }
+    table.replaceChildren(head);
+    appendMetricRows(table, left, right);
+    actions.replaceChildren();
+    if (!pinned) actions.appendChild(pinButton(left, () => pin(left)));
+    if (!right) return;
+    actions.appendChild(pinButton(right, () => pin(right)));
+    const count = challengers.length;
+    const progress = `${index + 1} / ${count}`;
+    position.replaceChildren();
+    if (count > 7) {
+      position.textContent = progress;
+    } else {
+      challengers.forEach((_, i) => {
+        position.appendChild(
+          el(
+            "span",
+            i === index
+              ? "tg-endpoint-dot tg-endpoint-dot--active"
+              : "tg-endpoint-dot",
+          ),
+        );
+      });
+    }
+    if (jump) {
+      position.setAttribute(
+        "aria-label",
+        `Choose endpoint to compare, ${progress}`,
+      );
+    }
+    announcement.textContent = `Comparing with ${endpointName(right)}, ${progress}`;
+  };
+
+  const change = (next: number): void => {
+    index = (next + challengers.length) % challengers.length;
+    draw();
+  };
+
+  if (challengers.length > 1) {
+    const arrow = (step: number): HTMLButtonElement => {
+      const button = el("button", "tg-text-btn");
+      button.type = "button";
+      button.setAttribute(
+        "aria-label",
+        step < 0 ? "Previous endpoint" : "Next endpoint",
+      );
+      button.addEventListener("click", () => {
+        haptics.selection();
+        change(index + step);
+      });
+      return button;
+    };
+    if (jump) {
+      position.setAttribute("type", "button");
+      position.setAttribute("aria-haspopup", "dialog");
+      position.addEventListener("click", () => {
+        openSheet(host, position, "Compare with", (sheet, dismiss) => {
+          renderPicker(sheet, challengers, challengers[index]!, (endpoint) => {
+            dismiss();
+            change(challengers.indexOf(endpoint));
+          });
+        });
+      });
+    }
+    pager.append(arrow(-1), position, arrow(1));
+    section.appendChild(pager);
+  }
+  draw();
+  section.append(actions, announcement, host);
+  section.appendChild(
+    el(
+      "p",
+      "tg-section-footer",
+      challengers.length
+        ? "Blue values show the better result. Tap a provider name for endpoint details."
+        : "Tap the provider name for endpoint details.",
+    ),
+  );
 }
 
 export function renderProviderScreen(
@@ -223,6 +490,7 @@ export function renderProviderScreen(
     if (nextProvider === currentProvider) {
       return;
     }
+    if (nextProvider === null) challengerTag = null;
     ctx.updateDraft(providerKey, nextProvider, {
       rerender: true,
       save: "immediate",
@@ -239,11 +507,9 @@ export function renderProviderScreen(
     }),
   ];
 
-  const matchesListedEndpoint =
-    currentProvider !== null &&
-    endpoints.some((endpoint) => endpoint.tag === currentProvider);
+  const pinned = endpoints.find((endpoint) => endpoint.tag === currentProvider);
 
-  if (currentProvider !== null && !matchesListedEndpoint) {
+  if (currentProvider !== null && !pinned) {
     const matchesBaseProvider = endpoints.some(
       (endpoint) => endpoint.tag.split("/")[0] === currentProvider,
     );
@@ -284,7 +550,7 @@ export function renderProviderScreen(
         label: "Allow Fallbacks",
         subtitle: allowFallbacks
           ? "Fall back to other providers if this endpoint is unavailable"
-          : "Strict pin — fail instead of routing to other providers",
+          : "Fail if this provider is unavailable",
         checked: allowFallbacks,
         onChange: (checked) => {
           ctx.updateDraft(fallbacksKey, checked, {
@@ -316,9 +582,6 @@ export function renderProviderScreen(
     void ctx.loadModelEndpoints(modelId, { force: true });
   });
 
-  const hasLatencyMetrics = endpoints.some(
-    (endpoint) => endpoint.latencyMsP50 !== null,
-  );
   const endpointsHeader =
     endpoints.length > 0 ? `Endpoints (${endpoints.length})` : "Endpoints";
 
@@ -326,62 +589,19 @@ export function renderProviderScreen(
     header: endpointsHeader,
     headerAction: refreshBtn,
     rows: [],
-    footer: hasLatencyMetrics
-      ? "Sorted by p50 time to first token (last 30m)."
-      : undefined,
   });
   const endpointsCard = endpointsSection.querySelector(
     ".tg-section",
   ) as HTMLElement;
 
   if (endpoints.length > 0) {
-    const listContainer = el("div", "tg-endpoint-list");
-
-    const renderEndpointRows = (): void => {
-      listContainer.replaceChildren();
-      const filtered = filterEndpointSuggestions(endpoints, filterQuery);
-      if (filtered.length === 0) {
-        const emptyRow = el("div", "tg-row tg-row--empty");
-        emptyRow.appendChild(
-          el("span", "tg-row-subtitle", "No matching endpoints."),
-        );
-        listContainer.appendChild(emptyRow);
-        return;
-      }
-      for (const endpoint of filtered) {
-        listContainer.appendChild(
-          createEndpointRow({
-            endpoint,
-            selected: currentProvider === endpoint.tag,
-            onSelect: () => selectProvider(endpoint.tag),
-          }),
-        );
-      }
-    };
-
-    if (endpoints.length > 6) {
-      const filterRow = el("div", "tg-row tg-model-combobox-row");
-      const filterInput = el(
-        "input",
-        "tg-inline-input tg-inline-input--left tg-endpoint-filter-input",
-      );
-      filterInput.type = "text";
-      filterInput.value = filterQuery;
-      filterInput.placeholder = "Filter providers…";
-      filterInput.autocomplete = "off";
-      filterInput.autocapitalize = "off";
-      filterInput.spellcheck = false;
-      filterInput.dataset.providerFilter = "1";
-      filterInput.addEventListener("input", () => {
-        filterQuery = filterInput.value;
-        renderEndpointRows();
-      });
-      filterRow.appendChild(filterInput);
-      endpointsCard.appendChild(filterRow);
-    }
-
-    renderEndpointRows();
-    endpointsCard.appendChild(listContainer);
+    renderComparison(
+      endpointsSection,
+      endpointsCard,
+      endpoints,
+      pinned,
+      selectProvider,
+    );
   } else if (status === "loading") {
     const loadingRow = el("div", "tg-row tg-row--empty");
     loadingRow.appendChild(
