@@ -428,29 +428,8 @@ export function formatPricePerMillion(price: number): string {
   return `$${Number(price.toFixed(3))}`;
 }
 
-export function formatEndpointMetrics(
-  endpoint: AdminModelEndpointInfo,
-): string {
-  const parts: string[] = [endpoint.tag];
-  if (endpoint.throughputTpsP50 !== null && endpoint.throughputTpsP50 > 0) {
-    parts.push(`${Math.round(endpoint.throughputTpsP50)} tok/s`);
-  }
-  if (
-    endpoint.promptPricePerMillion !== null &&
-    endpoint.completionPricePerMillion !== null
-  ) {
-    parts.push(
-      `${formatPricePerMillion(endpoint.promptPricePerMillion)}/${formatPricePerMillion(endpoint.completionPricePerMillion)}`,
-    );
-  }
-  if (endpoint.uptimePercent !== null) {
-    const rounded =
-      endpoint.uptimePercent >= 99.95
-        ? "100"
-        : Number(endpoint.uptimePercent.toFixed(1)).toString();
-    parts.push(`${rounded}%`);
-  }
-  return parts.join(" · ");
+export function formatUptimePercent(percent: number): string {
+  return percent >= 99.95 ? "100%" : `${Number(percent.toFixed(1))}%`;
 }
 
 export function formatProviderSummaryValue(

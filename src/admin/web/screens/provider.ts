@@ -8,7 +8,8 @@ import {
 } from "../components.ts";
 import {
   filterEndpointSuggestions,
-  formatEndpointMetrics,
+  formatPricePerMillion,
+  formatUptimePercent,
   formatLatencyMs,
   type ProviderTarget,
 } from "../state.ts";
@@ -77,11 +78,7 @@ function createEndpointRow(options: {
   main.appendChild(titleLine);
 
   main.appendChild(
-    el(
-      "span",
-      "tg-row-subtitle tg-row-subtitle--mono",
-      formatEndpointMetrics(endpoint),
-    ),
+    el("span", "tg-row-subtitle tg-row-subtitle--mono", endpoint.tag),
   );
   row.appendChild(main);
 
@@ -93,7 +90,9 @@ function createEndpointRow(options: {
       formatLatencyMs(endpoint.latencyMsP50),
     );
     latencyEl.title = "Median time to first token (last 30m)";
-    trailing.appendChild(latencyEl);
+    const latency = el("span", "tg-endpoint-stat");
+    latency.append(el("span", "tg-endpoint-caption", "TTFT"), latencyEl);
+    trailing.appendChild(latency);
   }
   trailing.insertAdjacentHTML("beforeend", ENDPOINT_CHECKMARK_SVG);
   const check = trailing.lastElementChild;
@@ -101,6 +100,55 @@ function createEndpointRow(options: {
     check.classList.add("tg-checkmark--visible");
   }
   row.appendChild(trailing);
+
+  const {
+    throughputTpsP50,
+    promptPricePerMillion,
+    completionPricePerMillion,
+    uptimePercent,
+  } = endpoint;
+  const speed =
+    throughputTpsP50 !== null && throughputTpsP50 > 0
+      ? Math.round(throughputTpsP50).toString()
+      : null;
+  if (
+    speed !== null ||
+    promptPricePerMillion !== null ||
+    completionPricePerMillion !== null ||
+    uptimePercent !== null
+  ) {
+    const stats = el("div", "tg-endpoint-stats");
+    const addStat = (label: string, value: string | null): void => {
+      const stat = el("span", "tg-endpoint-stat");
+      stat.append(
+        el("span", "tg-endpoint-caption", label),
+        el(
+          "span",
+          value === null ? "tg-endpoint-missing" : undefined,
+          value ?? "–",
+        ),
+      );
+      stats.appendChild(stat);
+    };
+    addStat("tok/s", speed);
+    addStat(
+      "Input / 1M",
+      promptPricePerMillion === null
+        ? null
+        : formatPricePerMillion(promptPricePerMillion),
+    );
+    addStat(
+      "Output / 1M",
+      completionPricePerMillion === null
+        ? null
+        : formatPricePerMillion(completionPricePerMillion),
+    );
+    addStat(
+      "Uptime",
+      uptimePercent === null ? null : formatUptimePercent(uptimePercent),
+    );
+    row.appendChild(stats);
+  }
 
   row.addEventListener("click", () => {
     haptics.selection();

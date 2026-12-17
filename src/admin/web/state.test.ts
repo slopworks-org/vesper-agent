@@ -5,7 +5,7 @@ import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
 import {
   filterEndpointSuggestions,
   filterModelSuggestions,
-  formatEndpointMetrics,
+  formatUptimePercent,
   formatLatencyMs,
   formatPricePerMillion,
   formatProviderSummaryValue,
@@ -208,9 +208,9 @@ describe("provider formatting, filtering, and validation helpers", () => {
     expect(formatPricePerMillion(0.14)).toBe("$0.14");
     expect(formatPricePerMillion(15)).toBe("$15");
 
-    expect(formatEndpointMetrics(endpoints[0]!)).toBe(
-      "modelrun/fp8 · 148 tok/s · $0.14/$0.42 · 100%",
-    );
+    expect(formatUptimePercent(99.95)).toBe("100%");
+    expect(formatUptimePercent(99.94)).toBe("99.9%");
+    expect(formatUptimePercent(0)).toBe("0%");
     expect(formatProviderSummaryValue(null, endpoints)).toBe("Auto");
     expect(formatProviderSummaryValue("modelrun/fp8", endpoints)).toBe(
       "ModelRun",

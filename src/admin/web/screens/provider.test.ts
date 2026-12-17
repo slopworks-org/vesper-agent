@@ -384,6 +384,34 @@ function createHarness(options?: {
 }
 
 describe("renderProviderScreen", () => {
+  test("keeps partial prices aligned and omits empty telemetry", () => {
+    const empty = {
+      ...SAMPLE_ENDPOINTS[0]!,
+      latencyMsP50: null,
+      throughputTpsP50: null,
+      promptPricePerMillion: null,
+      completionPricePerMillion: null,
+      uptimePercent: null,
+      status: -1,
+    };
+    const h = createHarness({
+      endpointsEntry: {
+        endpoints: [
+          empty,
+          { ...empty, tag: "other", completionPricePerMillion: 0 },
+        ],
+        status: "ready",
+        cachedAt: Date.now(),
+      },
+    });
+    const rows = h.getRoot().querySelectorAll(".tg-endpoint-row");
+    expect(rows[0]!.textContent).toContain("Degraded");
+    expect(rows[0]!.querySelector(".tg-endpoint-stats")).toBeNull();
+    expect(rows[0]!.querySelector(".tg-endpoint-latency")).toBeNull();
+    expect(rows[1]!.querySelectorAll(".tg-endpoint-missing")).toHaveLength(3);
+    expect(rows[1]!.textContent).toContain("Output / 1M$0");
+  });
+
   test("lists endpoints with TTFT latency, pins endpoint on tap, reveals Allow Fallbacks toggle, and resets to Automatic", () => {
     const h = createHarness({
       endpointsEntry: {
@@ -399,6 +427,26 @@ describe("renderProviderScreen", () => {
     expect(endpointRows[0]!.textContent).toContain("0.45s");
     expect(endpointRows[1]!.textContent).toContain("Particle AI");
     expect(endpointRows[1]!.textContent).toContain("4s");
+
+    expect(
+      endpointRows[0]!.querySelector(".tg-row-subtitle")?.textContent,
+    ).toBe("modelrun/fp8");
+    expect(
+      endpointRows[0]!
+        .querySelector(".tg-endpoint-stats")
+        ?.children.map((cell) => cell.textContent),
+    ).toEqual([
+      "tok/s148",
+      "Input / 1M$0.14",
+      "Output / 1M$0.42",
+      "Uptime100%",
+    ]);
+    expect(
+      endpointRows[0]!.querySelector(".tg-endpoint-latency--ok")?.textContent,
+    ).toBe("0.45s");
+    expect(
+      endpointRows[1]!.querySelector(".tg-endpoint-latency--warn")?.textContent,
+    ).toBe("4s");
 
     // Allow Fallbacks toggle is hidden while Automatic
     expect(h.getRoot().querySelectorAll('[role="switch"]')).toHaveLength(0);

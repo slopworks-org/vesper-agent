@@ -1444,7 +1444,43 @@ textarea {
 }
 
 .tg-endpoint-row {
-  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 9px 8px;
+  padding-block: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-endpoint-stats {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 0.8fr 1fr 1.15fr 0.85fr;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.tg-endpoint-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.tg-endpoint-stats > :last-child,
+.tg-endpoint-trailing {
+  text-align: right;
+}
+
+.tg-endpoint-caption,
+.tg-endpoint-missing {
+  color: var(--subtitle);
+  font-weight: 400;
+}
+
+.tg-endpoint-caption {
+  font-size: 11px;
 }
 
 .tg-endpoint-title {
@@ -1471,10 +1507,8 @@ textarea {
 }
 
 .tg-endpoint-latency {
-  font-size: 14px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  color: var(--subtitle);
+  font-size: 16px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
