@@ -29,4 +29,17 @@ export interface ScreenContext {
     model: string,
     options?: { force?: boolean },
   ) => Promise<void>;
+  loadKarmaUsers: (force?: boolean) => Promise<void>;
+  loadDecisionModels: (forceRefresh?: boolean) => Promise<void>;
+  loadKarmaUserDetail: (userId: number, force?: boolean) => Promise<void>;
+  adjustKarmaUser: (
+    userId: number,
+    body: {
+      delta?: number | undefined;
+      score?: number | undefined;
+      unblock?: boolean | undefined;
+      note?: string | undefined;
+    },
+  ) => Promise<boolean>;
+  resetKarmaUser: (userId: number) => Promise<boolean>;
 }

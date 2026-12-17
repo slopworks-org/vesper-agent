@@ -3,10 +3,25 @@ import { type Logger, serializeError } from "../log.ts";
 import type { AdminModelInfo, AdminModelReasoningInfo } from "./types.ts";
 
 export const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
+export const OPENROUTER_DECISION_MODELS_URL =
+  "https://openrouter.ai/api/v1/models?output_modalities=decisions";
 const DEFAULT_MODELS_CACHE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_MODELS_FETCH_TIMEOUT_MS = 8_000;
 
 export type OpenRouterModelsLoader = () => Promise<AdminModelInfo[]>;
+
+export interface FetchOpenRouterModelsOptions {
+  fetchFn?: typeof fetch | undefined;
+  url?: string | undefined;
+  timeoutMs?: number | undefined;
+}
+
+export interface OpenRouterModelCatalogOptions {
+  loader?: OpenRouterModelsLoader | undefined;
+  ttlMs?: number | undefined;
+  nowMs?: (() => number) | undefined;
+  logger?: Logger | undefined;
+}
 
 export interface OpenRouterModelCatalogResult {
   models: AdminModelInfo[];
@@ -168,11 +183,9 @@ function deduplicateModels(items: readonly AdminModelInfo[]): {
   return { models, idSet };
 }
 
-export async function fetchOpenRouterModels(options?: {
-  fetchFn?: typeof fetch | undefined;
-  url?: string | undefined;
-  timeoutMs?: number | undefined;
-}): Promise<AdminModelInfo[]> {
+export async function fetchOpenRouterModels(
+  options?: FetchOpenRouterModelsOptions,
+): Promise<AdminModelInfo[]> {
   const fetchFn = options?.fetchFn ?? fetch;
   const url = options?.url ?? OPENROUTER_MODELS_URL;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_MODELS_FETCH_TIMEOUT_MS;
@@ -257,13 +270,21 @@ export async function fetchOpenRouterModels(options?: {
   return models;
 }
 
-export function createOpenRouterModelCatalog(options?: {
-  loader?: OpenRouterModelsLoader | undefined;
-  ttlMs?: number | undefined;
-  nowMs?: (() => number) | undefined;
-  logger?: Logger | undefined;
-}): {
-  getCatalog: () => Promise<OpenRouterModelCatalogResult>;
+export function fetchOpenRouterDecisionModels(
+  options?: FetchOpenRouterModelsOptions,
+): Promise<AdminModelInfo[]> {
+  return fetchOpenRouterModels({
+    ...options,
+    url: options?.url ?? OPENROUTER_DECISION_MODELS_URL,
+  });
+}
+
+export function createOpenRouterModelCatalog(
+  options?: OpenRouterModelCatalogOptions,
+): {
+  getCatalog: (getOptions?: {
+    forceRefresh?: boolean | undefined;
+  }) => Promise<OpenRouterModelCatalogResult>;
 } {
   const loader = options?.loader ?? (() => fetchOpenRouterModels());
   const ttlMs = options?.ttlMs ?? DEFAULT_MODELS_CACHE_TTL_MS;
@@ -278,9 +299,12 @@ export function createOpenRouterModelCatalog(options?: {
   let inFlight: Promise<OpenRouterModelCatalogResult> | null = null;
 
   return {
-    async getCatalog(): Promise<OpenRouterModelCatalogResult> {
+    async getCatalog(getOptions?: {
+      forceRefresh?: boolean | undefined;
+    }): Promise<OpenRouterModelCatalogResult> {
+      const forceRefresh = getOptions?.forceRefresh === true;
       const now = nowMs();
-      if (cached !== null && now - cached.cachedAt < ttlMs) {
+      if (!forceRefresh && cached !== null && now - cached.cachedAt < ttlMs) {
         return {
           models: cached.models,
           idSet: cached.idSet,
@@ -334,4 +358,17 @@ export function createOpenRouterModelCatalog(options?: {
       return inFlight;
     },
   };
+}
+
+export function createOpenRouterDecisionModelCatalog(
+  options?: OpenRouterModelCatalogOptions,
+): {
+  getCatalog: (getOptions?: {
+    forceRefresh?: boolean | undefined;
+  }) => Promise<OpenRouterModelCatalogResult>;
+} {
+  return createOpenRouterModelCatalog({
+    ...options,
+    loader: options?.loader ?? (() => fetchOpenRouterDecisionModels()),
+  });
 }

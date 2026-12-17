@@ -1,4 +1,5 @@
 import type { BotFullInfo } from "grammy/types";
+import { createOpenRouterDecisionModelCatalog } from "./admin/openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./admin/server.ts";
 import {
   resolveThreadStoreBudgets,
@@ -17,6 +18,8 @@ import {
   createHealthServer,
   type HealthServerHandle,
 } from "./health-server.ts";
+import { createKarmaEvaluator } from "./karma-evaluator.ts";
+import { KarmaStore } from "./karma-store.ts";
 import { createLogger, resolveLogFormat, serializeError } from "./log.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
@@ -92,6 +95,19 @@ async function main(): Promise<void> {
     },
   });
 
+  const karmaStore = new KarmaStore(store.getDatabase());
+  const karmaEvaluator = createKarmaEvaluator({
+    apiKey: config.openRouterApiKey,
+    getSettings: () => {
+      const live = settingsStore.get();
+      return {
+        model: live.karmaModel,
+        confidenceThreshold: live.karmaConfidenceThreshold,
+      };
+    },
+    logger,
+  });
+
   const withThreadLock = createThreadLockRunner();
   const bot = createBot(config.telegramBotToken, agent, store, undefined, {
     settingsStore,
@@ -103,6 +119,8 @@ async function main(): Promise<void> {
       : undefined,
     withThreadLock,
     logger,
+    karmaStore,
+    karmaEvaluator,
   });
 
   let latestBotInfo: BotFullInfo | undefined;
@@ -167,6 +185,8 @@ async function main(): Promise<void> {
         openRouterApiKey: config.openRouterApiKey,
         store,
         settingsStore,
+        karmaStore,
+        decisionModelCatalog: createOpenRouterDecisionModelCatalog({ logger }),
         agent,
         withThreadLock,
         checkHealth,

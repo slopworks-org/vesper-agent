@@ -1,4 +1,9 @@
 import type { AgentReasoningEffort, AgentServiceTier } from "../../agent.ts";
+import type {
+  KarmaEventRecord,
+  KarmaSummary,
+  KarmaUserState,
+} from "../../karma-store.ts";
 import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
@@ -21,6 +26,8 @@ export type Route =
   | { name: "media" }
   | { name: "threads" }
   | { name: "thread-detail"; threadKey: string }
+  | { name: "karma" }
+  | { name: "karma-user"; userId: number }
   | { name: "diagnostics" };
 
 export interface ModelEndpointsEntry {
@@ -42,6 +49,21 @@ export interface AppData {
   modelCatalog: AdminModelInfo[];
   modelCatalogStatus: "idle" | "loading" | "ready" | "unavailable";
   modelEndpointsByModel: Map<string, ModelEndpointsEntry>;
+  karmaSummary: KarmaSummary;
+  karmaUsers: KarmaUserState[];
+  karmaUsersLoaded: boolean;
+  karmaUsersLoading: boolean;
+  karmaUsersError: string | null;
+  decisionModels: AdminModelInfo[];
+  decisionModelsAvailable: boolean;
+  decisionModelsLoading: boolean;
+  karmaUserDetails: Record<
+    number,
+    { user: KarmaUserState; tracked: boolean; events: KarmaEventRecord[] }
+  >;
+  karmaUserDetailLoading: number | null;
+  karmaUserDetailError: string | null;
+  karmaUserBusy: boolean;
 }
 
 const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
@@ -73,6 +95,20 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "maxPhotoDimension",
   "mediaGroupDebounceMs",
   "mediaGroupMaxWaitMs",
+  "karmaEnabled",
+  "karmaModel",
+  "karmaWarningThreshold",
+  "karmaCooldownThreshold",
+  "karmaCooldownMinutes",
+  "karmaRecoveryPerDay",
+  "karmaRecoveryPauseHours",
+  "karmaPenaltyMild",
+  "karmaPenaltyModerate",
+  "karmaPenaltySevere",
+  "karmaFirstBlockDays",
+  "karmaSecondBlockDays",
+  "karmaProbationScore",
+  "karmaConfidenceThreshold",
 ];
 
 export function cloneRuntimeSettings(
@@ -169,6 +205,7 @@ export function validateDraftSettings(
   draft: RuntimeSettings,
   options?: {
     validModelIds?: ReadonlySet<string> | null | undefined;
+    validDecisionModelIds?: ReadonlySet<string> | null | undefined;
     saved?: RuntimeSettings | null | undefined;
   },
 ): Record<string, string> {
@@ -379,6 +416,166 @@ export function validateDraftSettings(
   ) {
     errors.mediaGroupMaxWaitMs =
       "Max wait time must be at least the debounce delay.";
+  }
+
+  if (typeof draft.karmaEnabled !== "boolean") {
+    errors.karmaEnabled = "Must be true or false.";
+  }
+
+  const validDecisionModelIds = options?.validDecisionModelIds ?? null;
+  const karmaModel = draft.karmaModel.trim();
+  const karmaModelChangedFromSaved =
+    !saved || karmaModel !== saved.karmaModel.trim();
+  if (
+    karmaModel.length === 0 ||
+    karmaModel.length > 200 ||
+    /\s/.test(karmaModel)
+  ) {
+    errors.karmaModel = "Enter a valid OpenRouter model ID without spaces.";
+  } else if (
+    validDecisionModelIds !== null &&
+    karmaModelChangedFromSaved &&
+    !validDecisionModelIds.has(karmaModel)
+  ) {
+    errors.karmaModel = "Unknown OpenRouter model ID.";
+  }
+
+  const karmaIntegerSpecs: ReadonlyArray<{
+    key:
+      | "karmaWarningThreshold"
+      | "karmaCooldownThreshold"
+      | "karmaCooldownMinutes"
+      | "karmaRecoveryPerDay"
+      | "karmaRecoveryPauseHours"
+      | "karmaPenaltyMild"
+      | "karmaPenaltyModerate"
+      | "karmaPenaltySevere"
+      | "karmaFirstBlockDays"
+      | "karmaSecondBlockDays"
+      | "karmaProbationScore"
+      | "karmaConfidenceThreshold";
+    min: number;
+    max: number;
+    label: string;
+  }> = [
+    {
+      key: "karmaWarningThreshold",
+      min: 10,
+      max: 80,
+      label: "Karma warning threshold",
+    },
+    {
+      key: "karmaCooldownThreshold",
+      min: 1,
+      max: 70,
+      label: "Karma cooldown threshold",
+    },
+    {
+      key: "karmaCooldownMinutes",
+      min: 1,
+      max: 1_440,
+      label: "Karma cooldown minutes",
+    },
+    {
+      key: "karmaRecoveryPerDay",
+      min: 0,
+      max: 50,
+      label: "Karma recovery per day",
+    },
+    {
+      key: "karmaRecoveryPauseHours",
+      min: 0,
+      max: 168,
+      label: "Karma recovery pause hours",
+    },
+    {
+      key: "karmaPenaltyMild",
+      min: 1,
+      max: 50,
+      label: "Mild karma penalty",
+    },
+    {
+      key: "karmaPenaltyModerate",
+      min: 1,
+      max: 80,
+      label: "Moderate karma penalty",
+    },
+    {
+      key: "karmaPenaltySevere",
+      min: 1,
+      max: 100,
+      label: "Severe karma penalty",
+    },
+    {
+      key: "karmaFirstBlockDays",
+      min: 1,
+      max: 365,
+      label: "First block duration",
+    },
+    {
+      key: "karmaSecondBlockDays",
+      min: 1,
+      max: 365,
+      label: "Second block duration",
+    },
+    {
+      key: "karmaProbationScore",
+      min: 10,
+      max: 100,
+      label: "Karma probation score",
+    },
+    {
+      key: "karmaConfidenceThreshold",
+      min: 50,
+      max: 99,
+      label: "Karma confidence threshold",
+    },
+  ];
+
+  for (const spec of karmaIntegerSpecs) {
+    const val = draft[spec.key];
+    if (!Number.isInteger(val)) {
+      errors[spec.key] = `${spec.label} must be a whole number.`;
+    } else if (val < spec.min || val > spec.max) {
+      errors[spec.key] =
+        `${spec.label} must be between ${spec.min.toLocaleString("en-US")} and ${spec.max.toLocaleString("en-US")}.`;
+    }
+  }
+
+  if (
+    !errors.karmaCooldownThreshold &&
+    !errors.karmaWarningThreshold &&
+    draft.karmaCooldownThreshold >= draft.karmaWarningThreshold
+  ) {
+    errors.karmaCooldownThreshold =
+      "Cooldown threshold must be lower than warning threshold.";
+  }
+
+  if (
+    !errors.karmaPenaltyModerate &&
+    !errors.karmaPenaltyMild &&
+    draft.karmaPenaltyModerate < draft.karmaPenaltyMild
+  ) {
+    errors.karmaPenaltyModerate =
+      "Moderate penalty must be greater than or equal to mild penalty.";
+  }
+
+  if (
+    !errors.karmaPenaltySevere &&
+    !errors.karmaPenaltyModerate &&
+    draft.karmaPenaltySevere < draft.karmaPenaltyModerate
+  ) {
+    errors.karmaPenaltySevere =
+      "Severe penalty must be greater than or equal to moderate penalty.";
+  }
+
+  if (
+    !errors.karmaSecondBlockDays &&
+    !errors.karmaFirstBlockDays &&
+    draft.karmaSecondBlockDays < draft.karmaFirstBlockDays
+  ) {
+    errors.karmaSecondBlockDays =
+      "Second block duration must be greater than or equal to first block duration.";
   }
 
   return errors;

@@ -1,3 +1,4 @@
+import type { KarmaUserState } from "../../karma-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import { adminApi, ApiError } from "./api.ts";
 import {
@@ -23,6 +24,12 @@ import {
   setReapplyingGroupSettings,
 } from "./screens/diagnostics.ts";
 import { renderHomeScreen } from "./screens/home.ts";
+import {
+  cleanupKarmaScreen,
+  renderKarmaScreen,
+  renderKarmaUserScreen,
+  resetKarmaScreenState,
+} from "./screens/karma.ts";
 import { renderMediaScreen } from "./screens/media.ts";
 import { cleanupModelScreen, renderModelScreen } from "./screens/model.ts";
 import { renderPromptScreen } from "./screens/prompt.ts";
@@ -66,7 +73,10 @@ const SAVE_WARN_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor
 let data: AppData | null = null;
 let serverErrors: Record<string, string> = {};
 let validModelIds: ReadonlySet<string> | null = null;
+let validDecisionModelIds: ReadonlySet<string> | null = null;
 let modelCatalogPromise: Promise<void> | null = null;
+let karmaUsersPromise: Promise<void> | null = null;
+let decisionModelsPromise: Promise<void> | null = null;
 const modelEndpointsPromises = new Map<string, Promise<void>>();
 let isResetting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -96,6 +106,7 @@ const navStack: NavEntry[] = [
 let currentHistoryIndex = 0;
 let pendingHistoryBacks = 0;
 let threadDetailRequestId = 0;
+let karmaUserDetailRequestId = 0;
 let pendingScrollRaf: number | null = null;
 let focusScrollTimer: ReturnType<typeof setTimeout> | undefined;
 let detachScrollCancelListeners: (() => void) | null = null;
@@ -225,6 +236,13 @@ function syncScreenResets(fromRoute: Route | undefined, toRoute: Route): void {
   ) {
     resetProviderScreenState();
   }
+  if (
+    (fromRoute?.name === "karma" || fromRoute?.name === "karma-user") &&
+    toRoute.name !== "karma" &&
+    toRoute.name !== "karma-user"
+  ) {
+    resetKarmaScreenState();
+  }
 }
 
 function hideToast(): void {
@@ -254,6 +272,7 @@ function getDraftValidationErrors(): Record<string, string> {
   }
   return validateDraftSettings(data.draft, {
     validModelIds,
+    validDecisionModelIds,
     saved: data.saved,
   });
 }
@@ -517,6 +536,7 @@ function makeSkeletonRows(count: number): HTMLElement[] {
 
 function renderSkeleton(): void {
   cleanupModelScreen();
+  cleanupKarmaScreen();
   appEl.replaceChildren();
   const screen = el("div", "screen");
   const inner = el("div", "screen-inner");
@@ -550,6 +570,7 @@ function renderStateView(params: {
   onRetry?: (() => void) | undefined;
 }): void {
   cleanupModelScreen();
+  cleanupKarmaScreen();
   appEl.replaceChildren();
   const view = el("div", "tg-state-view screen--enter-fade");
   const iconWrap = el("div", `tg-state-icon tg-state-icon--${params.tone}`);
@@ -596,6 +617,7 @@ async function handleResetAllSettings(): Promise<void> {
     serverErrors = {};
     resetAccessScreenState();
     resetProviderScreenState();
+    resetKarmaScreenState();
     haptics.success();
     renderCurrentScreen("none");
     syncChrome();
@@ -947,6 +969,344 @@ async function handleLoadModelEndpoints(
   return request;
 }
 
+function rerenderKarmaPreservingFocus(): void {
+  const active = document.activeElement;
+  let focusedFieldKey: string | null = null;
+  let selectionStart: number | null = null;
+  let selectionEnd: number | null = null;
+
+  if (active instanceof HTMLInputElement && active.dataset.fieldKey) {
+    focusedFieldKey = active.dataset.fieldKey;
+    selectionStart = active.selectionStart;
+    selectionEnd = active.selectionEnd;
+  }
+
+  const scrollY = getScrollY();
+  renderCurrentScreen("none");
+  applyScrollTop(scrollY);
+
+  if (focusedFieldKey) {
+    const nextInput = appEl.querySelector<HTMLInputElement>(
+      `input[data-field-key="${focusedFieldKey}"]`,
+    );
+    if (nextInput) {
+      nextInput.focus({ preventScroll: true });
+      if (selectionStart !== null && selectionEnd !== null) {
+        const len = nextInput.value.length;
+        nextInput.setSelectionRange(
+          Math.min(selectionStart, len),
+          Math.min(selectionEnd, len),
+        );
+      }
+    }
+  }
+}
+
+function syncKarmaUserInList(user: KarmaUserState, tracked: boolean): void {
+  if (!data) {
+    return;
+  }
+  if (!tracked) {
+    data.karmaUsers = data.karmaUsers.filter((u) => u.userId !== user.userId);
+    return;
+  }
+  const index = data.karmaUsers.findIndex((u) => u.userId === user.userId);
+  if (index >= 0) {
+    data.karmaUsers[index] = user;
+  } else if (data.karmaUsersLoaded) {
+    data.karmaUsers = [user, ...data.karmaUsers];
+  }
+}
+
+async function handleLoadKarmaUsers(force = false): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (!force && data.karmaUsersLoaded) {
+    return;
+  }
+  if (karmaUsersPromise && !force) {
+    return karmaUsersPromise;
+  }
+
+  const currentData = data;
+  currentData.karmaUsersLoading = true;
+  currentData.karmaUsersError = null;
+  if (currentRoute().name === "karma") {
+    rerenderKarmaPreservingFocus();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.getKarma();
+      if (data !== currentData) {
+        return;
+      }
+      currentData.karmaSummary = res.summary;
+      currentData.karmaUsers = res.users;
+      currentData.karmaUsersLoaded = true;
+      currentData.karmaUsersError = null;
+      if (force) {
+        showToast("Tracked users refreshed");
+      }
+    } catch (error) {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.karmaUsersError =
+        error instanceof Error
+          ? error.message
+          : "Failed to load tracked users.";
+    } finally {
+      if (karmaUsersPromise === request) {
+        karmaUsersPromise = null;
+      }
+      if (data === currentData) {
+        currentData.karmaUsersLoading = false;
+        const active = currentRoute();
+        if (active.name === "karma") {
+          rerenderKarmaPreservingFocus();
+        } else if (active.name === "home") {
+          const scrollY = getScrollY();
+          renderCurrentScreen("none");
+          applyScrollTop(scrollY);
+        }
+      }
+    }
+  })();
+
+  karmaUsersPromise = request;
+  return request;
+}
+
+async function handleLoadDecisionModels(forceRefresh = false): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (
+    !forceRefresh &&
+    data.decisionModelsAvailable &&
+    data.decisionModels.length > 0
+  ) {
+    return;
+  }
+  if (decisionModelsPromise && !forceRefresh) {
+    return decisionModelsPromise;
+  }
+
+  const currentData = data;
+  currentData.decisionModelsLoading = true;
+  if (currentRoute().name === "karma") {
+    rerenderKarmaPreservingFocus();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.getKarmaModels(
+        forceRefresh ? { refresh: true } : undefined,
+      );
+      if (data !== currentData) {
+        return;
+      }
+      if (res.available) {
+        currentData.decisionModels = res.models;
+        currentData.decisionModelsAvailable = true;
+        validDecisionModelIds =
+          res.models.length > 0
+            ? new Set(res.models.map((model) => model.id))
+            : null;
+        if (forceRefresh) {
+          showToast("Decision models refreshed");
+        }
+      } else {
+        currentData.decisionModels = [];
+        currentData.decisionModelsAvailable = false;
+        validDecisionModelIds = null;
+      }
+    } catch {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.decisionModels = [];
+      currentData.decisionModelsAvailable = false;
+      validDecisionModelIds = null;
+    } finally {
+      if (decisionModelsPromise === request) {
+        decisionModelsPromise = null;
+      }
+      if (data === currentData) {
+        currentData.decisionModelsLoading = false;
+        if (currentRoute().name === "karma") {
+          rerenderKarmaPreservingFocus();
+        }
+        syncInlineErrors();
+        syncChrome();
+      }
+    }
+  })();
+
+  decisionModelsPromise = request;
+  return request;
+}
+
+async function handleLoadKarmaUserDetail(
+  userId: number,
+  force = false,
+): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (!force && data.karmaUserDetails[userId]) {
+    return;
+  }
+
+  const currentData = data;
+  const requestId = ++karmaUserDetailRequestId;
+  currentData.karmaUserDetailLoading = userId;
+  currentData.karmaUserDetailError = null;
+  const route = currentRoute();
+  if (
+    route.name === "karma-user" &&
+    route.userId === userId &&
+    !currentData.karmaUserDetails[userId]
+  ) {
+    renderCurrentScreen("none");
+  }
+
+  try {
+    const res = await adminApi.getKarmaUserDetail(userId);
+    if (data !== currentData) {
+      return;
+    }
+    currentData.karmaUserDetails[userId] = {
+      user: res.user,
+      tracked: res.tracked,
+      events: res.events,
+    };
+    currentData.karmaSummary = res.summary;
+    syncKarmaUserInList(res.user, res.tracked);
+  } catch (error) {
+    if (data === currentData && requestId === karmaUserDetailRequestId) {
+      currentData.karmaUserDetailError =
+        error instanceof Error
+          ? error.message
+          : "Failed to load user karma details.";
+    }
+  } finally {
+    if (data === currentData && requestId === karmaUserDetailRequestId) {
+      currentData.karmaUserDetailLoading = null;
+      const active = currentRoute();
+      if (active.name === "karma-user" && active.userId === userId) {
+        const scrollY = getScrollY();
+        renderCurrentScreen("none");
+        applyScrollTop(scrollY);
+      }
+    }
+  }
+}
+
+async function handleAdjustKarmaUser(
+  userId: number,
+  body: {
+    delta?: number | undefined;
+    score?: number | undefined;
+    unblock?: boolean | undefined;
+    note?: string | undefined;
+  },
+): Promise<boolean> {
+  if (!data || data.karmaUserBusy) {
+    return false;
+  }
+  const currentData = data;
+  currentData.karmaUserBusy = true;
+  renderCurrentScreen("none");
+
+  try {
+    const res = await adminApi.adjustKarmaUser(userId, body);
+    if (data !== currentData) {
+      return false;
+    }
+    currentData.karmaUserDetails[userId] = {
+      user: res.user,
+      tracked: res.tracked,
+      events: res.events,
+    };
+    currentData.karmaSummary = res.summary;
+    syncKarmaUserInList(res.user, res.tracked);
+    haptics.success();
+    if (body.unblock && body.delta === undefined && body.score === undefined) {
+      showToast("User unblocked");
+    } else {
+      showToast(`Karma updated to ${res.user.score}`);
+    }
+    return true;
+  } catch (error) {
+    haptics.error();
+    await showNativeAlert(
+      error instanceof Error ? error.message : "Failed to update user karma.",
+    );
+    return false;
+  } finally {
+    if (data === currentData) {
+      currentData.karmaUserBusy = false;
+      const scrollY = getScrollY();
+      renderCurrentScreen("none");
+      applyScrollTop(scrollY);
+    }
+  }
+}
+
+async function handleResetKarmaUser(userId: number): Promise<boolean> {
+  if (!data || data.karmaUserBusy) {
+    return false;
+  }
+  const confirmed = await showDestructiveConfirm({
+    title: "Reset User Karma?",
+    message:
+      "Reset this user's karma score to 100, clear strikes, and lift any active block?",
+    confirmText: "Reset",
+  });
+  if (!confirmed || !data || data.karmaUserBusy) {
+    return false;
+  }
+
+  const currentData = data;
+  currentData.karmaUserBusy = true;
+  renderCurrentScreen("none");
+
+  try {
+    const res = await adminApi.resetKarmaUser(userId);
+    if (data !== currentData) {
+      return false;
+    }
+    currentData.karmaUserDetails[userId] = {
+      user: res.user,
+      tracked: res.tracked,
+      events: res.events,
+    };
+    currentData.karmaSummary = res.summary;
+    syncKarmaUserInList(res.user, res.tracked);
+    haptics.success();
+    showToast("Karma reset to 100");
+    return true;
+  } catch (error) {
+    haptics.error();
+    await showNativeAlert(
+      error instanceof Error ? error.message : "Failed to reset user karma.",
+    );
+    return false;
+  } finally {
+    if (data === currentData) {
+      currentData.karmaUserBusy = false;
+      const scrollY = getScrollY();
+      renderCurrentScreen("none");
+      applyScrollTop(scrollY);
+    }
+  }
+}
+
 function prefetchEndpointsForRoute(route: Route): void {
   if (!data) {
     return;
@@ -965,6 +1325,11 @@ function prefetchEndpointsForRoute(route: Route): void {
         ? (data.draft.compactionModel ?? data.draft.model)
         : data.draft.model;
     void handleLoadModelEndpoints(targetModel);
+  } else if (route.name === "karma") {
+    void handleLoadKarmaUsers();
+    void handleLoadDecisionModels();
+  } else if (route.name === "karma-user") {
+    void handleLoadKarmaUserDetail(route.userId, true);
   }
 }
 
@@ -1079,7 +1444,8 @@ function handlePopState(event: PopStateEvent): void {
   if (
     (nextRoute.name === "thread-detail" &&
       previousTop?.route.name === "threads") ||
-    (nextRoute.name === "provider" && previousTop?.route.name === "model")
+    (nextRoute.name === "provider" && previousTop?.route.name === "model") ||
+    (nextRoute.name === "karma-user" && previousTop?.route.name === "karma")
   ) {
     navStack.push({
       route: nextRoute,
@@ -1180,6 +1546,11 @@ function createScreenContext(): ScreenContext {
     clearThread: handleClearThread,
     loadModelCatalog: handleLoadModelCatalog,
     loadModelEndpoints: handleLoadModelEndpoints,
+    loadKarmaUsers: handleLoadKarmaUsers,
+    loadDecisionModels: handleLoadDecisionModels,
+    loadKarmaUserDetail: handleLoadKarmaUserDetail,
+    adjustKarmaUser: handleAdjustKarmaUser,
+    resetKarmaUser: handleResetKarmaUser,
   };
 }
 
@@ -1194,6 +1565,9 @@ function renderCurrentScreen(
   const route = currentRoute();
   if (route.name !== "model") {
     cleanupModelScreen();
+  }
+  if (route.name !== "karma") {
+    cleanupKarmaScreen();
   }
   let content: HTMLElement;
 
@@ -1224,6 +1598,12 @@ function renderCurrentScreen(
       break;
     case "thread-detail":
       content = renderThreadDetailScreen(ctx, route.threadKey);
+      break;
+    case "karma":
+      content = renderKarmaScreen(ctx);
+      break;
+    case "karma-user":
+      content = renderKarmaUserScreen(ctx, route.userId);
       break;
     case "diagnostics":
       content = renderDiagnosticsScreen(ctx);
@@ -1275,10 +1655,25 @@ async function boot(): Promise<void> {
       modelCatalog: [],
       modelCatalogStatus: "idle",
       modelEndpointsByModel: new Map(),
+      karmaSummary: res.karmaSummary,
+      karmaUsers: [],
+      karmaUsersLoaded: false,
+      karmaUsersLoading: false,
+      karmaUsersError: null,
+      decisionModels: [],
+      decisionModelsAvailable: false,
+      decisionModelsLoading: false,
+      karmaUserDetails: {},
+      karmaUserDetailLoading: null,
+      karmaUserDetailError: null,
+      karmaUserBusy: false,
     };
     serverErrors = {};
     validModelIds = null;
+    validDecisionModelIds = null;
     modelCatalogPromise = null;
+    karmaUsersPromise = null;
+    decisionModelsPromise = null;
     modelEndpointsPromises.clear();
     const initialRoute = applyInitialRouteFromQuery();
     if (initialRoute.name === "access") {
@@ -1286,6 +1681,9 @@ async function boot(): Promise<void> {
     }
     if (initialRoute.name === "provider") {
       resetProviderScreenState();
+    }
+    if (initialRoute.name === "karma" || initialRoute.name === "karma-user") {
+      resetKarmaScreenState();
     }
     if (initialRoute.name === "thread-detail") {
       void handleLoadThreadDetail(initialRoute.threadKey, {

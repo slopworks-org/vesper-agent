@@ -444,3 +444,110 @@ describe("provider formatting, filtering, and validation helpers", () => {
     ).toBe(false);
   });
 });
+
+describe("karma settings validation and diff", () => {
+  test("tracks all 14 karma settings in computeSettingsDiff", () => {
+    const saved = makeDraft();
+    const draft = makeDraft();
+    draft.karmaEnabled = false;
+    draft.karmaModel = "openai/gpt-decision";
+    draft.karmaWarningThreshold = 40;
+    draft.karmaCooldownThreshold = 20;
+    draft.karmaCooldownMinutes = 30;
+    draft.karmaRecoveryPerDay = 5;
+    draft.karmaRecoveryPauseHours = 12;
+    draft.karmaPenaltyMild = 12;
+    draft.karmaPenaltyModerate = 22;
+    draft.karmaPenaltySevere = 45;
+    draft.karmaFirstBlockDays = 14;
+    draft.karmaSecondBlockDays = 60;
+    draft.karmaProbationScore = 50;
+    draft.karmaConfidenceThreshold = 85;
+
+    const diff = computeSettingsDiff(saved, draft);
+    expect(Object.keys(diff).toSorted()).toEqual([
+      "karmaConfidenceThreshold",
+      "karmaCooldownMinutes",
+      "karmaCooldownThreshold",
+      "karmaEnabled",
+      "karmaFirstBlockDays",
+      "karmaModel",
+      "karmaPenaltyMild",
+      "karmaPenaltyModerate",
+      "karmaPenaltySevere",
+      "karmaProbationScore",
+      "karmaRecoveryPauseHours",
+      "karmaRecoveryPerDay",
+      "karmaSecondBlockDays",
+      "karmaWarningThreshold",
+    ]);
+  });
+
+  test("validates karma integer bounds, decision model catalog, and cross-field rules", () => {
+    const validDecisionModelIds = new Set(["google/gemini-decision-2"]);
+    const saved = makeDraft();
+    const draft = makeDraft();
+    expect(
+      validateDraftSettings(draft, { validDecisionModelIds, saved }),
+    ).toEqual({});
+
+    // Out-of-range integer values
+    draft.karmaConfidenceThreshold = 49;
+    draft.karmaWarningThreshold = 9;
+    draft.karmaRecoveryPerDay = 51;
+    let errors = validateDraftSettings(draft, { validDecisionModelIds, saved });
+    expect(errors.karmaConfidenceThreshold).toBeDefined();
+    expect(errors.karmaWarningThreshold).toBeDefined();
+    expect(errors.karmaRecoveryPerDay).toBeDefined();
+
+    // Unknown decision model when edited
+    const modelDraft = makeDraft();
+    modelDraft.karmaModel = "unknown/decision-model";
+    errors = validateDraftSettings(modelDraft, {
+      validDecisionModelIds,
+      saved,
+    });
+    expect(errors.karmaModel).toBe("Unknown OpenRouter model ID.");
+
+    // Unchanged legacy decision model is preserved
+    const legacySaved = makeDraft();
+    legacySaved.karmaModel = "legacy/decision-model";
+    const legacyDraft = makeDraft();
+    legacyDraft.karmaModel = "legacy/decision-model";
+    expect(
+      validateDraftSettings(legacyDraft, {
+        validDecisionModelIds,
+        saved: legacySaved,
+      }),
+    ).toEqual({});
+
+    // Cross-field checks
+    const cross1 = makeDraft();
+    cross1.karmaWarningThreshold = 30;
+    cross1.karmaCooldownThreshold = 30;
+    expect(validateDraftSettings(cross1).karmaCooldownThreshold).toBe(
+      "Cooldown threshold must be lower than warning threshold.",
+    );
+
+    const cross2 = makeDraft();
+    cross2.karmaPenaltyMild = 20;
+    cross2.karmaPenaltyModerate = 15;
+    expect(validateDraftSettings(cross2).karmaPenaltyModerate).toBe(
+      "Moderate penalty must be greater than or equal to mild penalty.",
+    );
+
+    const cross3 = makeDraft();
+    cross3.karmaPenaltyModerate = 30;
+    cross3.karmaPenaltySevere = 25;
+    expect(validateDraftSettings(cross3).karmaPenaltySevere).toBe(
+      "Severe penalty must be greater than or equal to moderate penalty.",
+    );
+
+    const cross4 = makeDraft();
+    cross4.karmaFirstBlockDays = 14;
+    cross4.karmaSecondBlockDays = 7;
+    expect(validateDraftSettings(cross4).karmaSecondBlockDays).toBe(
+      "Second block duration must be greater than or equal to first block duration.",
+    );
+  });
+});

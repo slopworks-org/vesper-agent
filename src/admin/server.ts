@@ -4,8 +4,9 @@ import type { Server } from "bun";
 import pkg from "../../package.json";
 import { isChatAllowed } from "../access-control.ts";
 import { type Agent, getCoreSystemInstructions } from "../agent.ts";
-import type { ThreadLockRunner } from "../bot.ts";
+import { type ThreadLockRunner, toKarmaPolicy } from "../bot.ts";
 import { compactThreadIfNeeded } from "../compaction.ts";
+import { KarmaStore } from "../karma-store.ts";
 import { type Logger, serializeError } from "../log.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
@@ -15,7 +16,9 @@ import {
   parseOpenRouterModelSlug,
 } from "./openrouter-endpoints.ts";
 import {
+  createOpenRouterDecisionModelCatalog,
   createOpenRouterModelCatalog,
+  type OpenRouterModelCatalogResult,
   type OpenRouterModelsLoader,
 } from "./openrouter-models.ts";
 import {
@@ -27,6 +30,8 @@ import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
+  AdminKarmaListResponse,
+  AdminKarmaUserDetailResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
@@ -55,6 +60,12 @@ const BASE_SECURITY_HEADERS: Record<string, string> = {
   "Referrer-Policy": "no-referrer",
 };
 
+export interface OpenRouterModelCatalog {
+  getCatalog: (options?: {
+    forceRefresh?: boolean;
+  }) => Promise<OpenRouterModelCatalogResult>;
+}
+
 export interface AdminServerOptions {
   host: string;
   port: number;
@@ -64,6 +75,8 @@ export interface AdminServerOptions {
   databasePath: string;
   store: ChatThreadStore;
   settingsStore: RuntimeSettingsStore;
+  karmaStore?: KarmaStore | undefined;
+  decisionModelCatalog?: OpenRouterModelCatalog | undefined;
   agent: Agent;
   withThreadLock: ThreadLockRunner;
   getBotInfo: () => AdminBotInfo;
@@ -236,6 +249,22 @@ function decodeThreadKeyParam(raw: string): string | null {
   }
 }
 
+function parsePositiveUserIdParam(raw: string): number | null {
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (!/^\d+$/.test(decoded)) {
+      return null;
+    }
+    const parsed = Number(decoded);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export async function createAdminServer(
   options: AdminServerOptions,
 ): Promise<AdminServerHandle> {
@@ -243,6 +272,19 @@ export async function createAdminServer(
   await getWebAssets();
 
   const startedAt = options.startedAt ?? Date.now();
+  const karmaStore =
+    options.karmaStore ??
+    new KarmaStore(options.store.getDatabase(), options.nowMs);
+  const defaultDecisionCatalog = createOpenRouterDecisionModelCatalog({
+    nowMs: options.nowMs,
+    logger: options.logger,
+  });
+  const decisionModelCatalog =
+    options.decisionModelCatalog ?? defaultDecisionCatalog;
+  const getDecisionCatalog = (
+    forceRefresh = false,
+  ): Promise<OpenRouterModelCatalogResult> =>
+    decisionModelCatalog.getCatalog({ forceRefresh });
   const modelCatalog = createOpenRouterModelCatalog({
     loader: options.loadOpenRouterModels,
     ttlMs: options.openRouterModelsCacheTtlMs,
@@ -333,6 +375,10 @@ export async function createAdminServer(
         ),
         threads: buildThreadSummaries(),
         knownUsers: options.store.listKnownUsers(),
+        karmaSummary: karmaStore.getSummary(
+          toKarmaPolicy(snapshot.settings),
+          options.nowMs?.(),
+        ),
       };
       return jsonResponse(payload);
     }
@@ -389,6 +435,20 @@ export async function createAdminServer(
             ) {
               fieldErrors.compactionModel = "Unknown OpenRouter model ID.";
             }
+          }
+        }
+
+        const validateKarmaModel =
+          Object.hasOwn(patchRecord, "karmaModel") && !fieldErrors.karmaModel;
+
+        if (validateKarmaModel) {
+          const decisionCatalog = await getDecisionCatalog();
+          if (
+            decisionCatalog.available &&
+            decisionCatalog.idSet.size > 0 &&
+            !decisionCatalog.idSet.has(next.karmaModel)
+          ) {
+            fieldErrors.karmaModel = "Unknown OpenRouter model ID.";
           }
         }
 
@@ -530,6 +590,186 @@ export async function createAdminServer(
       const result: AdminReapplyGroupSettingsResponse =
         await options.reapplyGroupSettings();
       return jsonResponse(result);
+    }
+
+    if (method === "GET" && pathname === "/api/karma") {
+      const policy = toKarmaPolicy(options.settingsStore.get());
+      const nowMs = options.nowMs?.();
+      const payload: AdminKarmaListResponse = {
+        summary: karmaStore.getSummary(policy, nowMs),
+        users: karmaStore.listUsers(policy, { nowMs }),
+      };
+      return jsonResponse(payload);
+    }
+
+    if (method === "GET" && pathname === "/api/karma/models") {
+      const rawRefresh = searchParams.get("refresh")?.trim().toLowerCase();
+      const forceRefresh = rawRefresh === "1" || rawRefresh === "true";
+      const catalog = await getDecisionCatalog(forceRefresh);
+      const payload: AdminModelsResponse = {
+        models: catalog.models,
+        available: catalog.available,
+        cachedAt: catalog.cachedAt,
+      };
+      return jsonResponse(payload);
+    }
+
+    const karmaUserMatch =
+      /^\/api\/karma\/users\/([^/]+?)(?:\/(adjust|reset))?$/.exec(pathname);
+    if (karmaUserMatch) {
+      const userId = parsePositiveUserIdParam(karmaUserMatch[1]!);
+      if (userId === null) {
+        return errorResponse(400, "Invalid user ID.");
+      }
+      const action = karmaUserMatch[2];
+      const policy = toKarmaPolicy(options.settingsStore.get());
+      const nowMs = options.nowMs?.();
+      const fallbackSenderName =
+        options.store
+          .listKnownUsers(500)
+          .find((known) => known.userId === userId)?.senderName ?? null;
+
+      if (!action && method === "GET") {
+        const detail = karmaStore.getUserDetail(userId, policy, {
+          nowMs,
+          fallbackSenderName,
+        });
+        const payload: AdminKarmaUserDetailResponse = {
+          ...detail,
+          summary: karmaStore.getSummary(policy, nowMs),
+        };
+        return jsonResponse(payload);
+      }
+
+      if (action === "adjust" && method === "POST") {
+        try {
+          const body = await readJsonBody(request);
+          if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body)
+          ) {
+            return errorResponse(400, "Request body must be a JSON object.");
+          }
+          const record = body as Record<string, unknown>;
+          const { delta, score, unblock, note } = record;
+
+          if (
+            delta !== undefined &&
+            (typeof delta !== "number" ||
+              !Number.isFinite(delta) ||
+              delta < -100 ||
+              delta > 100)
+          ) {
+            return errorResponse(
+              400,
+              "delta must be a finite number between -100 and 100.",
+            );
+          }
+          if (
+            score !== undefined &&
+            (typeof score !== "number" ||
+              !Number.isFinite(score) ||
+              score < 0 ||
+              score > 100)
+          ) {
+            return errorResponse(
+              400,
+              "score must be a finite number between 0 and 100.",
+            );
+          }
+          if (unblock !== undefined && typeof unblock !== "boolean") {
+            return errorResponse(400, "unblock must be a boolean.");
+          }
+          if (
+            note !== undefined &&
+            (typeof note !== "string" || note.length > 200)
+          ) {
+            return errorResponse(
+              400,
+              "note must be a string of at most 200 characters.",
+            );
+          }
+          if (delta !== undefined && score !== undefined) {
+            return errorResponse(
+              400,
+              "Specify either delta or score, not both.",
+            );
+          }
+          if (delta === undefined && score === undefined && unblock !== true) {
+            return errorResponse(
+              400,
+              "At least one of delta, score, or unblock: true is required.",
+            );
+          }
+
+          const result = karmaStore.adjustUser(
+            {
+              userId,
+              delta: delta as number | undefined,
+              score: score as number | undefined,
+              unblock: unblock as boolean | undefined,
+              senderName: fallbackSenderName ?? undefined,
+              note: note as string | undefined,
+            },
+            policy,
+            nowMs,
+          );
+          const payload: AdminKarmaUserDetailResponse = {
+            ...result,
+            summary: karmaStore.getSummary(policy, nowMs),
+          };
+          return jsonResponse(payload);
+        } catch (error) {
+          if (error instanceof HttpBodyError) {
+            return errorResponse(error.status, error.message);
+          }
+          throw error;
+        }
+      }
+
+      if (action === "reset" && method === "POST") {
+        try {
+          const body = await readJsonBody(request, { allowEmpty: true });
+          if (
+            typeof body !== "object" ||
+            body === null ||
+            Array.isArray(body)
+          ) {
+            return errorResponse(400, "Request body must be a JSON object.");
+          }
+          const note = (body as Record<string, unknown>).note;
+          if (
+            note !== undefined &&
+            (typeof note !== "string" || note.length > 200)
+          ) {
+            return errorResponse(
+              400,
+              "note must be a string of at most 200 characters.",
+            );
+          }
+
+          const result = karmaStore.resetUser(
+            {
+              userId,
+              senderName: fallbackSenderName ?? undefined,
+              note: note as string | undefined,
+            },
+            policy,
+            nowMs,
+          );
+          const payload: AdminKarmaUserDetailResponse = {
+            ...result,
+            summary: karmaStore.getSummary(policy, nowMs),
+          };
+          return jsonResponse(payload);
+        } catch (error) {
+          if (error instanceof HttpBodyError) {
+            return errorResponse(error.status, error.message);
+          }
+          throw error;
+        }
+      }
     }
 
     const threadMatch = /^\/api\/threads\/([^/]+?)(?:\/(compact|clear))?$/.exec(

@@ -19,7 +19,10 @@ describe("parseRouteFromSearch", () => {
 
   test("parses every valid nested screen", () => {
     const screens: Array<
-      Exclude<Route["name"], "home" | "thread-detail" | "provider">
+      Exclude<
+        Route["name"],
+        "home" | "thread-detail" | "provider" | "karma-user"
+      >
     > = [
       "model",
       "prompt",
@@ -27,6 +30,7 @@ describe("parseRouteFromSearch", () => {
       "context",
       "media",
       "threads",
+      "karma",
       "diagnostics",
     ];
     for (const screen of screens) {
@@ -95,6 +99,25 @@ describe("parseRouteFromSearch", () => {
       name: "home",
     });
   });
+
+  test("parses karma-user with positive integer userId and falls back to home when invalid", () => {
+    expect(parseRouteFromSearch("?screen=karma-user&userId=123456")).toEqual({
+      name: "karma-user",
+      userId: 123456,
+    });
+    expect(parseRouteFromSearch("?screen=karma-user")).toEqual({
+      name: "home",
+    });
+    expect(parseRouteFromSearch("?screen=karma-user&userId=0")).toEqual({
+      name: "home",
+    });
+    expect(parseRouteFromSearch("?screen=karma-user&userId=-5")).toEqual({
+      name: "home",
+    });
+    expect(parseRouteFromSearch("?screen=karma-user&userId=abc")).toEqual({
+      name: "home",
+    });
+  });
 });
 
 describe("buildNavStackForRoute", () => {
@@ -131,6 +154,12 @@ describe("buildNavStackForRoute", () => {
       { name: "home" },
       { name: "model" },
       { name: "provider", target: "compaction" },
+    ]);
+
+    expect(buildNavStackForRoute({ name: "karma-user", userId: 42 })).toEqual([
+      { name: "home" },
+      { name: "karma" },
+      { name: "karma-user", userId: 42 },
     ]);
   });
 });
@@ -229,6 +258,44 @@ describe("buildRouteUrl", () => {
       ),
     ).toBe(`/?theme=dark&screen=model${hash}`);
   });
+
+  test("builds and cleans karma and karma-user query params", () => {
+    expect(
+      buildRouteUrl(
+        { pathname: "/", search: "?theme=dark", hash },
+        { name: "karma" },
+      ),
+    ).toBe(`/?theme=dark&screen=karma${hash}`);
+
+    expect(
+      buildRouteUrl(
+        { pathname: "/", search: "?theme=dark", hash },
+        { name: "karma-user", userId: 98765 },
+      ),
+    ).toBe(`/?theme=dark&screen=karma-user&userId=98765${hash}`);
+
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?theme=dark&screen=karma-user&userId=98765",
+          hash,
+        },
+        { name: "karma" },
+      ),
+    ).toBe(`/?theme=dark&screen=karma${hash}`);
+
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?theme=dark&screen=karma-user&userId=98765",
+          hash,
+        },
+        { name: "home" },
+      ),
+    ).toBe(`/?theme=dark${hash}`);
+  });
 });
 
 describe("routesEqual", () => {
@@ -265,5 +332,18 @@ describe("routesEqual", () => {
         { name: "provider", target: "compaction" },
       ),
     ).toBe(false);
+    expect(
+      routesEqual(
+        { name: "karma-user", userId: 10 },
+        { name: "karma-user", userId: 10 },
+      ),
+    ).toBe(true);
+    expect(
+      routesEqual(
+        { name: "karma-user", userId: 10 },
+        { name: "karma-user", userId: 20 },
+      ),
+    ).toBe(false);
+    expect(routesEqual({ name: "karma" }, { name: "karma" })).toBe(true);
   });
 });

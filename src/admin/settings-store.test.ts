@@ -366,6 +366,236 @@ describe("RuntimeSettingsStore", () => {
     });
     db.close();
   });
+
+  test("provides karma defaults and supports karmaModel default override", () => {
+    const db = new Database(":memory:");
+    const defaultStore = new RuntimeSettingsStore(db);
+    expect(defaultStore.get()).toMatchObject({
+      karmaEnabled: true,
+      karmaModel: "google/gemini-decision-2",
+      karmaWarningThreshold: 35,
+      karmaCooldownThreshold: 15,
+      karmaCooldownMinutes: 15,
+      karmaRecoveryPerDay: 2,
+      karmaRecoveryPauseHours: 24,
+      karmaPenaltyMild: 10,
+      karmaPenaltyModerate: 18,
+      karmaPenaltySevere: 35,
+      karmaFirstBlockDays: 7,
+      karmaSecondBlockDays: 30,
+      karmaProbationScore: 40,
+      karmaConfidenceThreshold: 75,
+    });
+    expect(defaultStore.getSnapshot().overriddenKeys).toEqual([]);
+
+    const customDefaultStore = new RuntimeSettingsStore(db, {
+      karmaModel: "  openai/gpt-decision-1  ",
+    });
+    expect(customDefaultStore.get().karmaModel).toBe("openai/gpt-decision-1");
+    expect(customDefaultStore.getSnapshot().overriddenKeys).toEqual([]);
+    db.close();
+  });
+
+  test("validates karma setting bounds, types, and cross-field invariants", () => {
+    const db = new Database(":memory:");
+    const store = new RuntimeSettingsStore(db);
+
+    const invalidSingleFields: Array<{
+      patch: Record<string, unknown>;
+      errorKey: string;
+    }> = [
+      { patch: { karmaEnabled: "yes" }, errorKey: "karmaEnabled" },
+      { patch: { karmaModel: "" }, errorKey: "karmaModel" },
+      { patch: { karmaModel: "invalid model" }, errorKey: "karmaModel" },
+      {
+        patch: { karmaWarningThreshold: 9 },
+        errorKey: "karmaWarningThreshold",
+      },
+      {
+        patch: { karmaWarningThreshold: 81 },
+        errorKey: "karmaWarningThreshold",
+      },
+      {
+        patch: { karmaWarningThreshold: 35.5 },
+        errorKey: "karmaWarningThreshold",
+      },
+      {
+        patch: { karmaCooldownThreshold: 0 },
+        errorKey: "karmaCooldownThreshold",
+      },
+      {
+        patch: { karmaCooldownThreshold: 71 },
+        errorKey: "karmaCooldownThreshold",
+      },
+      { patch: { karmaCooldownMinutes: 0 }, errorKey: "karmaCooldownMinutes" },
+      {
+        patch: { karmaCooldownMinutes: 1_441 },
+        errorKey: "karmaCooldownMinutes",
+      },
+      { patch: { karmaRecoveryPerDay: -1 }, errorKey: "karmaRecoveryPerDay" },
+      { patch: { karmaRecoveryPerDay: 51 }, errorKey: "karmaRecoveryPerDay" },
+      {
+        patch: { karmaRecoveryPauseHours: -1 },
+        errorKey: "karmaRecoveryPauseHours",
+      },
+      {
+        patch: { karmaRecoveryPauseHours: 169 },
+        errorKey: "karmaRecoveryPauseHours",
+      },
+      { patch: { karmaPenaltyMild: 0 }, errorKey: "karmaPenaltyMild" },
+      { patch: { karmaPenaltyMild: 51 }, errorKey: "karmaPenaltyMild" },
+      { patch: { karmaPenaltyModerate: 0 }, errorKey: "karmaPenaltyModerate" },
+      { patch: { karmaPenaltyModerate: 81 }, errorKey: "karmaPenaltyModerate" },
+      { patch: { karmaPenaltySevere: 0 }, errorKey: "karmaPenaltySevere" },
+      { patch: { karmaPenaltySevere: 101 }, errorKey: "karmaPenaltySevere" },
+      { patch: { karmaFirstBlockDays: 0 }, errorKey: "karmaFirstBlockDays" },
+      { patch: { karmaFirstBlockDays: 366 }, errorKey: "karmaFirstBlockDays" },
+      { patch: { karmaSecondBlockDays: 0 }, errorKey: "karmaSecondBlockDays" },
+      {
+        patch: { karmaSecondBlockDays: 366 },
+        errorKey: "karmaSecondBlockDays",
+      },
+      { patch: { karmaProbationScore: 9 }, errorKey: "karmaProbationScore" },
+      { patch: { karmaProbationScore: 101 }, errorKey: "karmaProbationScore" },
+      {
+        patch: { karmaConfidenceThreshold: 49 },
+        errorKey: "karmaConfidenceThreshold",
+      },
+      {
+        patch: { karmaConfidenceThreshold: 100 },
+        errorKey: "karmaConfidenceThreshold",
+      },
+    ];
+
+    for (const { patch, errorKey } of invalidSingleFields) {
+      try {
+        store.update(patch);
+        throw new Error(`Expected validation failure for ${errorKey}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(SettingsValidationError);
+        expect(
+          (error as SettingsValidationError).fieldErrors[errorKey],
+        ).toBeDefined();
+      }
+    }
+
+    // Cross-field: karmaCooldownThreshold < karmaWarningThreshold
+    for (const patch of [
+      { karmaWarningThreshold: 30, karmaCooldownThreshold: 30 },
+      { karmaWarningThreshold: 30, karmaCooldownThreshold: 35 },
+    ]) {
+      try {
+        store.update(patch);
+        throw new Error("Expected cooldown/warning threshold failure");
+      } catch (error) {
+        expect(error).toBeInstanceOf(SettingsValidationError);
+        expect(
+          (error as SettingsValidationError).fieldErrors.karmaCooldownThreshold,
+        ).toBe("Cooldown threshold must be lower than warning threshold.");
+      }
+    }
+
+    // Cross-field: karmaPenaltyModerate >= karmaPenaltyMild
+    try {
+      store.update({ karmaPenaltyMild: 20, karmaPenaltyModerate: 19 });
+      throw new Error("Expected moderate/mild penalty failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SettingsValidationError);
+      expect(
+        (error as SettingsValidationError).fieldErrors.karmaPenaltyModerate,
+      ).toBe("Moderate penalty must be greater than or equal to mild penalty.");
+    }
+
+    // Cross-field: karmaPenaltySevere >= karmaPenaltyModerate
+    try {
+      store.update({ karmaPenaltyModerate: 30, karmaPenaltySevere: 29 });
+      throw new Error("Expected severe/moderate penalty failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SettingsValidationError);
+      expect(
+        (error as SettingsValidationError).fieldErrors.karmaPenaltySevere,
+      ).toBe(
+        "Severe penalty must be greater than or equal to moderate penalty.",
+      );
+    }
+
+    // Cross-field: karmaSecondBlockDays >= karmaFirstBlockDays
+    try {
+      store.update({ karmaFirstBlockDays: 14, karmaSecondBlockDays: 13 });
+      throw new Error("Expected second/first block duration failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SettingsValidationError);
+      expect(
+        (error as SettingsValidationError).fieldErrors.karmaSecondBlockDays,
+      ).toBe(
+        "Second block duration must be greater than or equal to first block duration.",
+      );
+    }
+
+    // Boundary values and equalities allowed
+    const boundary = store.update({
+      karmaEnabled: false,
+      karmaModel: "  anthropic/claude-decision-1  ",
+      karmaWarningThreshold: 10,
+      karmaCooldownThreshold: 1,
+      karmaCooldownMinutes: 1_440,
+      karmaRecoveryPerDay: 0,
+      karmaRecoveryPauseHours: 0,
+      karmaPenaltyMild: 50,
+      karmaPenaltyModerate: 50,
+      karmaPenaltySevere: 50,
+      karmaFirstBlockDays: 365,
+      karmaSecondBlockDays: 365,
+      karmaProbationScore: 100,
+      karmaConfidenceThreshold: 99,
+    });
+    expect(boundary.settings.karmaEnabled).toBe(false);
+    expect(boundary.settings.karmaModel).toBe("anthropic/claude-decision-1");
+    expect(boundary.settings.karmaPenaltyModerate).toBe(50);
+    expect(boundary.settings.karmaPenaltySevere).toBe(50);
+    expect(boundary.settings.karmaSecondBlockDays).toBe(365);
+
+    db.close();
+  });
+
+  test("persists and resets karma settings across restarts", () => {
+    const db = new Database(":memory:");
+    const store1 = new RuntimeSettingsStore(db);
+
+    const updated = store1.update({
+      karmaEnabled: false,
+      karmaModel: "openai/gpt-decision-2",
+      karmaWarningThreshold: 45,
+      karmaCooldownThreshold: 20,
+      karmaCooldownMinutes: 30,
+      karmaRecoveryPerDay: 5,
+      karmaRecoveryPauseHours: 12,
+      karmaPenaltyMild: 8,
+      karmaPenaltyModerate: 20,
+      karmaPenaltySevere: 45,
+      karmaFirstBlockDays: 3,
+      karmaSecondBlockDays: 14,
+      karmaProbationScore: 55,
+      karmaConfidenceThreshold: 85,
+    });
+    expect(updated.overriddenKeys).toHaveLength(14);
+
+    const store2 = new RuntimeSettingsStore(db);
+    expect(store2.get()).toEqual(updated.settings);
+    expect(store2.getSnapshot().overriddenKeys).toEqual(updated.overriddenKeys);
+
+    const partial = store2.reset(["karmaEnabled", "karmaModel"]);
+    expect(partial.settings.karmaEnabled).toBe(true);
+    expect(partial.settings.karmaModel).toBe("google/gemini-decision-2");
+    expect(partial.overriddenKeys).not.toContain("karmaEnabled");
+    expect(partial.overriddenKeys).not.toContain("karmaModel");
+    expect(partial.overriddenKeys).toContain("karmaWarningThreshold");
+
+    const full = store2.reset();
+    expect(full.settings).toEqual(store2.getDefaults());
+    expect(full.overriddenKeys).toEqual([]);
+    db.close();
+  });
 });
 
 describe("admin web state helpers", () => {

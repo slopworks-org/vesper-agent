@@ -4,6 +4,7 @@ import {
   createSection,
   createToggleRow,
   el,
+  type ValueTone,
 } from "../components.ts";
 import {
   formatCompactNumber,
@@ -23,7 +24,7 @@ function getBotInitials(name: string): string {
 
 export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
   const container = el("div", "screen-inner");
-  const { status, draft, threads, overriddenKeys } = ctx.data;
+  const { status, draft, threads, overriddenKeys, karmaSummary } = ctx.data;
 
   // Compact native Telegram Settings profile header
   const header = el("header", "tg-profile-header");
@@ -135,6 +136,23 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
           ? `${chatCount} ${chatCount === 1 ? "group" : "groups"}`
           : `${userCount} ${userCount === 1 ? "user" : "users"}`;
 
+  const restrictedCount =
+    karmaSummary.cooldownCount + karmaSummary.warningCount;
+  const karmaValue = !draft.karmaEnabled
+    ? "Off"
+    : karmaSummary.blockedCount > 0
+      ? `${karmaSummary.blockedCount} blocked`
+      : restrictedCount > 0
+        ? `${restrictedCount} restricted`
+        : "Active";
+  const karmaTone: ValueTone = !draft.karmaEnabled
+    ? "warn"
+    : karmaSummary.blockedCount > 0
+      ? "destructive"
+      : restrictedCount > 0
+        ? "warn"
+        : "ok";
+
   container.appendChild(
     createSection({
       header: "Access & System",
@@ -144,6 +162,13 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
           label: "Access Control",
           value: allowedLabel,
           onClick: () => ctx.navigate({ name: "access" }),
+        }),
+        createNavRow({
+          icon: { name: "scale", tone: "orange" },
+          label: "Karma & Moderation",
+          value: karmaValue,
+          valueTone: karmaTone,
+          onClick: () => ctx.navigate({ name: "karma" }),
         }),
         createNavRow({
           icon: { name: "chats", tone: "orange" },

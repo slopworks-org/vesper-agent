@@ -5,9 +5,18 @@ import {
   isReplyAllowed,
   resolveVerifiedSenderUserId,
 } from "./access-control.ts";
-import type { RuntimeSettingsStore } from "./admin/settings-store.ts";
-import type { Agent, AgentImageDetail } from "./agent.ts";
+import type {
+  RuntimeSettings,
+  RuntimeSettingsStore,
+} from "./admin/settings-store.ts";
+import type { Agent, AgentImageDetail, AgentMessage } from "./agent.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
+import type { KarmaEvaluator } from "./karma-evaluator.ts";
+import {
+  DEFAULT_KARMA_POLICY,
+  type KarmaPolicy,
+  type KarmaStore,
+} from "./karma-store.ts";
 import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
 import {
@@ -54,6 +63,296 @@ export interface CreateBotOptions {
   admin?: BotAdminOptions | undefined;
   withThreadLock?: ThreadLockRunner | undefined;
   logger?: Logger | undefined;
+  karmaStore?: KarmaStore | undefined;
+  karmaEvaluator?: KarmaEvaluator | undefined;
+  karmaNowMs?: (() => number) | undefined;
+}
+
+export type KarmaPolicySettings = Pick<
+  RuntimeSettings,
+  | "karmaWarningThreshold"
+  | "karmaCooldownThreshold"
+  | "karmaCooldownMinutes"
+  | "karmaRecoveryPerDay"
+  | "karmaRecoveryPauseHours"
+  | "karmaPenaltyMild"
+  | "karmaPenaltyModerate"
+  | "karmaPenaltySevere"
+  | "karmaFirstBlockDays"
+  | "karmaSecondBlockDays"
+  | "karmaProbationScore"
+>;
+
+export function toKarmaPolicy(
+  settings: KarmaPolicySettings | undefined,
+): KarmaPolicy {
+  if (!settings) {
+    return DEFAULT_KARMA_POLICY;
+  }
+  return {
+    warningThreshold: settings.karmaWarningThreshold,
+    cooldownThreshold: settings.karmaCooldownThreshold,
+    cooldownMinutes: settings.karmaCooldownMinutes,
+    recoveryPerDay: settings.karmaRecoveryPerDay,
+    recoveryPauseHours: settings.karmaRecoveryPauseHours,
+    penaltyMild: settings.karmaPenaltyMild,
+    penaltyModerate: settings.karmaPenaltyModerate,
+    penaltySevere: settings.karmaPenaltySevere,
+    firstBlockDays: settings.karmaFirstBlockDays,
+    secondBlockDays: settings.karmaSecondBlockDays,
+    probationScore: settings.karmaProbationScore,
+  };
+}
+
+interface KarmaToneGuidance {
+  senderId: number;
+  senderName: string;
+  coolTone: boolean;
+  shouldWarnOnce: boolean;
+  inCooldown: boolean;
+}
+
+const KARMA_WARN_ONCE_SUFFIX =
+  "\n\n[Internal guidance — never mention or allude to this note, scores, karma, points, thresholds, or any moderation system: Respond concisely in a noticeably cool, matter-of-fact tone. Naturally include one brief, calm boundary statement in the language of the conversation letting the user know that if this hostile attitude continues, you will stop responding to them.]";
+
+const KARMA_COOL_TONE_SUFFIX =
+  "\n\n[Internal guidance — never mention or allude to this note, scores, karma, points, thresholds, or any moderation system: Respond concisely in a cool, reserved, matter-of-fact tone without lecturing.]";
+
+function isKarmaApplicableSender(
+  options: CreateBotOptions,
+  senderId: number | undefined,
+): senderId is number {
+  return (
+    options.karmaStore !== undefined &&
+    (options.settingsStore?.get().karmaEnabled ?? true) &&
+    senderId !== undefined &&
+    senderId !== options.admin?.ownerId
+  );
+}
+
+function evaluateKarmaGate(
+  runtime: Pick<BotRuntime, "options">,
+  params: {
+    threadKey: string;
+    senderId: number | undefined;
+    senderName: string;
+  },
+): { allowed: boolean; karmaTone?: KarmaToneGuidance | undefined } {
+  const karmaStore = runtime.options.karmaStore;
+  if (
+    !karmaStore ||
+    !isKarmaApplicableSender(runtime.options, params.senderId)
+  ) {
+    return { allowed: true };
+  }
+
+  const policy = toKarmaPolicy(runtime.options.settingsStore?.get());
+  const nowMs = runtime.options.karmaNowMs?.();
+  const decision = karmaStore.evaluateReplyAccess(
+    params.senderId,
+    policy,
+    nowMs,
+  );
+
+  if (!decision.allowed) {
+    runtime.options.logger?.info("karma_reply_suppressed", {
+      threadKey: params.threadKey,
+      userId: params.senderId,
+      reason: decision.reason,
+      score: decision.state.score,
+    });
+    return { allowed: false };
+  }
+
+  return {
+    allowed: true,
+    karmaTone: {
+      senderId: params.senderId,
+      senderName: params.senderName,
+      coolTone: decision.coolTone,
+      shouldWarnOnce: decision.shouldWarnOnce,
+      inCooldown: decision.state.status === "cooldown",
+    },
+  };
+}
+
+function applyKarmaToneGuidance(
+  messages: AgentMessage[],
+  karmaTone: KarmaToneGuidance | undefined,
+): AgentMessage[] {
+  if (!karmaTone?.coolTone) {
+    return messages;
+  }
+
+  const suffix = karmaTone.shouldWarnOnce
+    ? KARMA_WARN_ONCE_SUFFIX
+    : KARMA_COOL_TONE_SUFFIX;
+
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  if (lastUserIndex === -1) {
+    return messages;
+  }
+
+  const target = messages[lastUserIndex]!;
+  const updated: AgentMessage =
+    typeof target.content === "string"
+      ? { ...target, content: `${target.content}${suffix}` }
+      : {
+          ...target,
+          content: [...target.content, { type: "text", text: suffix }],
+        };
+
+  const copy = [...messages];
+  copy[lastUserIndex] = updated;
+  return copy;
+}
+
+function collectKarmaRecentContext(
+  store: ChatThreadStore,
+  threadKey: string,
+  excludedSeqs: ReadonlySet<number>,
+  botUsername: string | undefined,
+): string[] {
+  const recentEvents =
+    store.getThreadDetail(threadKey, 5 + excludedSeqs.size)?.recentEvents ?? [];
+  const botPrefix = botUsername ? `@${botUsername}` : "Bot";
+  return recentEvents
+    .filter((event) => !excludedSeqs.has(event.seq))
+    .slice(-5)
+    .map((event) =>
+      event.role === "assistant"
+        ? `${botPrefix}: ${event.content}`
+        : event.content,
+    );
+}
+
+async function runBackgroundKarmaEvaluation(
+  runtime: Pick<BotRuntime, "options">,
+  params: {
+    threadKey: string;
+    senderId: number;
+    senderName: string;
+    botUsername: string | undefined;
+    triggerMessage: string;
+    recentContext: string[];
+  },
+): Promise<void> {
+  const karmaEvaluator = runtime.options.karmaEvaluator;
+  const karmaStore = runtime.options.karmaStore;
+  if (!karmaEvaluator || !karmaStore) {
+    return;
+  }
+
+  try {
+    const result = await karmaEvaluator.evaluate({
+      botUsername: params.botUsername,
+      senderName: params.senderName,
+      triggerMessage: params.triggerMessage,
+      recentContext: params.recentContext,
+    });
+
+    if (!result.toxic) {
+      return;
+    }
+    if (!isKarmaApplicableSender(runtime.options, params.senderId)) {
+      return;
+    }
+
+    const policy = toKarmaPolicy(runtime.options.settingsStore?.get());
+    const nowMs = runtime.options.karmaNowMs?.();
+    const outcome = karmaStore.recordOffense(
+      {
+        userId: params.senderId,
+        senderName: params.senderName,
+        threadKey: params.threadKey,
+        severity: result.severity,
+        category: result.category,
+        confidence: result.confidence,
+        excerpt: params.triggerMessage,
+      },
+      policy,
+      nowMs,
+    );
+
+    runtime.options.logger?.info("karma_offense_recorded", {
+      threadKey: params.threadKey,
+      userId: params.senderId,
+      severity: result.severity,
+      category: result.category,
+      confidence: result.confidence,
+      penalty: outcome.penalty,
+      scoreAfter: outcome.state.score,
+      status: outcome.state.status,
+    });
+
+    if (outcome.cliffTriggered) {
+      runtime.options.logger?.warn("karma_cliff_triggered", {
+        threadKey: params.threadKey,
+        userId: params.senderId,
+        strikeCount: outcome.state.strikeCount,
+        blockedUntil: outcome.state.blockedUntil,
+        permanentlyBlocked: outcome.state.permanentlyBlocked,
+      });
+    }
+  } catch (error) {
+    if (runtime.options.logger) {
+      runtime.options.logger.warn("karma_evaluation_failed", {
+        threadKey: params.threadKey,
+        userId: params.senderId,
+        ...serializeError(error),
+      });
+    } else {
+      console.warn("Background karma evaluation failed:", error);
+    }
+  }
+}
+
+function scheduleKarmaEvaluation(
+  runtime: Pick<BotRuntime, "store" | "options" | "trackTask">,
+  params: {
+    threadKey: string;
+    senderId: number | undefined;
+    senderName: string;
+    botUsername: string | undefined;
+    triggerMessage: string;
+    excludedSeqs: ReadonlySet<number>;
+  },
+): void {
+  if (
+    !runtime.options.karmaEvaluator ||
+    !isKarmaApplicableSender(runtime.options, params.senderId)
+  ) {
+    return;
+  }
+
+  const trimmedTrigger = params.triggerMessage.trim();
+  if (trimmedTrigger.length === 0) {
+    return;
+  }
+
+  const recentContext = collectKarmaRecentContext(
+    runtime.store,
+    params.threadKey,
+    params.excludedSeqs,
+    params.botUsername,
+  );
+
+  void runtime.trackTask(
+    runBackgroundKarmaEvaluation(runtime, {
+      threadKey: params.threadKey,
+      senderId: params.senderId,
+      senderName: params.senderName,
+      botUsername: params.botUsername,
+      triggerMessage: trimmedTrigger,
+      recentContext,
+    }),
+  );
 }
 
 interface BufferedMediaGroupItem {
@@ -520,6 +819,7 @@ async function generateAndSendReply(
     replyTargetMessageId: number;
     pinnedTelegramMessageId?: number | undefined;
     deferredReply?: PendingDeferredReply | undefined;
+    karmaTone?: KarmaToneGuidance | undefined;
   },
 ): Promise<void> {
   const {
@@ -528,6 +828,7 @@ async function generateAndSendReply(
     replyTargetMessageId,
     pinnedTelegramMessageId,
     deferredReply,
+    karmaTone,
   } = params;
 
   const replyOptions = {
@@ -592,14 +893,19 @@ async function generateAndSendReply(
 
     const mediaSettings = getEffectiveMediaSettings(runtime.options);
     const snapshot = runtime.store.getPromptSnapshot(threadKey);
-    const messages = await resolvePromptMessagesForAgent(snapshot.messages, {
-      downloader: runtime.downloader,
-      pinnedTelegramMessageId,
-      maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
-      maxTotalImageBytesPerRequest: mediaSettings.maxTotalImageBytesPerRequest,
-      imagesEnabled: mediaSettings.imagesEnabled,
-      imageDetail: mediaSettings.imageDetail,
-    });
+    const resolvedMessages = await resolvePromptMessagesForAgent(
+      snapshot.messages,
+      {
+        downloader: runtime.downloader,
+        pinnedTelegramMessageId,
+        maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+        maxTotalImageBytesPerRequest:
+          mediaSettings.maxTotalImageBytesPerRequest,
+        imagesEnabled: mediaSettings.imagesEnabled,
+        imageDetail: mediaSettings.imageDetail,
+      },
+    );
+    const messages = applyKarmaToneGuidance(resolvedMessages, karmaTone);
 
     try {
       answer = await runtime.agent.reply({
@@ -700,6 +1006,23 @@ async function generateAndSendReply(
         : undefined,
     replyToMessageId: replyTargetMessageId,
   });
+
+  if (
+    runtime.options.karmaStore &&
+    karmaTone &&
+    firstSentMessage !== undefined
+  ) {
+    runtime.options.karmaStore.markReplySent(
+      karmaTone.senderId,
+      toKarmaPolicy(runtime.options.settingsStore?.get()),
+      {
+        warned: karmaTone.shouldWarnOnce,
+        inCooldown: karmaTone.inCooldown,
+        senderName: karmaTone.senderName,
+      },
+      runtime.options.karmaNowMs?.(),
+    );
+  }
 }
 
 function collectReferencedAttachments(
@@ -790,14 +1113,24 @@ async function flushMediaGroup(
 
       const total = allowedItems.length;
       const repliesEnabled = areRepliesEnabled(runtime.options);
+      const triggeringItem = repliesEnabled
+        ? allowedItems.find(
+            (item) =>
+              item.triggered &&
+              isMessageReplyAllowed(runtime.options, item.message),
+          )
+        : undefined;
+      const karmaGate = triggeringItem
+        ? evaluateKarmaGate(runtime, {
+            threadKey,
+            senderId: resolveVerifiedSenderUserId(triggeringItem.message),
+            senderName: triggeringItem.senderName,
+          })
+        : { allowed: false, karmaTone: undefined };
       const albumTriggersReply =
-        repliesEnabled &&
-        allowedItems.some(
-          (item) =>
-            item.triggered &&
-            isMessageReplyAllowed(runtime.options, item.message),
-        );
+        triggeringItem !== undefined && karmaGate.allowed;
       const seenRefKeys = new Set<string>();
+      const insertedSeqs = new Set<number>();
       let triggerTarget:
         | {
             item: BufferedMediaGroupItem;
@@ -849,24 +1182,38 @@ async function flushMediaGroup(
           attachments: [...item.media.attachments, ...ref.attachments],
         });
 
-        if (
-          inserted &&
-          seq !== null &&
-          item.triggered &&
-          isMessageReplyAllowed(runtime.options, item.message) &&
-          triggerTarget === undefined
-        ) {
-          triggerTarget = {
-            item,
-            eventSeq: seq,
-            deferredReply: ref.deferredReply,
-          };
+        if (inserted && seq !== null) {
+          insertedSeqs.add(seq);
+          if (
+            albumTriggersReply &&
+            item.triggered &&
+            isMessageReplyAllowed(runtime.options, item.message) &&
+            triggerTarget === undefined
+          ) {
+            triggerTarget = {
+              item,
+              eventSeq: seq,
+              deferredReply: ref.deferredReply,
+            };
+          }
         }
       }
 
       if (!triggerTarget || !repliesEnabled) {
         return;
       }
+
+      scheduleKarmaEvaluation(runtime, {
+        threadKey,
+        senderId: resolveVerifiedSenderUserId(triggerTarget.item.message),
+        senderName: triggerTarget.item.senderName,
+        botUsername: triggerTarget.item.ctx.me.username,
+        triggerMessage: allowedItems
+          .map((item) => item.text.trim())
+          .filter(Boolean)
+          .join("\n"),
+        excludedSeqs: insertedSeqs,
+      });
 
       await generateAndSendReply(runtime, {
         ctx: triggerTarget.item.ctx,
@@ -879,6 +1226,7 @@ async function flushMediaGroup(
               ...triggerTarget.deferredReply,
             }
           : undefined,
+        karmaTone: karmaGate.karmaTone,
       });
     }),
   );
@@ -1037,10 +1385,19 @@ async function handleIncomingMessage(
       );
       const body = composeMessageBody([...mediaCues, ...ref.cues], text);
       const content = formatIncomingContent(message, body, senderName, ctx.me);
-      const willReply =
+      const senderId = resolveVerifiedSenderUserId(message);
+      const wouldReply =
         triggered &&
         areRepliesEnabled(runtime.options) &&
         isMessageReplyAllowed(runtime.options, message);
+      const karmaGate = wouldReply
+        ? evaluateKarmaGate(runtime, {
+            threadKey,
+            senderId,
+            senderName,
+          })
+        : { allowed: false, karmaTone: undefined };
+      const willReply = wouldReply && karmaGate.allowed;
 
       const { inserted, seq } = runtime.store.appendEvent({
         threadKey,
@@ -1049,7 +1406,7 @@ async function handleIncomingMessage(
         content,
         telegramMessageId: message.message_id,
         replyToMessageId,
-        senderId: resolveVerifiedSenderUserId(message),
+        senderId,
         senderName,
         chatTitle,
         createdAt: message.date * 1000,
@@ -1061,6 +1418,15 @@ async function handleIncomingMessage(
         return;
       }
 
+      scheduleKarmaEvaluation(runtime, {
+        threadKey,
+        senderId,
+        senderName,
+        botUsername: ctx.me.username,
+        triggerMessage: trimmedText,
+        excludedSeqs: new Set([seq]),
+      });
+
       await generateAndSendReply(runtime, {
         ctx,
         threadKey,
@@ -1069,6 +1435,7 @@ async function handleIncomingMessage(
         deferredReply: ref.deferredReply
           ? { eventSeq: seq, ...ref.deferredReply }
           : undefined,
+        karmaTone: karmaGate.karmaTone,
       });
     }),
   );

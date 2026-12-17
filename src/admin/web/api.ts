@@ -3,6 +3,8 @@ import type {
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
+  AdminKarmaListResponse,
+  AdminKarmaUserDetailResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
@@ -148,6 +150,48 @@ export const adminApi = {
     return requestJson<AdminReapplyGroupSettingsResponse>(
       "./api/bot/reapply-group-settings",
       { method: "POST" },
+    );
+  },
+
+  getKarma(): Promise<AdminKarmaListResponse> {
+    return requestJson<AdminKarmaListResponse>("./api/karma");
+  },
+
+  getKarmaModels(options?: {
+    refresh?: boolean | undefined;
+  }): Promise<AdminModelsResponse> {
+    const query = options?.refresh ? "?refresh=1" : "";
+    return requestJson<AdminModelsResponse>(`./api/karma/models${query}`);
+  },
+
+  getKarmaUserDetail(userId: number): Promise<AdminKarmaUserDetailResponse> {
+    return requestJson<AdminKarmaUserDetailResponse>(
+      `./api/karma/users/${userId}`,
+    );
+  },
+
+  adjustKarmaUser(
+    userId: number,
+    body: {
+      delta?: number | undefined;
+      score?: number | undefined;
+      unblock?: boolean | undefined;
+      note?: string | undefined;
+    },
+  ): Promise<AdminKarmaUserDetailResponse> {
+    return requestJson<AdminKarmaUserDetailResponse>(
+      `./api/karma/users/${userId}/adjust`,
+      { method: "POST", body },
+    );
+  },
+
+  resetKarmaUser(
+    userId: number,
+    body?: { note?: string | undefined },
+  ): Promise<AdminKarmaUserDetailResponse> {
+    return requestJson<AdminKarmaUserDetailResponse>(
+      `./api/karma/users/${userId}/reset`,
+      { method: "POST", body: body ?? {} },
     );
   },
 };

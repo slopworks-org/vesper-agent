@@ -24,6 +24,19 @@ const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
 const DEFAULT_MEDIA_GROUP_DEBOUNCE_MS = 600;
 const DEFAULT_MEDIA_GROUP_MAX_WAIT_MS = 2_500;
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 4_000;
+const DEFAULT_KARMA_MODEL = "google/gemini-decision-2";
+const DEFAULT_KARMA_WARNING_THRESHOLD = 35;
+const DEFAULT_KARMA_COOLDOWN_THRESHOLD = 15;
+const DEFAULT_KARMA_COOLDOWN_MINUTES = 15;
+const DEFAULT_KARMA_RECOVERY_PER_DAY = 2;
+const DEFAULT_KARMA_RECOVERY_PAUSE_HOURS = 24;
+const DEFAULT_KARMA_PENALTY_MILD = 10;
+const DEFAULT_KARMA_PENALTY_MODERATE = 18;
+const DEFAULT_KARMA_PENALTY_SEVERE = 35;
+const DEFAULT_KARMA_FIRST_BLOCK_DAYS = 7;
+const DEFAULT_KARMA_SECOND_BLOCK_DAYS = 30;
+const DEFAULT_KARMA_PROBATION_SCORE = 40;
+const DEFAULT_KARMA_CONFIDENCE_THRESHOLD = 75;
 
 export interface RuntimeSettings {
   // AI & Model
@@ -61,6 +74,22 @@ export interface RuntimeSettings {
   maxPhotoDimension: number;
   mediaGroupDebounceMs: number;
   mediaGroupMaxWaitMs: number;
+
+  // Karma & Abuse Protection
+  karmaEnabled: boolean;
+  karmaModel: string;
+  karmaWarningThreshold: number;
+  karmaCooldownThreshold: number;
+  karmaCooldownMinutes: number;
+  karmaRecoveryPerDay: number;
+  karmaRecoveryPauseHours: number;
+  karmaPenaltyMild: number;
+  karmaPenaltyModerate: number;
+  karmaPenaltySevere: number;
+  karmaFirstBlockDays: number;
+  karmaSecondBlockDays: number;
+  karmaProbationScore: number;
+  karmaConfidenceThreshold: number;
 }
 
 export type RuntimeSettingKey = keyof RuntimeSettings;
@@ -71,6 +100,7 @@ export interface RuntimeSettingsDefaultsInput {
   compactionModel?: string | null | undefined;
   compactionProvider?: string | null | undefined;
   maxContextChars?: number | undefined;
+  karmaModel?: string | undefined;
 }
 
 export interface RuntimeSettingsSnapshot {
@@ -143,7 +173,101 @@ const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "maxPhotoDimension",
   "mediaGroupDebounceMs",
   "mediaGroupMaxWaitMs",
+  "karmaEnabled",
+  "karmaModel",
+  "karmaWarningThreshold",
+  "karmaCooldownThreshold",
+  "karmaCooldownMinutes",
+  "karmaRecoveryPerDay",
+  "karmaRecoveryPauseHours",
+  "karmaPenaltyMild",
+  "karmaPenaltyModerate",
+  "karmaPenaltySevere",
+  "karmaFirstBlockDays",
+  "karmaSecondBlockDays",
+  "karmaProbationScore",
+  "karmaConfidenceThreshold",
 ];
+
+type KarmaIntegerSettingKey =
+  | "karmaWarningThreshold"
+  | "karmaCooldownThreshold"
+  | "karmaCooldownMinutes"
+  | "karmaRecoveryPerDay"
+  | "karmaRecoveryPauseHours"
+  | "karmaPenaltyMild"
+  | "karmaPenaltyModerate"
+  | "karmaPenaltySevere"
+  | "karmaFirstBlockDays"
+  | "karmaSecondBlockDays"
+  | "karmaProbationScore"
+  | "karmaConfidenceThreshold";
+
+const KARMA_INTEGER_SPECS: Record<
+  KarmaIntegerSettingKey,
+  { min: number; max: number; label: string }
+> = {
+  karmaWarningThreshold: {
+    min: 10,
+    max: 80,
+    label: "Karma warning threshold",
+  },
+  karmaCooldownThreshold: {
+    min: 1,
+    max: 70,
+    label: "Karma cooldown threshold",
+  },
+  karmaCooldownMinutes: {
+    min: 1,
+    max: 1_440,
+    label: "Karma cooldown minutes",
+  },
+  karmaRecoveryPerDay: {
+    min: 0,
+    max: 50,
+    label: "Karma recovery per day",
+  },
+  karmaRecoveryPauseHours: {
+    min: 0,
+    max: 168,
+    label: "Karma recovery pause hours",
+  },
+  karmaPenaltyMild: {
+    min: 1,
+    max: 50,
+    label: "Mild karma penalty",
+  },
+  karmaPenaltyModerate: {
+    min: 1,
+    max: 80,
+    label: "Moderate karma penalty",
+  },
+  karmaPenaltySevere: {
+    min: 1,
+    max: 100,
+    label: "Severe karma penalty",
+  },
+  karmaFirstBlockDays: {
+    min: 1,
+    max: 365,
+    label: "First block duration",
+  },
+  karmaSecondBlockDays: {
+    min: 1,
+    max: 365,
+    label: "Second block duration",
+  },
+  karmaProbationScore: {
+    min: 10,
+    max: 100,
+    label: "Karma probation score",
+  },
+  karmaConfidenceThreshold: {
+    min: 50,
+    max: 99,
+    label: "Karma confidence threshold",
+  },
+};
 
 const SETTING_KEY_SET = new Set<string>(SETTING_KEYS);
 
@@ -194,6 +318,20 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
     maxPhotoDimension: DEFAULT_MAX_PHOTO_DIMENSION,
     mediaGroupDebounceMs: DEFAULT_MEDIA_GROUP_DEBOUNCE_MS,
     mediaGroupMaxWaitMs: DEFAULT_MEDIA_GROUP_MAX_WAIT_MS,
+    karmaEnabled: true,
+    karmaModel: input.karmaModel?.trim() || DEFAULT_KARMA_MODEL,
+    karmaWarningThreshold: DEFAULT_KARMA_WARNING_THRESHOLD,
+    karmaCooldownThreshold: DEFAULT_KARMA_COOLDOWN_THRESHOLD,
+    karmaCooldownMinutes: DEFAULT_KARMA_COOLDOWN_MINUTES,
+    karmaRecoveryPerDay: DEFAULT_KARMA_RECOVERY_PER_DAY,
+    karmaRecoveryPauseHours: DEFAULT_KARMA_RECOVERY_PAUSE_HOURS,
+    karmaPenaltyMild: DEFAULT_KARMA_PENALTY_MILD,
+    karmaPenaltyModerate: DEFAULT_KARMA_PENALTY_MODERATE,
+    karmaPenaltySevere: DEFAULT_KARMA_PENALTY_SEVERE,
+    karmaFirstBlockDays: DEFAULT_KARMA_FIRST_BLOCK_DAYS,
+    karmaSecondBlockDays: DEFAULT_KARMA_SECOND_BLOCK_DAYS,
+    karmaProbationScore: DEFAULT_KARMA_PROBATION_SCORE,
+    karmaConfidenceThreshold: DEFAULT_KARMA_CONFIDENCE_THRESHOLD,
   };
 }
 
@@ -697,6 +835,53 @@ function validateRuntimeSettingsPatch(
         }
         break;
       }
+
+      case "karmaEnabled": {
+        if (typeof rawValue !== "boolean") {
+          fieldErrors.karmaEnabled = "Must be true or false.";
+        } else {
+          next.karmaEnabled = rawValue;
+        }
+        break;
+      }
+
+      case "karmaModel": {
+        const error = validateModelSlug(rawValue, "karmaModel");
+        if (error) {
+          fieldErrors.karmaModel = error;
+        } else {
+          next.karmaModel = (rawValue as string).trim();
+        }
+        break;
+      }
+
+      case "karmaWarningThreshold":
+      case "karmaCooldownThreshold":
+      case "karmaCooldownMinutes":
+      case "karmaRecoveryPerDay":
+      case "karmaRecoveryPauseHours":
+      case "karmaPenaltyMild":
+      case "karmaPenaltyModerate":
+      case "karmaPenaltySevere":
+      case "karmaFirstBlockDays":
+      case "karmaSecondBlockDays":
+      case "karmaProbationScore":
+      case "karmaConfidenceThreshold": {
+        const typedKey = key as KarmaIntegerSettingKey;
+        const spec = KARMA_INTEGER_SPECS[typedKey];
+        const error = validateIntegerRange(
+          rawValue,
+          spec.min,
+          spec.max,
+          spec.label,
+        );
+        if (error) {
+          fieldErrors[typedKey] = error;
+        } else {
+          next[typedKey] = rawValue as number;
+        }
+        break;
+      }
     }
   }
 
@@ -726,6 +911,42 @@ function validateRuntimeSettingsPatch(
   ) {
     fieldErrors.mediaGroupMaxWaitMs =
       "Max album wait time must be at least the debounce delay.";
+  }
+
+  if (
+    !fieldErrors.karmaCooldownThreshold &&
+    !fieldErrors.karmaWarningThreshold &&
+    next.karmaCooldownThreshold >= next.karmaWarningThreshold
+  ) {
+    fieldErrors.karmaCooldownThreshold =
+      "Cooldown threshold must be lower than warning threshold.";
+  }
+
+  if (
+    !fieldErrors.karmaPenaltyModerate &&
+    !fieldErrors.karmaPenaltyMild &&
+    next.karmaPenaltyModerate < next.karmaPenaltyMild
+  ) {
+    fieldErrors.karmaPenaltyModerate =
+      "Moderate penalty must be greater than or equal to mild penalty.";
+  }
+
+  if (
+    !fieldErrors.karmaPenaltySevere &&
+    !fieldErrors.karmaPenaltyModerate &&
+    next.karmaPenaltySevere < next.karmaPenaltyModerate
+  ) {
+    fieldErrors.karmaPenaltySevere =
+      "Severe penalty must be greater than or equal to moderate penalty.";
+  }
+
+  if (
+    !fieldErrors.karmaSecondBlockDays &&
+    !fieldErrors.karmaFirstBlockDays &&
+    next.karmaSecondBlockDays < next.karmaFirstBlockDays
+  ) {
+    fieldErrors.karmaSecondBlockDays =
+      "Second block duration must be greater than or equal to first block duration.";
   }
 
   return { next, fieldErrors };
