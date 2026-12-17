@@ -724,6 +724,7 @@ describe("createAdminServer", () => {
     });
     expect(pinTagRes.status).toBe(200);
     expect(settingsStore.get().modelProvider).toBe("modelrun/fp8");
+    expect(settingsStore.get().modelProviderAllowFallbacks).toBe(false);
 
     const pinBaseRes = await fetch(`${handle.url}/api/settings`, {
       method: "PATCH",

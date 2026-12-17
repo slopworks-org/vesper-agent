@@ -132,7 +132,7 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
       input.modelProvider === undefined || input.modelProvider === null
         ? null
         : input.modelProvider.trim() || null,
-    modelProviderAllowFallbacks: false,
+    modelProviderAllowFallbacks: true,
     compactionModel,
     compactionProvider:
       compactionModel === null ||
@@ -140,7 +140,7 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
       input.compactionProvider === null
         ? null
         : input.compactionProvider.trim() || null,
-    compactionProviderAllowFallbacks: false,
+    compactionProviderAllowFallbacks: true,
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],

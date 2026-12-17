@@ -155,6 +155,7 @@ describe("createAgent", () => {
     expect(requests[0]!.sessionId).toBe("tg:-1001:compact");
     expect(requests[0]!.promptCacheKey).toBe("tg:compact:episode");
     expect(requests[0]!.cacheControl).toEqual({ type: "ephemeral" });
+    expect(requests[0]!.reasoning).toEqual({ enabled: false });
     expect(requests[0]!.input).toEqual([
       {
         type: "message",
@@ -172,6 +173,7 @@ describe("createAgent", () => {
     expect(requests[2]!.sessionId).toBe("tg:-1001:compact");
     expect(requests[2]!.promptCacheKey).toBe("tg:compact:archive");
     expect(requests[2]!.cacheControl).toEqual({ type: "ephemeral" });
+    expect(requests[2]!.reasoning).toEqual({ enabled: false });
     expect(requests[2]!.instructions).not.toBe(requests[0]!.instructions);
     expect(requests[2]!.instructions).toContain("long-term background summary");
     expect(requests[2]!.input).toEqual([
@@ -647,6 +649,434 @@ describe("createAgent", () => {
     expect(passedSignal?.aborted).toBe(true);
     expect(returned).toBe(true);
   });
+
+  test("defaults allowFallbacks to true when provider is pinned and flag is omitted", async () => {
+    const requests: ModelCallRequest[] = [];
+    const client: ModelClient = {
+      callModel(request) {
+        requests.push(request);
+        return {
+          async getText() {
+            return "ok";
+          },
+        };
+      },
+    };
+
+    const staticAgent = createAgent(
+      {
+        apiKey: "test-key",
+        model: "deepseek/deepseek-v4.1-flash",
+        modelProvider: "cohere/fp8",
+        compactionModel: "google/gemini-2.5-flash",
+        compactionProvider: "google-ai-studio",
+      },
+      client,
+    );
+
+    await staticAgent.reply({
+      sessionId: "tg:-30",
+      cacheKey: "tg:-30:e1",
+      messages: [{ role: "user", content: "Alice: hi" }],
+    });
+    await staticAgent.summarize({
+      mode: "episode",
+      threadKey: "-30",
+      content: "Alice: hi",
+      targetChars: 100,
+    });
+
+    expect(requests[0]?.provider).toEqual({
+      order: ["cohere/fp8"],
+      allowFallbacks: true,
+    });
+    expect(requests[1]?.provider).toEqual({
+      order: ["google-ai-studio"],
+      allowFallbacks: true,
+    });
+
+    const liveAgent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        getSettings: () => ({
+          model: "deepseek/deepseek-v4.1-flash",
+          modelProvider: "modelrun/fp8",
+          compactionModel: "google/gemini-2.5-flash",
+          compactionProvider: "google-vertex/global",
+        }),
+      },
+      client,
+    );
+
+    await liveAgent.reply({
+      sessionId: "tg:-31",
+      cacheKey: "tg:-31:e1",
+      messages: [{ role: "user", content: "Alice: live" }],
+    });
+    await liveAgent.summarize({
+      mode: "episode",
+      threadKey: "-31",
+      content: "Alice: live",
+      targetChars: 100,
+    });
+
+    expect(requests[2]?.provider).toEqual({
+      order: ["modelrun/fp8"],
+      allowFallbacks: true,
+    });
+    expect(requests[3]?.provider).toEqual({
+      order: ["google-vertex/global"],
+      allowFallbacks: true,
+    });
+  });
+
+  test("disables reasoning for summarize and falls back without reasoning on 400/422 rejection", async () => {
+    const requests: ModelCallRequest[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      let rejectStatus: number | undefined = 400;
+      const client: ModelClient = {
+        callModel(request) {
+          requests.push(request);
+          return {
+            async getText() {
+              if (rejectStatus !== undefined) {
+                const status = rejectStatus;
+                rejectStatus = undefined;
+                const err = new Error(
+                  "Reasoning is mandatory for this endpoint",
+                ) as Error & { statusCode: number };
+                err.statusCode = status;
+                throw err;
+              }
+              return "- Fallback summary";
+            },
+          };
+        },
+      };
+
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          compactionModel: "deepseek/deepseek-r1",
+          compactionProvider: "deepinfra/fp8",
+          sleep: async () => {},
+        },
+        client,
+      );
+
+      // reply() does not set reasoning override
+      rejectStatus = undefined;
+      await agent.reply({
+        sessionId: "tg:-40",
+        cacheKey: "tg:-40:e1",
+        messages: [{ role: "user", content: "Alice: hi" }],
+      });
+      expect(requests[0]?.reasoning).toBeUndefined();
+
+      // summarize() retries without reasoning on 400
+      rejectStatus = 400;
+      const summary400 = await agent.summarize({
+        mode: "episode",
+        threadKey: "-40",
+        content: "Alice: hi",
+        targetChars: 200,
+      });
+      expect(summary400).toBe("- Fallback summary");
+      expect(requests[1]?.reasoning).toEqual({ enabled: false });
+      expect(requests[2]?.reasoning).toBeUndefined();
+      expect(requests[2]?.provider).toEqual({
+        order: ["deepinfra/fp8"],
+        allowFallbacks: true,
+      });
+
+      // summarize() retries without reasoning on 422
+      rejectStatus = 422;
+      const summary422 = await agent.summarize({
+        mode: "archive",
+        threadKey: "-40",
+        content: "(Episode 1)\n- Hi",
+        targetChars: 200,
+      });
+      expect(summary422).toBe("- Fallback summary");
+      expect(requests[3]?.reasoning).toEqual({ enabled: false });
+      expect(requests[4]?.reasoning).toBeUndefined();
+
+      // Non-400/422 errors are not retried without reasoning
+      rejectStatus = 500;
+      await expect(
+        agent.summarize({
+          mode: "episode",
+          threadKey: "-40",
+          content: "Alice: fail",
+          targetChars: 200,
+        }),
+      ).rejects.toThrow("Reasoning is mandatory for this endpoint");
+      expect(requests).toHaveLength(6);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("retries transient 429 rate limits with capped exponential backoff, Retry-After, and bounded attempts", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      const delays: number[] = [];
+      let attempt = 0;
+      const client: ModelClient = {
+        callModel() {
+          attempt += 1;
+          return {
+            async getText() {
+              if (attempt === 1) {
+                const err = new Error("Rate limited") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 429;
+                throw err;
+              }
+              if (attempt === 2) {
+                const err = new Error("Rate limited with header") as Error & {
+                  statusCode: number;
+                  headers: Headers;
+                };
+                err.statusCode = 429;
+                err.headers = new Headers({ "retry-after": "2" });
+                throw err;
+              }
+              if (attempt === 3) {
+                const err = new Error(
+                  "Rate limited with large cap",
+                ) as Error & {
+                  statusCode: number;
+                  rawResponse: { headers: Record<string, string> };
+                };
+                err.statusCode = 429;
+                err.rawResponse = { headers: { "Retry-After": "120" } };
+                throw err;
+              }
+              return "Recovered after 429s";
+            },
+          };
+        },
+      };
+
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          rateLimitMaxRetries: 3,
+          rateLimitBaseDelayMs: 1_000,
+          rateLimitMaxDelayMs: 5_000,
+          sleep: async (ms) => {
+            delays.push(ms);
+          },
+        },
+        client,
+      );
+
+      const reply = await agent.reply({
+        sessionId: "tg:-50",
+        cacheKey: "tg:-50:e1",
+        messages: [{ role: "user", content: "Alice: retry me" }],
+      });
+
+      expect(reply).toBe("Recovered after 429s");
+      expect(attempt).toBe(4);
+      expect(delays).toHaveLength(3);
+      // Attempt 1: exponential backoff 1000ms with equal jitter in [500, 1000]
+      expect(delays[0]!).toBeGreaterThanOrEqual(500);
+      expect(delays[0]!).toBeLessThanOrEqual(1_000);
+      // Attempt 2: Retry-After: 2 -> 2000ms
+      expect(delays[1]).toBe(2_000);
+      // Attempt 3: Retry-After: 120 -> capped at maxDelayMs (5000ms)
+      expect(delays[2]).toBe(5_000);
+
+      // HTTP-date Retry-After and exhaustion after maxRetries
+      const exhaustionDelays: number[] = [];
+      let exhaustedCalls = 0;
+      const exhaustedAgent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          rateLimitMaxRetries: 2,
+          rateLimitBaseDelayMs: 1_000,
+          rateLimitMaxDelayMs: 10_000,
+          sleep: async (ms) => {
+            exhaustionDelays.push(ms);
+          },
+        },
+        {
+          callModel() {
+            exhaustedCalls += 1;
+            return {
+              async getText() {
+                const err = new Error("Still rate limited") as Error & {
+                  statusCode: number;
+                  headers?: Headers;
+                };
+                err.statusCode = 429;
+                if (exhaustedCalls === 1) {
+                  err.headers = new Headers({
+                    "retry-after": new Date(Date.now() + 3_000).toUTCString(),
+                  });
+                }
+                throw err;
+              },
+            };
+          },
+        },
+      );
+
+      await expect(
+        exhaustedAgent.summarize({
+          mode: "episode",
+          threadKey: "-50",
+          content: "Alice: busy",
+          targetChars: 100,
+        }),
+      ).rejects.toThrow("Still rate limited");
+      expect(exhaustedCalls).toBe(3);
+      expect(exhaustionDelays).toHaveLength(2);
+      expect(exhaustionDelays[0]!).toBeGreaterThanOrEqual(1_000);
+      expect(exhaustionDelays[0]!).toBeLessThanOrEqual(4_000);
+      expect(exhaustionDelays[1]!).toBeGreaterThanOrEqual(1_000);
+      expect(exhaustionDelays[1]!).toBeLessThanOrEqual(2_000);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("interacts cleanly between 429 retries and vision-rejection fallback in reply()", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const requests: ModelCallRequest[] = [];
+    const delays: number[] = [];
+
+    try {
+      let attempt = 0;
+      const client: ModelClient = {
+        callModel(request) {
+          requests.push(request);
+          attempt += 1;
+          return {
+            async getText() {
+              if (attempt === 1) {
+                const err = new Error("Rate limited with image") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 429;
+                throw err;
+              }
+              if (attempt === 2) {
+                const err = new Error("Images unsupported") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 400;
+                throw err;
+              }
+              if (attempt === 3) {
+                const err = new Error("Rate limited without image") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 429;
+                throw err;
+              }
+              return "Succeeded after 429 + vision strip + 429";
+            },
+          };
+        },
+      };
+
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          rateLimitMaxRetries: 2,
+          rateLimitBaseDelayMs: 100,
+          sleep: async (ms) => {
+            delays.push(ms);
+          },
+        },
+        client,
+      );
+
+      const answer = await agent.reply({
+        sessionId: "tg:-51",
+        cacheKey: "tg:-51:e1",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Alice: look" },
+              { type: "image", imageUrl: "data:image/png;base64,AAA" },
+            ],
+          },
+        ],
+      });
+
+      expect(answer).toBe("Succeeded after 429 + vision strip + 429");
+      expect(requests).toHaveLength(4);
+      expect(delays).toHaveLength(2);
+      // Attempts 1 and 2 keep image; attempts 3 and 4 strip image
+      expect(JSON.stringify(requests[0]?.input)).toContain("input_image");
+      expect(JSON.stringify(requests[1]?.input)).toContain("input_image");
+      expect(JSON.stringify(requests[2]?.input)).not.toContain("input_image");
+      expect(JSON.stringify(requests[3]?.input)).not.toContain("input_image");
+
+      // Exhausted 429 on an image request does NOT strip images
+      const exhaustedRequests: ModelCallRequest[] = [];
+      const exhaustedAgent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          rateLimitMaxRetries: 1,
+          rateLimitBaseDelayMs: 100,
+          sleep: async () => {},
+        },
+        {
+          callModel(request) {
+            exhaustedRequests.push(request);
+            return {
+              async getText() {
+                const err = new Error("Persistent 429") as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 429;
+                throw err;
+              },
+            };
+          },
+        },
+      );
+
+      await expect(
+        exhaustedAgent.reply({
+          sessionId: "tg:-52",
+          cacheKey: "tg:-52:e1",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Alice: pic" },
+                { type: "image", imageUrl: "data:image/png;base64,BBB" },
+              ],
+            },
+          ],
+        }),
+      ).rejects.toThrow("Persistent 429");
+      expect(exhaustedRequests).toHaveLength(2);
+      expect(JSON.stringify(exhaustedRequests[1]?.input)).toContain(
+        "input_image",
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 function buildOpenResponsesPayload(options: {
@@ -885,7 +1315,9 @@ describe("createAgent with real OpenRouter streaming", () => {
       expect(summaryText).toBe("- Summary bullet");
       expect(capturedBodies).toHaveLength(2);
       expect(capturedBodies[0]?.stream).toBe(true);
+      expect(capturedBodies[0]?.reasoning).toBeUndefined();
       expect(capturedBodies[1]?.stream).toBe(true);
+      expect(capturedBodies[1]?.reasoning).toEqual({ enabled: false });
     } finally {
       fetchSpy.mockRestore();
     }
@@ -1359,6 +1791,257 @@ describe("createAgent with real OpenRouter streaming", () => {
       expect(JSON.stringify(requestBodies[1]?.input)).toContain(
         "[image omitted: model could not process attached image]",
       );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("retries real OpenRouter HTTP 429 (honoring Retry-After) and mid-stream SSE rate-limit failures", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const delays: number[] = [];
+    let attempt = 0;
+
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const body = JSON.parse(await req.text()) as Record<string, unknown>;
+      attempt += 1;
+
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Provider returned error: rate limited",
+              code: 429,
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              "content-type": "application/json",
+              "retry-after": "2",
+            },
+          },
+        );
+      }
+
+      if (attempt === 2) {
+        return createChunkedSseResponse([
+          {
+            bytes: encodeSseEvent("response.created", {
+              type: "response.created",
+              sequence_number: 0,
+              response: buildOpenResponsesPayload({
+                id: "resp_rl_stream",
+                model: String(body.model),
+                status: "in_progress",
+              }),
+            }),
+          },
+          {
+            bytes: encodeSseEvent("response.failed", {
+              type: "response.failed",
+              sequence_number: 1,
+              response: buildOpenResponsesPayload({
+                id: "resp_rl_stream",
+                model: String(body.model),
+                status: "failed",
+                error: {
+                  code: "rate_limit_exceeded",
+                  message: "Upstream rate limit exceeded mid-stream",
+                },
+              }),
+            }),
+          },
+        ]);
+      }
+
+      if (attempt === 3) {
+        return createChunkedSseResponse([
+          {
+            bytes: encodeSseEvent("error", {
+              type: "error",
+              code: "429",
+              message: "Rate limited in error event",
+              param: null,
+              sequence_number: 0,
+            }),
+          },
+        ]);
+      }
+
+      return createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_ok",
+              model: String(body.model),
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 1,
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "Recovered via real SDK",
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.completed", {
+            type: "response.completed",
+            sequence_number: 2,
+            response: buildOpenResponsesPayload({
+              id: "resp_ok",
+              model: String(body.model),
+              status: "completed",
+              text: "Recovered via real SDK",
+            }),
+          }),
+        },
+      ]);
+    });
+
+    try {
+      const client = new OpenRouter({
+        apiKey: "test-key",
+        retryConfig: { strategy: "none" },
+      });
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          rateLimitMaxRetries: 3,
+          rateLimitBaseDelayMs: 1_000,
+          rateLimitMaxDelayMs: 10_000,
+          sleep: async (ms) => {
+            delays.push(ms);
+          },
+        },
+        client,
+      );
+
+      const answer = await agent.reply({
+        sessionId: "tg:-107",
+        cacheKey: "tg:-107:e1",
+        messages: [{ role: "user", content: "Alice: rate limit test" }],
+      });
+
+      expect(answer).toBe("Recovered via real SDK");
+      expect(attempt).toBe(4);
+      expect(delays).toHaveLength(3);
+      expect(delays[0]).toBe(2_000);
+      expect(delays[1]!).toBeGreaterThanOrEqual(1_000);
+      expect(delays[1]!).toBeLessThanOrEqual(2_000);
+      expect(delays[2]!).toBeGreaterThanOrEqual(2_000);
+      expect(delays[2]!).toBeLessThanOrEqual(4_000);
+      const rateLimitWarnings = warnSpy.mock.calls.filter((args) =>
+        args.join(" ").includes("OpenRouter rate limited (429)"),
+      );
+      expect(rateLimitWarnings).toHaveLength(3);
+    } finally {
+      fetchSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("retries summarize without reasoning on real OpenRouter HTTP 400 rejection", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const requestBodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const body = JSON.parse(await req.text()) as Record<string, unknown>;
+      requestBodies.push(body);
+      attempt += 1;
+
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Reasoning is mandatory for this endpoint",
+              code: 400,
+            },
+          }),
+          {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+
+      return createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_compact_fallback",
+              model: String(body.model),
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 1,
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "- Compacted without reasoning override",
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.completed", {
+            type: "response.completed",
+            sequence_number: 2,
+            response: buildOpenResponsesPayload({
+              id: "resp_compact_fallback",
+              model: String(body.model),
+              status: "completed",
+              text: "- Compacted without reasoning override",
+            }),
+          }),
+        },
+      ]);
+    });
+
+    try {
+      const client = new OpenRouter({
+        apiKey: "test-key",
+        retryConfig: { strategy: "none" },
+      });
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          compactionModel: "deepseek/deepseek-r1",
+          sleep: async () => {},
+        },
+        client,
+      );
+
+      const summary = await agent.summarize({
+        mode: "episode",
+        threadKey: "-108",
+        content: "Alice: compact this",
+        targetChars: 200,
+      });
+
+      expect(summary).toBe("- Compacted without reasoning override");
+      expect(requestBodies).toHaveLength(2);
+      expect(requestBodies[0]?.reasoning).toEqual({ enabled: false });
+      expect(requestBodies[1]?.reasoning).toBeUndefined();
       expect(warnSpy).toHaveBeenCalledTimes(1);
     } finally {
       fetchSpy.mockRestore();

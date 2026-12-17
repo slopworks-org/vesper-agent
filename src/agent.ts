@@ -56,6 +56,10 @@ export interface AgentConfig {
   compactionProvider?: string | undefined;
   compactionProviderAllowFallbacks?: boolean | undefined;
   streamIdleTimeoutMs?: number | undefined;
+  rateLimitMaxRetries?: number | undefined;
+  rateLimitBaseDelayMs?: number | undefined;
+  rateLimitMaxDelayMs?: number | undefined;
+  sleep?: ((ms: number) => Promise<void>) | undefined;
   getSettings?: (() => AgentLiveSettings) | undefined;
 }
 
@@ -69,6 +73,10 @@ interface ModelProviderPreferences {
   allowFallbacks: boolean;
 }
 
+interface ModelReasoningConfig {
+  enabled: boolean;
+}
+
 export interface ModelCallRequest {
   model: string;
   instructions: string;
@@ -77,6 +85,7 @@ export interface ModelCallRequest {
   promptCacheKey: string;
   cacheControl: { type: "ephemeral" };
   provider?: ModelProviderPreferences | undefined;
+  reasoning?: ModelReasoningConfig | undefined;
   signal?: AbortSignal;
 }
 
@@ -98,7 +107,11 @@ const SUMMARY_INSTRUCTIONS: Record<SummaryMode, string> = {
 };
 
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
+const DEFAULT_RATE_LIMIT_MAX_RETRIES = 3;
+const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 1_000;
+const DEFAULT_RATE_LIMIT_MAX_DELAY_MS = 10_000;
 const VISION_REJECTION_STATUS_CODES = new Set([400, 413, 422]);
+const REASONING_REJECTION_STATUS_CODES = new Set([400, 422]);
 
 const CORE_INSTRUCTIONS_BODY = [
   "## Input Context",
@@ -192,11 +205,99 @@ function stripImageParts(
 }
 
 function getStatusCode(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null || !("statusCode" in error)) {
+  if (!isRecord(error)) {
     return undefined;
   }
-  const statusCode = (error as { statusCode?: unknown }).statusCode;
-  return typeof statusCode === "number" ? statusCode : undefined;
+  if (typeof error.statusCode === "number") {
+    return error.statusCode;
+  }
+  if (
+    isRecord(error.rawResponse) &&
+    typeof error.rawResponse.status === "number"
+  ) {
+    return error.rawResponse.status;
+  }
+  return undefined;
+}
+
+function getHeaderValue(headers: unknown, name: string): string | undefined {
+  if (!isRecord(headers)) {
+    return undefined;
+  }
+  if (typeof headers.get === "function") {
+    const value = (headers as Pick<Headers, "get">).get(name);
+    return typeof value === "string" ? value : undefined;
+  }
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target && typeof value === "string") {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function getRetryAfterMs(
+  error: unknown,
+  nowMs = Date.now(),
+): number | undefined {
+  if (!isRecord(error)) {
+    return undefined;
+  }
+  const rawResponse = isRecord(error.rawResponse)
+    ? error.rawResponse
+    : undefined;
+  const header =
+    getHeaderValue(error.headers, "retry-after") ??
+    getHeaderValue(rawResponse?.headers, "retry-after");
+  if (!header) {
+    return undefined;
+  }
+  const trimmed = header.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.ceil(seconds * 1_000);
+    }
+    return undefined;
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.max(0, timestamp - nowMs);
+  }
+  return undefined;
+}
+
+function computeRateLimitDelayMs(
+  error: unknown,
+  retryIndex: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+): number {
+  const retryAfterMs = getRetryAfterMs(error);
+  if (retryAfterMs !== undefined) {
+    return Math.min(retryAfterMs, maxDelayMs);
+  }
+  const exponentialDelayMs = Math.min(
+    baseDelayMs * 2 ** retryIndex,
+    maxDelayMs,
+  );
+  // Equal jitter in [50%, 100%] of the capped exponential backoff.
+  return Math.round(exponentialDelayMs * (0.5 + 0.5 * Math.random()));
+}
+
+function isRateLimitStreamCode(code: string | number | undefined): boolean {
+  if (code === 429) {
+    return true;
+  }
+  if (typeof code !== "string") {
+    return false;
+  }
+  const normalized = code.trim().toLowerCase();
+  return normalized === "429" || normalized === "rate_limit_exceeded";
 }
 
 function buildProviderPreferences(
@@ -232,13 +333,32 @@ function formatErrorFields(
       ? record.message
       : undefined;
   const code =
-    typeof record.code === "string" && record.code.trim()
-      ? record.code
-      : undefined;
+    typeof record.code === "number"
+      ? String(record.code)
+      : typeof record.code === "string" && record.code.trim()
+        ? record.code
+        : undefined;
   if (message && code) {
     return `${code}: ${message}`;
   }
   return message ?? code;
+}
+
+function extractStreamFailureCode(
+  event: Record<string, unknown>,
+): string | number | undefined {
+  const response = isRecord(event.response) ? event.response : undefined;
+  const errObj = response?.error ?? event.error;
+  if (
+    isRecord(errObj) &&
+    (typeof errObj.code === "string" || typeof errObj.code === "number")
+  ) {
+    return errObj.code;
+  }
+  if (typeof event.code === "string" || typeof event.code === "number") {
+    return event.code;
+  }
+  return undefined;
 }
 
 function extractStreamFailureMessage(event: Record<string, unknown>): string {
@@ -358,9 +478,13 @@ async function consumeModelResponse(
           return;
         }
         if (event.type === "response.failed" || event.type === "error") {
-          throw new Error(
+          const streamError = new Error(
             `OpenRouter model response failed: ${extractStreamFailureMessage(event)}`,
-          );
+          ) as Error & { statusCode?: number };
+          if (isRateLimitStreamCode(extractStreamFailureCode(event))) {
+            streamError.statusCode = 429;
+          }
+          throw streamError;
         }
         if (
           event.type === "response.output_text.delta" &&
@@ -416,12 +540,66 @@ async function consumeModelResponse(
   }
 }
 
+interface RateLimitRetryOptions {
+  maxRetries: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  sleep: (ms: number) => Promise<void>;
+}
+
+async function consumeModelResponseWithRateLimitRetry(
+  client: ModelClient,
+  request: Omit<ModelCallRequest, "signal">,
+  streamIdleTimeoutMs: number,
+  retryOptions: RateLimitRetryOptions,
+): Promise<string> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await consumeModelResponse(client, request, streamIdleTimeoutMs);
+    } catch (error) {
+      if (getStatusCode(error) !== 429 || attempt >= retryOptions.maxRetries) {
+        throw error;
+      }
+      const delayMs = computeRateLimitDelayMs(
+        error,
+        attempt,
+        retryOptions.baseDelayMs,
+        retryOptions.maxDelayMs,
+      );
+      console.warn(
+        `OpenRouter rate limited (429); retrying in ${delayMs}ms (attempt ${attempt + 1}/${retryOptions.maxRetries}).`,
+      );
+      await retryOptions.sleep(delayMs);
+    }
+  }
+}
+
 export function createAgent(
   config: AgentConfig,
   client: ModelClient = new OpenRouter({ apiKey: config.apiKey }),
 ): Agent {
   const streamIdleTimeoutMs =
     config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+  const rateLimitRetryOptions: RateLimitRetryOptions = {
+    maxRetries: Math.max(
+      0,
+      Math.floor(config.rateLimitMaxRetries ?? DEFAULT_RATE_LIMIT_MAX_RETRIES),
+    ),
+    baseDelayMs: Math.max(
+      0,
+      config.rateLimitBaseDelayMs ?? DEFAULT_RATE_LIMIT_BASE_DELAY_MS,
+    ),
+    maxDelayMs: Math.max(
+      0,
+      config.rateLimitMaxDelayMs ?? DEFAULT_RATE_LIMIT_MAX_DELAY_MS,
+    ),
+    sleep:
+      config.sleep ??
+      ((ms: number) =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, ms);
+        })),
+  };
   const getLiveSettings = (): {
     model: string;
     modelProvider: ModelProviderPreferences | undefined;
@@ -437,8 +615,8 @@ export function createAgent(
         : (config.modelProvider ?? null);
     const primaryAllowFallbacks =
       live !== undefined
-        ? (live.modelProviderAllowFallbacks ?? false)
-        : (config.modelProviderAllowFallbacks ?? false);
+        ? (live.modelProviderAllowFallbacks ?? true)
+        : (config.modelProviderAllowFallbacks ?? true);
     const modelProvider = buildProviderPreferences(
       primaryProviderSlug,
       primaryAllowFallbacks,
@@ -459,8 +637,8 @@ export function createAgent(
             ? (live.compactionProvider ?? null)
             : (config.compactionProvider ?? null),
           live !== undefined
-            ? (live.compactionProviderAllowFallbacks ?? false)
-            : (config.compactionProviderAllowFallbacks ?? false),
+            ? (live.compactionProviderAllowFallbacks ?? true)
+            : (config.compactionProviderAllowFallbacks ?? true),
         )
       : modelProvider;
 
@@ -485,7 +663,7 @@ export function createAgent(
         role: message.role,
         content: toInputContent(message.content),
       }));
-      const baseRequest: Omit<ModelCallRequest, "input"> = {
+      const baseRequest: Omit<ModelCallRequest, "input" | "signal"> = {
         model,
         instructions,
         sessionId: request.sessionId,
@@ -495,13 +673,14 @@ export function createAgent(
       };
 
       try {
-        return await consumeModelResponse(
+        return await consumeModelResponseWithRateLimitRetry(
           client,
           {
             ...baseRequest,
             input,
           },
           streamIdleTimeoutMs,
+          rateLimitRetryOptions,
         );
       } catch (error) {
         const statusCode = getStatusCode(error);
@@ -513,13 +692,14 @@ export function createAgent(
           console.warn(
             `Model rejected image payload (status ${statusCode}); retrying without images.`,
           );
-          return await consumeModelResponse(
+          return await consumeModelResponseWithRateLimitRetry(
             client,
             {
               ...baseRequest,
               input: stripImageParts(input),
             },
             streamIdleTimeoutMs,
+            rateLimitRetryOptions,
           );
         }
         throw error;
@@ -528,25 +708,50 @@ export function createAgent(
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {
       const { compactionModel, compactionProvider } = getLiveSettings();
-      return await consumeModelResponse(
-        client,
-        {
-          model: compactionModel,
-          instructions: SUMMARY_INSTRUCTIONS[request.mode],
-          input: [
-            {
-              type: "message",
-              role: "user",
-              content: `Target length: at most ~${request.targetChars} characters.\n\n${request.content}`,
-            },
-          ],
-          sessionId: `tg:${request.threadKey}:compact`,
-          promptCacheKey: `tg:compact:${request.mode}`,
-          cacheControl: { type: "ephemeral" },
-          ...(compactionProvider ? { provider: compactionProvider } : {}),
-        },
-        streamIdleTimeoutMs,
-      );
+      const baseRequest: Omit<ModelCallRequest, "reasoning" | "signal"> = {
+        model: compactionModel,
+        instructions: SUMMARY_INSTRUCTIONS[request.mode],
+        input: [
+          {
+            type: "message",
+            role: "user",
+            content: `Target length: at most ~${request.targetChars} characters.\n\n${request.content}`,
+          },
+        ],
+        sessionId: `tg:${request.threadKey}:compact`,
+        promptCacheKey: `tg:compact:${request.mode}`,
+        cacheControl: { type: "ephemeral" },
+        ...(compactionProvider ? { provider: compactionProvider } : {}),
+      };
+
+      try {
+        return await consumeModelResponseWithRateLimitRetry(
+          client,
+          {
+            ...baseRequest,
+            reasoning: { enabled: false },
+          },
+          streamIdleTimeoutMs,
+          rateLimitRetryOptions,
+        );
+      } catch (error) {
+        const statusCode = getStatusCode(error);
+        if (
+          statusCode !== undefined &&
+          REASONING_REJECTION_STATUS_CODES.has(statusCode)
+        ) {
+          console.warn(
+            `Compaction model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
+          );
+          return await consumeModelResponseWithRateLimitRetry(
+            client,
+            baseRequest,
+            streamIdleTimeoutMs,
+            rateLimitRetryOptions,
+          );
+        }
+        throw error;
+      }
     },
   };
 }

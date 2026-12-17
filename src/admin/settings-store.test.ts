@@ -219,21 +219,25 @@ describe("RuntimeSettingsStore", () => {
     });
 
     expect(store.get().modelProvider).toBe("modelrun/fp8");
-    expect(store.get().modelProviderAllowFallbacks).toBe(false);
+    expect(store.get().modelProviderAllowFallbacks).toBe(true);
     expect(store.get().compactionProvider).toBeNull();
-    expect(store.get().compactionProviderAllowFallbacks).toBe(false);
+    expect(store.get().compactionProviderAllowFallbacks).toBe(true);
 
     const updated = store.update({
       modelProvider: "  deepinfra/fp8  ",
-      modelProviderAllowFallbacks: true,
+      modelProviderAllowFallbacks: false,
       compactionModel: "google/gemini-2.5-flash",
       compactionProvider: "google-ai-studio",
-      compactionProviderAllowFallbacks: true,
+      compactionProviderAllowFallbacks: false,
     });
     expect(updated.settings.modelProvider).toBe("deepinfra/fp8");
-    expect(updated.settings.modelProviderAllowFallbacks).toBe(true);
+    expect(updated.settings.modelProviderAllowFallbacks).toBe(false);
     expect(updated.settings.compactionProvider).toBe("google-ai-studio");
-    expect(updated.settings.compactionProviderAllowFallbacks).toBe(true);
+    expect(updated.settings.compactionProviderAllowFallbacks).toBe(false);
+    expect(updated.overriddenKeys).toContain("modelProviderAllowFallbacks");
+    expect(updated.overriddenKeys).toContain(
+      "compactionProviderAllowFallbacks",
+    );
 
     // Clearing provider with empty string normalizes to null
     const cleared = store.update({

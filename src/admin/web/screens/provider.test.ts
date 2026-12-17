@@ -262,10 +262,10 @@ function makeSettings(
   return {
     model: "deepseek/deepseek-v4.1-flash",
     modelProvider: null,
-    modelProviderAllowFallbacks: false,
+    modelProviderAllowFallbacks: true,
     compactionModel: null,
     compactionProvider: null,
-    compactionProviderAllowFallbacks: false,
+    compactionProviderAllowFallbacks: true,
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],
@@ -498,9 +498,10 @@ describe("renderProviderScreen", () => {
     actions[0]!.click();
     expect(h.ctx.data.draft.modelProvider).toBe("modelrun/fp8");
     const toggle = h.getRoot().querySelector('[role="switch"]')!;
-    toggle.checked = true;
+    expect(toggle.checked).toBe(true);
+    toggle.checked = false;
     toggle.dispatch("change");
-    expect(h.ctx.data.draft.modelProviderAllowFallbacks).toBe(true);
+    expect(h.ctx.data.draft.modelProviderAllowFallbacks).toBe(false);
     h.getRoot().querySelector('[role="radio"]')!.click();
     expect(h.ctx.data.draft.modelProvider).toBeNull();
     h.getRoot().querySelectorAll(".tg-endpoint-pin")[1]!.click();
