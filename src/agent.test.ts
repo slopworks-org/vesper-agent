@@ -526,6 +526,10 @@ describe("createAgent", () => {
       expect(instructions).toContain(
         "Reply only to the latest `[Triggering message]`",
       );
+      expect(instructions).toContain("bare mention/callout");
+      expect(instructions).toContain(
+        "immediately preceding relevant message or question",
+      );
       expect(instructions).toContain("language of the triggering message");
       expect(instructions).toContain("Replies are text-only");
       expect(instructions).toContain("Telegram Rich Messages");

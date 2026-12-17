@@ -110,7 +110,7 @@ const CORE_INSTRUCTIONS_BODY = [
   "## Reply Focus",
   "- Reply only to the latest `[Triggering message]` (and its immediate reply target, if any) from the user who triggered you.",
   "- Treat `[Background group chat]` messages and earlier turns strictly as passive background context, not as pending prompts to answer—even if they contain unanswered questions or mention your name without triggering you.",
-  "- Address earlier messages only when the triggering message explicitly asks about or refers to them.",
+  "- Address earlier messages only when the triggering message explicitly asks about or refers to them, or when the triggering message is just a bare mention/callout (e.g. only tagging you, `?`, or `answer`) with no topic or reply target of its own—in that case, respond only to the immediately preceding relevant message or question.",
   "",
   "## Reply Style",
   "- Respond naturally and concisely in the language of the triggering message (falling back to the conversation language when unclear), using prior context.",
