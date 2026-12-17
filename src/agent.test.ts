@@ -1,3 +1,4 @@
+import { OpenRouter } from "@openrouter/agent";
 import { describe, expect, spyOn, test } from "bun:test";
 import {
   type AgentImageDetail,
@@ -5,6 +6,7 @@ import {
   DEFAULT_MODEL,
   getCoreSystemInstructions,
   type ModelCallRequest,
+  type ModelCallResult,
   type ModelClient,
   type SummaryMode,
 } from "./agent.ts";
@@ -536,6 +538,816 @@ describe("createAgent", () => {
       expect(instructions).not.toContain("<tg-collage>");
       expect(instructions).not.toContain("<figure>");
       expect(instructions).not.toContain("![...](...)");
+    }
+  });
+
+  test("supports getFullResponsesStream without getText and getTextStream fallback", async () => {
+    const fullStreamResult: ModelCallResult = {
+      async *getFullResponsesStream() {
+        yield { type: "response.created" };
+        yield { type: "response.output_text.delta", delta: "  Hello " };
+        yield { type: "response.output_text.delta", delta: "world!  \n" };
+        yield { type: "response.completed" };
+      },
+    };
+    const fullStreamAgent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL },
+      { callModel: () => fullStreamResult },
+    );
+    expect(
+      await fullStreamAgent.reply({
+        sessionId: "tg:-10",
+        cacheKey: "tg:-10:e1",
+        messages: [{ role: "user", content: "Alice: hi" }],
+      }),
+    ).toBe("Hello world!");
+
+    const textStreamAgent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL },
+      {
+        callModel() {
+          return {
+            async *getTextStream() {
+              yield "  Summary ";
+              yield "chunk  ";
+            },
+          };
+        },
+      },
+    );
+    expect(
+      await textStreamAgent.summarize({
+        mode: "episode",
+        threadKey: "-10",
+        content: "Alice: hi",
+        targetChars: 100,
+      }),
+    ).toBe("Summary chunk");
+  });
+
+  test("aborts stalled iterator that ignores AbortSignal and calls iterator.return()", async () => {
+    let returned = false;
+    let passedSignal: AbortSignal | undefined;
+
+    const client: ModelClient = {
+      callModel(request) {
+        passedSignal = request.signal;
+        return {
+          getFullResponsesStream() {
+            return {
+              [Symbol.asyncIterator]() {
+                return {
+                  next() {
+                    return new Promise<IteratorResult<unknown>>(() => {});
+                  },
+                  async return() {
+                    returned = true;
+                    return { done: true, value: undefined };
+                  },
+                };
+              },
+            };
+          },
+        };
+      },
+    };
+
+    const agent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        streamIdleTimeoutMs: 25,
+      },
+      client,
+    );
+
+    await expect(
+      agent.reply({
+        sessionId: "tg:-20",
+        cacheKey: "tg:-20:e1",
+        messages: [{ role: "user", content: "Alice: ping" }],
+      }),
+    ).rejects.toThrow("stalled for 25ms");
+
+    expect(passedSignal?.aborted).toBe(true);
+    expect(returned).toBe(true);
+  });
+});
+
+function buildOpenResponsesPayload(options: {
+  id: string;
+  model: string;
+  status: "in_progress" | "completed" | "failed";
+  text?: string;
+  error?: { code: string; message: string } | null;
+}) {
+  return {
+    id: options.id,
+    object: "response",
+    created_at: 1_700_000_000,
+    completed_at: options.status === "completed" ? 1_700_000_001 : null,
+    model: options.model,
+    status: options.status,
+    error: options.error ?? null,
+    incomplete_details: null,
+    instructions: null,
+    metadata: null,
+    output:
+      options.text !== undefined
+        ? [
+            {
+              id: "msg_1",
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [
+                {
+                  type: "output_text",
+                  text: options.text,
+                  annotations: [],
+                },
+              ],
+            },
+          ]
+        : [],
+    parallel_tool_calls: false,
+    temperature: null,
+    top_p: null,
+    presence_penalty: null,
+    frequency_penalty: null,
+    tool_choice: "auto",
+    tools: [],
+  };
+}
+
+function encodeSseEvent(event: string, data: unknown): Uint8Array {
+  return new TextEncoder().encode(
+    `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+  );
+}
+
+function createChunkedSseResponse(
+  chunks: Array<{ delayMs?: number; bytes: Uint8Array }>,
+  options?: {
+    signal?: AbortSignal | undefined;
+    keepOpen?: boolean | undefined;
+  },
+): Response {
+  let cancelled = false;
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const cleanupTimers = (): void => {
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    timers.clear();
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const onAbort = (): void => {
+        cancelled = true;
+        cleanupTimers();
+        try {
+          controller.error(
+            options?.signal?.reason ??
+              new DOMException("Aborted", "AbortError"),
+          );
+        } catch {
+          // Stream may already be closed/errored.
+        }
+      };
+
+      if (options?.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      void (async () => {
+        try {
+          for (const chunk of chunks) {
+            if (cancelled) {
+              return;
+            }
+            if (chunk.delayMs && chunk.delayMs > 0) {
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(() => {
+                  timers.delete(t);
+                  resolve();
+                }, chunk.delayMs);
+                timers.add(t);
+              });
+            }
+            if (cancelled) {
+              return;
+            }
+            controller.enqueue(chunk.bytes);
+          }
+          if (!cancelled && !options?.keepOpen) {
+            options?.signal?.removeEventListener("abort", onAbort);
+            controller.close();
+          }
+        } catch {
+          // Ignore errors after cancellation.
+        }
+      })();
+    },
+    cancel() {
+      cancelled = true;
+      cleanupTimers();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
+function mockGlobalFetch(
+  impl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+) {
+  const mocked = Object.assign(impl, {
+    preconnect: globalThis.fetch.preconnect,
+  });
+  return spyOn(globalThis, "fetch").mockImplementation(
+    mocked as typeof globalThis.fetch,
+  );
+}
+
+describe("createAgent with real OpenRouter streaming", () => {
+  test("sends stream: true and buffers multi-chunk SSE responses for reply and summarize", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const body = JSON.parse(await req.text()) as Record<string, unknown>;
+      capturedBodies.push(body);
+
+      const isCompact = body.session_id === "tg:-100:compact";
+      const finalText = isCompact
+        ? "  - Summary bullet  "
+        : "  Hello from SSE!  \n";
+
+      return createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_1",
+              model: String(body.model),
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.reasoning_text.delta", {
+            type: "response.reasoning_text.delta",
+            sequence_number: 1,
+            item_id: "rs_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "thinking...",
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 2,
+            item_id: "msg_1",
+            output_index: 1,
+            content_index: 0,
+            delta: finalText.slice(0, 6),
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 3,
+            item_id: "msg_1",
+            output_index: 1,
+            content_index: 0,
+            delta: finalText.slice(6),
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.completed", {
+            type: "response.completed",
+            sequence_number: 4,
+            response: buildOpenResponsesPayload({
+              id: "resp_1",
+              model: String(body.model),
+              status: "completed",
+              text: finalText,
+            }),
+          }),
+        },
+      ]);
+    });
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      const replyText = await agent.reply({
+        sessionId: "tg:-100",
+        cacheKey: "tg:-100:e1",
+        messages: [{ role: "user", content: "Alice: Hi" }],
+      });
+      const summaryText = await agent.summarize({
+        mode: "episode",
+        threadKey: "-100",
+        content: "Alice: Hi",
+        targetChars: 200,
+      });
+
+      expect(replyText).toBe("Hello from SSE!");
+      expect(summaryText).toBe("- Summary bullet");
+      expect(capturedBodies).toHaveLength(2);
+      expect(capturedBodies[0]?.stream).toBe(true);
+      expect(capturedBodies[1]?.stream).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("resets idle timeout on every SSE event so slow streams exceeding idleTimeoutMs succeed", async () => {
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const body = JSON.parse(await req.text()) as Record<string, unknown>;
+      return createChunkedSseResponse(
+        [
+          {
+            bytes: encodeSseEvent("response.created", {
+              type: "response.created",
+              sequence_number: 0,
+              response: buildOpenResponsesPayload({
+                id: "resp_slow",
+                model: String(body.model),
+                status: "in_progress",
+              }),
+            }),
+          },
+          {
+            delayMs: 40,
+            bytes: encodeSseEvent("response.reasoning_text.delta", {
+              type: "response.reasoning_text.delta",
+              sequence_number: 1,
+              item_id: "rs_1",
+              output_index: 0,
+              content_index: 0,
+              delta: "still thinking",
+            }),
+          },
+          {
+            delayMs: 40,
+            bytes: encodeSseEvent("response.output_text.delta", {
+              type: "response.output_text.delta",
+              sequence_number: 2,
+              item_id: "msg_1",
+              output_index: 1,
+              content_index: 0,
+              delta: "Slow ",
+              logprobs: [],
+            }),
+          },
+          {
+            delayMs: 40,
+            bytes: encodeSseEvent("response.output_text.delta", {
+              type: "response.output_text.delta",
+              sequence_number: 3,
+              item_id: "msg_1",
+              output_index: 1,
+              content_index: 0,
+              delta: "success!",
+              logprobs: [],
+            }),
+          },
+          {
+            delayMs: 40,
+            bytes: encodeSseEvent("response.completed", {
+              type: "response.completed",
+              sequence_number: 4,
+              response: buildOpenResponsesPayload({
+                id: "resp_slow",
+                model: String(body.model),
+                status: "completed",
+                text: "Slow success!",
+              }),
+            }),
+          },
+        ],
+        { signal: req.signal },
+      );
+    });
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          streamIdleTimeoutMs: 120,
+        },
+        client,
+      );
+
+      // Total duration > 160ms (> 120ms idleTimeoutMs), with 4 chunks spaced at 40ms (80ms headroom).
+      const answer = await agent.reply({
+        sessionId: "tg:-101",
+        cacheKey: "tg:-101:e1",
+        messages: [{ role: "user", content: "Alice: take your time" }],
+      });
+      expect(answer).toBe("Slow success!");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("aborts stalled SSE stream via AbortSignal and throws timeout error", async () => {
+    let requestAborted = false;
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      req.signal.addEventListener(
+        "abort",
+        () => {
+          requestAborted = true;
+        },
+        { once: true },
+      );
+      return createChunkedSseResponse(
+        [
+          {
+            bytes: encodeSseEvent("response.created", {
+              type: "response.created",
+              sequence_number: 0,
+              response: buildOpenResponsesPayload({
+                id: "resp_stall",
+                model: DEFAULT_MODEL,
+                status: "in_progress",
+              }),
+            }),
+          },
+          {
+            delayMs: 500,
+            bytes: encodeSseEvent("response.output_text.delta", {
+              type: "response.output_text.delta",
+              sequence_number: 1,
+              item_id: "msg_1",
+              output_index: 0,
+              content_index: 0,
+              delta: "never arrives",
+              logprobs: [],
+            }),
+          },
+        ],
+        { signal: req.signal },
+      );
+    });
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          streamIdleTimeoutMs: 35,
+        },
+        client,
+      );
+
+      await expect(
+        agent.reply({
+          sessionId: "tg:-102",
+          cacheKey: "tg:-102:e1",
+          messages: [{ role: "user", content: "Alice: stall" }],
+        }),
+      ).rejects.toThrow("stalled for 35ms");
+      expect(requestAborted).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("throws on mid-stream response.failed without returning partial buffered text", async () => {
+    const fetchSpy = mockGlobalFetch(async () =>
+      createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_fail",
+              model: DEFAULT_MODEL,
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 1,
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "Partial output",
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.failed", {
+            type: "response.failed",
+            sequence_number: 2,
+            response: buildOpenResponsesPayload({
+              id: "resp_fail",
+              model: DEFAULT_MODEL,
+              status: "failed",
+              error: {
+                code: "provider_error",
+                message: "Upstream model crashed",
+              },
+            }),
+          }),
+        },
+      ]),
+    );
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      await expect(
+        agent.reply({
+          sessionId: "tg:-103",
+          cacheKey: "tg:-103:e1",
+          messages: [{ role: "user", content: "Alice: fail" }],
+        }),
+      ).rejects.toThrow("provider_error: Upstream model crashed");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("throws on mid-stream SSE error event and aborts underlying request", async () => {
+    let requestSignal: AbortSignal | undefined;
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      requestSignal = req.signal;
+      return createChunkedSseResponse(
+        [
+          {
+            bytes: encodeSseEvent("response.created", {
+              type: "response.created",
+              sequence_number: 0,
+              response: buildOpenResponsesPayload({
+                id: "resp_err",
+                model: DEFAULT_MODEL,
+                status: "in_progress",
+              }),
+            }),
+          },
+          {
+            bytes: encodeSseEvent("response.output_text.delta", {
+              type: "response.output_text.delta",
+              sequence_number: 1,
+              item_id: "msg_1",
+              output_index: 0,
+              content_index: 0,
+              delta: "Partial output",
+              logprobs: [],
+            }),
+          },
+          {
+            bytes: encodeSseEvent("error", {
+              type: "error",
+              code: "server_error",
+              message: "Upstream stream failed",
+              param: null,
+              sequence_number: 2,
+            }),
+          },
+        ],
+        { signal: req.signal, keepOpen: true },
+      );
+    });
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      await expect(
+        agent.reply({
+          sessionId: "tg:-103b",
+          cacheKey: "tg:-103b:e1",
+          messages: [{ role: "user", content: "Alice: error event" }],
+        }),
+      ).rejects.toThrow("server_error: Upstream stream failed");
+      expect(requestSignal?.aborted).toBe(true);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("throws on truncated SSE stream before response.completed without returning partial text", async () => {
+    const fetchSpy = mockGlobalFetch(async () =>
+      createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_trunc",
+              model: DEFAULT_MODEL,
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 1,
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "Cut off mid-sentence",
+            logprobs: [],
+          }),
+        },
+      ]),
+    );
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      await expect(
+        agent.reply({
+          sessionId: "tg:-104",
+          cacheKey: "tg:-104:e1",
+          messages: [{ role: "user", content: "Alice: truncate" }],
+        }),
+      ).rejects.toThrow("Stream ended without completion event");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("handles non-streaming JSON fallback response from OpenRouter", async () => {
+    const fetchSpy = mockGlobalFetch(
+      async () =>
+        new Response(
+          JSON.stringify(
+            buildOpenResponsesPayload({
+              id: "resp_json",
+              model: DEFAULT_MODEL,
+              status: "completed",
+              text: "  Non-streaming fallback response  ",
+            }),
+          ),
+          {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          },
+        ),
+    );
+
+    try {
+      const client = new OpenRouter({ apiKey: "test-key" });
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      const answer = await agent.reply({
+        sessionId: "tg:-105",
+        cacheKey: "tg:-105:e1",
+        messages: [{ role: "user", content: "Alice: json fallback" }],
+      });
+      expect(answer).toBe("Non-streaming fallback response");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("retries vision rejection (400/413/422) without images via streaming on real OpenRouter", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const requestBodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const body = JSON.parse(await req.text()) as Record<string, unknown>;
+      requestBodies.push(body);
+      attempt += 1;
+
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Image input not supported",
+              code: 400,
+            },
+          }),
+          {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          },
+        );
+      }
+
+      return createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_retry",
+              model: String(body.model),
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 1,
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "Streamed text fallback",
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.completed", {
+            type: "response.completed",
+            sequence_number: 2,
+            response: buildOpenResponsesPayload({
+              id: "resp_retry",
+              model: String(body.model),
+              status: "completed",
+              text: "Streamed text fallback",
+            }),
+          }),
+        },
+      ]);
+    });
+
+    try {
+      const client = new OpenRouter({
+        apiKey: "test-key",
+        retryConfig: { strategy: "none" },
+      });
+      const agent = createAgent(
+        { apiKey: "test-key", model: DEFAULT_MODEL },
+        client,
+      );
+
+      const answer = await agent.reply({
+        sessionId: "tg:-106",
+        cacheKey: "tg:-106:e1",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Alice: what is this?" },
+              {
+                type: "image",
+                imageUrl: "data:image/png;base64,AAAA",
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(answer).toBe("Streamed text fallback");
+      expect(requestBodies).toHaveLength(2);
+      expect(requestBodies[0]?.stream).toBe(true);
+      expect(requestBodies[1]?.stream).toBe(true);
+      expect(JSON.stringify(requestBodies[1]?.input)).not.toContain(
+        "input_image",
+      );
+      expect(JSON.stringify(requestBodies[1]?.input)).toContain(
+        "[image omitted: model could not process attached image]",
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      warnSpy.mockRestore();
     }
   });
 });

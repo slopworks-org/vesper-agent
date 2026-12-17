@@ -113,6 +113,8 @@ function createGroupTextUpdate(options: {
   };
 }
 
+type ApiCallSignal = Parameters<Parameters<Bot["api"]["config"]["use"]>[0]>[3];
+
 function setupTestBot(
   agent: Pick<Agent, "reply"> & Partial<Pick<Agent, "summarize">>,
   options: {
@@ -123,6 +125,7 @@ function setupTestBot(
     onApiCall?: (
       method: string,
       payload: Record<string, unknown>,
+      signal?: ApiCallSignal,
     ) => unknown | Promise<unknown>;
   } = {},
 ) {
@@ -146,12 +149,12 @@ function setupTestBot(
   );
   let nextSentId = 900;
 
-  bot.api.config.use(async (_prev, method, payload) => {
+  bot.api.config.use(async (_prev, method, payload, signal) => {
     const p = payload as Record<string, unknown>;
     calls.push({ method, payload: p });
 
     if (options.onApiCall) {
-      const override = await options.onApiCall(method, p);
+      const override = await options.onApiCall(method, p, signal);
       if (override !== undefined) {
         return override as Awaited<ReturnType<typeof _prev>>;
       }
@@ -3195,6 +3198,394 @@ describe("createBot", () => {
         role: "user",
         content: "Alice (reply to @vesper_agent_bot): Follow-up rich message",
       });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("refreshes typing continuously during long compaction and reply, preserving forum message_thread_id and stopping before delivery", async () => {
+    const timeline: string[] = [];
+    const { bot, store, calls } = setupTestBot(
+      {
+        async summarize() {
+          timeline.push("summarize:start");
+          await new Promise((resolve) => setTimeout(resolve, 45));
+          timeline.push("summarize:end");
+          return "- Compacted episode";
+        },
+        async reply() {
+          timeline.push("reply:start");
+          await new Promise((resolve) => setTimeout(resolve, 45));
+          timeline.push("reply:end");
+          return "Buffered answer";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 400,
+          retainContextChars: 100,
+          maxSummaryChars: 50,
+        },
+        botOptions: {
+          typingRefreshIntervalMs: 15,
+        },
+        onApiCall(method) {
+          timeline.push(`api:${method}`);
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: `Topic A ${"X".repeat(220)}`,
+          isTopicMessage: true,
+          messageThreadId: 777,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 2,
+          from: { id: 10, first_name: "Alice" },
+          text: `Topic B ${"Y".repeat(220)}`,
+          isTopicMessage: true,
+          messageThreadId: 777,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 3,
+          from: { id: 11, first_name: "Bob" },
+          text: "@vesper_agent_bot please answer",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          isTopicMessage: true,
+          messageThreadId: 777,
+        }),
+      );
+
+      const typingCalls = calls.filter(
+        (call) => call.method === "sendChatAction",
+      );
+      expect(typingCalls.length).toBeGreaterThanOrEqual(4);
+      for (const typingCall of typingCalls) {
+        expect(typingCall.payload).toEqual({
+          chat_id: -1001,
+          action: "typing",
+          message_thread_id: 777,
+        });
+      }
+
+      // Initial typing must complete before summarize starts, and no typing may occur after sendRichMessage.
+      const firstTypingIdx = timeline.indexOf("api:sendChatAction");
+      const summarizeStartIdx = timeline.indexOf("summarize:start");
+      const sendReplyIdx = timeline.indexOf("api:sendRichMessage");
+      expect(firstTypingIdx).toBeGreaterThanOrEqual(0);
+      expect(firstTypingIdx).toBeLessThan(summarizeStartIdx);
+      expect(sendReplyIdx).toBeGreaterThan(timeline.indexOf("reply:end"));
+
+      const countAtCompletion = calls.filter(
+        (call) => call.method === "sendChatAction",
+      ).length;
+      await new Promise((resolve) => setTimeout(resolve, 45));
+      expect(
+        calls.filter((call) => call.method === "sendChatAction").length,
+      ).toBe(countAtCompletion);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("stops typing before ERROR_MESSAGE on agent.reply failure and on unexpected media errors", async () => {
+    const errorSpy = spyOn(console, "error").mockImplementation(() => {});
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          throw new Error("Model error");
+        },
+      },
+      {
+        botOptions: {
+          typingRefreshIntervalMs: 12,
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot trigger error",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      const sendMessageIndex = calls.findIndex(
+        (call) =>
+          call.method === "sendMessage" && call.payload.text === ERROR_MESSAGE,
+      );
+      expect(sendMessageIndex).toBeGreaterThan(0);
+
+      const typingCountOnError = calls.filter(
+        (call) => call.method === "sendChatAction",
+      ).length;
+      expect(typingCountOnError).toBeGreaterThanOrEqual(2);
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(
+        calls.filter((call) => call.method === "sendChatAction").length,
+      ).toBe(typingCountOnError);
+    } finally {
+      errorSpy.mockRestore();
+      store.close();
+    }
+
+    // Unexpected pre-reply failure (image downloader throwing) must still stop typing with no leaked timers.
+    const unexpectedStore = setupTestBot(
+      {
+        async reply() {
+          return "unreachable";
+        },
+      },
+      {
+        botOptions: {
+          typingRefreshIntervalMs: 12,
+          async downloadImage() {
+            await new Promise((resolve) => setTimeout(resolve, 35));
+            throw new Error("Unexpected download crash");
+          },
+        },
+      },
+    );
+
+    try {
+      await expect(
+        unexpectedStore.bot.handleUpdate({
+          update_id: 2,
+          message: {
+            message_id: 2,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 10, is_bot: false, first_name: "Alice" },
+            photo: [
+              {
+                file_id: "photo_1",
+                file_unique_id: "uniq_1",
+                width: 100,
+                height: 100,
+              },
+            ],
+            caption: "@vesper_agent_bot look",
+            caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+          },
+        }),
+      ).rejects.toThrow("Unexpected download crash");
+
+      const typingCountAfterCrash = unexpectedStore.calls.filter(
+        (call) => call.method === "sendChatAction",
+      ).length;
+      expect(typingCountAfterCrash).toBeGreaterThanOrEqual(2);
+
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(
+        unexpectedStore.calls.filter((call) => call.method === "sendChatAction")
+          .length,
+      ).toBe(typingCountAfterCrash);
+    } finally {
+      unexpectedStore.store.close();
+    }
+  });
+
+  test("aborts in-flight sendChatAction refresh on completion without logging a warning", async () => {
+    const logs: Array<{
+      level: string;
+      msg: string;
+      fields?: LogFields | undefined;
+    }> = [];
+    const logger: Logger = {
+      debug(msg, fields) {
+        logs.push({ level: "debug", msg, fields });
+      },
+      info(msg, fields) {
+        logs.push({ level: "info", msg, fields });
+      },
+      warn(msg, fields) {
+        logs.push({ level: "warn", msg, fields });
+      },
+      error(msg, fields) {
+        logs.push({ level: "error", msg, fields });
+      },
+    };
+
+    let chatActionCount = 0;
+    let refreshSignal: ApiCallSignal;
+    let refreshStarted!: () => void;
+    const refreshStartedPromise = new Promise<void>((resolve) => {
+      refreshStarted = resolve;
+    });
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply() {
+          await refreshStartedPromise;
+          return "Done";
+        },
+      },
+      {
+        botOptions: {
+          typingRefreshIntervalMs: 10,
+          logger,
+        },
+        onApiCall(method, _payload, signal) {
+          if (method !== "sendChatAction") {
+            return undefined;
+          }
+          chatActionCount += 1;
+          if (chatActionCount === 1) {
+            return { ok: true, result: true };
+          }
+          refreshSignal = signal;
+          refreshStarted();
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                reject(new DOMException("Aborted", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot abort test",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(refreshSignal?.aborted).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(
+        logs.filter((entry) => entry.msg === "typing_action_failed"),
+      ).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("logs typing_action_failed once per turn on persistent failure and recovers on transient failure", async () => {
+    const logs: Array<{
+      level: string;
+      msg: string;
+      fields?: LogFields | undefined;
+    }> = [];
+    const logger: Logger = {
+      debug(msg, fields) {
+        logs.push({ level: "debug", msg, fields });
+      },
+      info(msg, fields) {
+        logs.push({ level: "info", msg, fields });
+      },
+      warn(msg, fields) {
+        logs.push({ level: "warn", msg, fields });
+      },
+      error(msg, fields) {
+        logs.push({ level: "error", msg, fields });
+      },
+    };
+
+    let mode: "persistent" | "transient" = "persistent";
+    let persistentCalls = 0;
+    let transientCalls = 0;
+    let resolvePersistentThreshold!: () => void;
+    const persistentThresholdPromise = new Promise<void>((resolve) => {
+      resolvePersistentThreshold = resolve;
+    });
+    let resolveTransientThreshold!: () => void;
+    const transientThresholdPromise = new Promise<void>((resolve) => {
+      resolveTransientThreshold = resolve;
+    });
+
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          if (mode === "persistent") {
+            await persistentThresholdPromise;
+            return "Still works";
+          }
+          await transientThresholdPromise;
+          return "Recovered";
+        },
+      },
+      {
+        botOptions: {
+          typingRefreshIntervalMs: 12,
+          logger,
+        },
+        onApiCall(method) {
+          if (method !== "sendChatAction") {
+            return undefined;
+          }
+          if (mode === "persistent") {
+            persistentCalls += 1;
+            if (persistentCalls >= 3) {
+              resolvePersistentThreshold();
+            }
+            throw new Error("Persistent chat action error");
+          }
+          transientCalls += 1;
+          if (transientCalls === 1) {
+            throw new Error("Transient chat action error");
+          }
+          if (transientCalls >= 2) {
+            resolveTransientThreshold();
+          }
+          return { ok: true, result: true };
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot persistent fail",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(
+        calls.filter((call) => call.method === "sendChatAction").length,
+      ).toBeGreaterThanOrEqual(3);
+      expect(
+        logs.filter((entry) => entry.msg === "typing_action_failed"),
+      ).toHaveLength(1);
+
+      mode = "transient";
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          messageId: 2,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot transient fail",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(transientCalls).toBeGreaterThanOrEqual(2);
+      expect(
+        logs.filter((entry) => entry.msg === "typing_action_failed"),
+      ).toHaveLength(2);
     } finally {
       store.close();
     }
