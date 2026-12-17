@@ -3,14 +3,21 @@ import { describe, expect, test } from "bun:test";
 import { RuntimeSettingsStore } from "../settings-store.ts";
 import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
 import {
+  computeSettingsDiff,
   filterEndpointSuggestions,
-  getEndpointMetrics,
   filterModelSuggestions,
-  formatUptimePercent,
   formatLatencyMs,
   formatPricePerMillion,
   formatProviderSummaryValue,
+  formatReasoningEffortLabel,
+  formatServiceTierLabel,
   formatShortModelName,
+  formatUptimePercent,
+  getEndpointMetrics,
+  isReasoningEffortCompatible,
+  isServiceTierCompatible,
+  resolveModelReasoningCapabilities,
+  resolveModelServiceTierCapabilities,
   validateDraftSettings,
 } from "./state.ts";
 
@@ -277,5 +284,163 @@ describe("provider formatting, filtering, and validation helpers", () => {
     const errors = validateDraftSettings(draft);
     expect(errors.modelProvider).toBeDefined();
     expect(errors.compactionProvider).toBeDefined();
+  });
+
+  test("formats, diffs, and validates reasoning effort and service tier settings", () => {
+    expect(formatReasoningEffortLabel(null)).toBe("Default");
+    expect(formatReasoningEffortLabel("none")).toBe("Off");
+    expect(formatReasoningEffortLabel("minimal")).toBe("Minimal");
+    expect(formatReasoningEffortLabel("low")).toBe("Low");
+    expect(formatReasoningEffortLabel("medium")).toBe("Medium");
+    expect(formatReasoningEffortLabel("high")).toBe("High");
+    expect(formatReasoningEffortLabel("xhigh")).toBe("XHigh");
+    expect(formatReasoningEffortLabel("max")).toBe("Max");
+
+    expect(formatServiceTierLabel("auto")).toBe("Auto");
+    expect(formatServiceTierLabel("default")).toBe("Standard");
+    expect(formatServiceTierLabel("flex")).toBe("Flex");
+    expect(formatServiceTierLabel("priority")).toBe("Priority");
+    expect(formatServiceTierLabel("ultrafast")).toBe("Ultrafast");
+
+    const saved = makeDraft();
+    const draft = makeDraft();
+    draft.modelReasoningEffort = "high";
+    draft.modelServiceTier = "priority";
+    draft.compactionReasoningEffort = "low";
+    draft.compactionServiceTier = "flex";
+
+    expect(computeSettingsDiff(saved, draft)).toEqual({
+      modelReasoningEffort: "high",
+      modelServiceTier: "priority",
+      compactionReasoningEffort: "low",
+      compactionServiceTier: "flex",
+    });
+    expect(validateDraftSettings(draft)).toEqual({});
+
+    (draft as unknown as Record<string, unknown>).modelReasoningEffort =
+      "invalid";
+    (draft as unknown as Record<string, unknown>).modelServiceTier = "fast";
+    (draft as unknown as Record<string, unknown>).compactionReasoningEffort =
+      "extreme";
+    (draft as unknown as Record<string, unknown>).compactionServiceTier = "vip";
+    const errors = validateDraftSettings(draft);
+    expect(errors.modelReasoningEffort).toBeDefined();
+    expect(errors.modelServiceTier).toBeDefined();
+    expect(errors.compactionReasoningEffort).toBeDefined();
+    expect(errors.compactionServiceTier).toBeDefined();
+  });
+
+  test("resolves per-model reasoning and service tier capabilities accurately", () => {
+    const restrictedModel: AdminModelInfo = {
+      id: "deepseek/deepseek-v4.1-flash",
+      name: "DeepSeek V4.1 Flash",
+      contextLength: 128_000,
+      supportsImages: false,
+      reasoning: {
+        mandatory: false,
+        defaultEnabled: true,
+        defaultEffort: "high",
+        supportedEfforts: ["none", "low", "high", "max"],
+      },
+    };
+    const restrictedCaps = resolveModelReasoningCapabilities(restrictedModel);
+    expect(restrictedCaps).toEqual({
+      supported: true,
+      mandatory: false,
+      defaultLabel: "Default (High)",
+      allowedEfforts: ["none", "low", "high", "max"],
+    });
+    expect(isReasoningEffortCompatible(restrictedModel, null)).toBe(true);
+    expect(isReasoningEffortCompatible(restrictedModel, "high")).toBe(true);
+    expect(isReasoningEffortCompatible(restrictedModel, "medium")).toBe(false);
+
+    const mandatoryModel: AdminModelInfo = {
+      id: "deepseek/deepseek-r1",
+      name: "DeepSeek R1",
+      contextLength: 163_840,
+      supportsImages: false,
+      reasoning: {
+        mandatory: true,
+        defaultEnabled: true,
+        defaultEffort: "high",
+        supportedEfforts: ["low", "high"],
+      },
+    };
+    const mandatoryCaps = resolveModelReasoningCapabilities(mandatoryModel);
+    expect(mandatoryCaps.mandatory).toBe(true);
+    expect(mandatoryCaps.allowedEfforts).toEqual(["low", "high"]);
+    expect(isReasoningEffortCompatible(mandatoryModel, "none")).toBe(false);
+
+    const defaultOffModel: AdminModelInfo = {
+      id: "openai/gpt-5.4",
+      name: "GPT-5.4",
+      contextLength: 400_000,
+      supportsImages: true,
+      reasoning: {
+        mandatory: false,
+        defaultEnabled: false,
+        defaultEffort: "medium",
+        supportedEfforts: ["none", "low", "medium", "high", "xhigh"],
+      },
+    };
+    expect(
+      resolveModelReasoningCapabilities(defaultOffModel).defaultLabel,
+    ).toBe("Default (Off)");
+
+    const nonReasoningModel: AdminModelInfo = {
+      id: "meta-llama/llama-3.3-70b-instruct",
+      name: "Llama 3.3 70B",
+      contextLength: 131_072,
+      supportsImages: false,
+      reasoning: null,
+    };
+    expect(resolveModelReasoningCapabilities(nonReasoningModel)).toEqual({
+      supported: false,
+      mandatory: false,
+      defaultLabel: "Default",
+      allowedEfforts: [],
+    });
+    expect(isReasoningEffortCompatible(nonReasoningModel, "low")).toBe(false);
+    expect(isReasoningEffortCompatible(nonReasoningModel, null)).toBe(true);
+
+    // Service tier capabilities from endpoint catalog
+    const standardOnlyEntry = {
+      status: "ready" as const,
+      cachedAt: 1,
+      endpoints: [endpoints[0]!],
+    };
+    expect(resolveModelServiceTierCapabilities(standardOnlyEntry)).toEqual({
+      known: true,
+      hasSpecialTiers: false,
+      allowedTiers: ["auto"],
+    });
+    expect(isServiceTierCompatible(standardOnlyEntry, "auto")).toBe(true);
+    expect(isServiceTierCompatible(standardOnlyEntry, "default")).toBe(true);
+    expect(isServiceTierCompatible(standardOnlyEntry, "priority")).toBe(false);
+
+    const priorityEntry = {
+      status: "ready" as const,
+      cachedAt: 1,
+      endpoints: [
+        endpoints[0]!,
+        { ...endpoints[1]!, tag: "parasail/fast", serviceTier: "priority" },
+      ],
+    };
+    expect(resolveModelServiceTierCapabilities(priorityEntry)).toEqual({
+      known: true,
+      hasSpecialTiers: true,
+      allowedTiers: ["auto", "default", "priority"],
+    });
+    expect(isServiceTierCompatible(priorityEntry, "priority")).toBe(true);
+    expect(isServiceTierCompatible(priorityEntry, "ultrafast")).toBe(false);
+
+    // Unknown/loading endpoints fall back to all tiers
+    expect(
+      resolveModelServiceTierCapabilities({
+        status: "loading",
+        cachedAt: null,
+        endpoints: [],
+      }).known,
+    ).toBe(false);
   });
 });

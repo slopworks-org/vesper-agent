@@ -2048,4 +2048,205 @@ describe("createAgent with real OpenRouter streaming", () => {
       warnSpy.mockRestore();
     }
   });
+
+  test("forwards reasoning effort and service tier for reply and summarize with live updates and 400/422 fallback", async () => {
+    const requests: ModelCallRequest[] = [];
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+
+    try {
+      let rejectStatus: number | undefined;
+      const client: ModelClient = {
+        callModel(request) {
+          requests.push(request);
+          return {
+            async getText() {
+              if (rejectStatus !== undefined) {
+                const status = rejectStatus;
+                rejectStatus = undefined;
+                const err = new Error(
+                  "Unsupported reasoning effort",
+                ) as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = status;
+                throw err;
+              }
+              return "OK";
+            },
+          };
+        },
+      };
+
+      const liveSettings: {
+        model: string;
+        modelReasoningEffort: "none" | "low" | "high" | null;
+        modelServiceTier:
+          "auto" | "default" | "flex" | "priority" | "ultrafast";
+        compactionReasoningEffort: "none" | "low" | "high" | null;
+        compactionServiceTier:
+          "auto" | "default" | "flex" | "priority" | "ultrafast";
+      } = {
+        model: "openai/gpt-5.4",
+        modelReasoningEffort: "high",
+        modelServiceTier: "priority",
+        compactionReasoningEffort: "none",
+        compactionServiceTier: "auto",
+      };
+
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          sleep: async () => {},
+          getSettings: () => liveSettings,
+        },
+        client,
+      );
+
+      // Primary uses high effort + priority service tier
+      await agent.reply({
+        sessionId: "tg:-55",
+        cacheKey: "tg:-55:e1",
+        messages: [{ role: "user", content: "Alice: hi" }],
+      });
+      expect(requests[0]?.reasoning).toEqual({ effort: "high" });
+      expect(requests[0]?.serviceTier).toBe("priority");
+
+      // Compaction stays independent: Off ({ enabled: false }) and Auto (omitted)
+      await agent.summarize({
+        mode: "episode",
+        threadKey: "-55",
+        content: "Alice: hi",
+        targetChars: 200,
+      });
+      expect(requests[1]?.reasoning).toEqual({ enabled: false });
+      expect(requests[1]?.serviceTier).toBeUndefined();
+
+      // Update live settings: disable primary reasoning, set compaction to low + flex
+      liveSettings.modelReasoningEffort = "none";
+      liveSettings.modelServiceTier = "ultrafast";
+      liveSettings.compactionReasoningEffort = "low";
+      liveSettings.compactionServiceTier = "flex";
+
+      await agent.reply({
+        sessionId: "tg:-55",
+        cacheKey: "tg:-55:e1",
+        messages: [{ role: "user", content: "Alice: again" }],
+      });
+      expect(requests[2]?.reasoning).toEqual({ enabled: false });
+      expect(requests[2]?.serviceTier).toBe("ultrafast");
+
+      await agent.summarize({
+        mode: "archive",
+        threadKey: "-55",
+        content: "- Episode 1",
+        targetChars: 200,
+      });
+      expect(requests[3]?.reasoning).toEqual({ effort: "low" });
+      expect(requests[3]?.serviceTier).toBe("flex");
+
+      // Setting compaction effort to null omits reasoning completely
+      liveSettings.compactionReasoningEffort = null;
+      await agent.summarize({
+        mode: "episode",
+        threadKey: "-55",
+        content: "Alice: default",
+        targetChars: 200,
+      });
+      expect(requests[4]?.reasoning).toBeUndefined();
+
+      // reply() falls back without reasoning on 400 while preserving serviceTier
+      liveSettings.modelReasoningEffort = "high";
+      liveSettings.modelServiceTier = "priority";
+      rejectStatus = 400;
+      const fallbackReply = await agent.reply({
+        sessionId: "tg:-55",
+        cacheKey: "tg:-55:e1",
+        messages: [{ role: "user", content: "Alice: fallback" }],
+      });
+      expect(fallbackReply).toBe("OK");
+      expect(requests[5]?.reasoning).toEqual({ effort: "high" });
+      expect(requests[5]?.serviceTier).toBe("priority");
+      expect(requests[6]?.reasoning).toBeUndefined();
+      expect(requests[6]?.serviceTier).toBe("priority");
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("serializes reasoning effort and service_tier over real OpenRouter SDK requests", async () => {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    const fetchSpy = mockGlobalFetch(async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const body = JSON.parse(await req.text()) as Record<string, unknown>;
+      requestBodies.push(body);
+      return createChunkedSseResponse([
+        {
+          bytes: encodeSseEvent("response.created", {
+            type: "response.created",
+            sequence_number: 0,
+            response: buildOpenResponsesPayload({
+              id: "resp_tier_effort",
+              model: String(body.model),
+              status: "in_progress",
+            }),
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.output_text.delta", {
+            type: "response.output_text.delta",
+            sequence_number: 1,
+            item_id: "msg_1",
+            output_index: 0,
+            content_index: 0,
+            delta: "Fast answer",
+            logprobs: [],
+          }),
+        },
+        {
+          bytes: encodeSseEvent("response.completed", {
+            type: "response.completed",
+            sequence_number: 2,
+            response: buildOpenResponsesPayload({
+              id: "resp_tier_effort",
+              model: String(body.model),
+              status: "completed",
+              text: "Fast answer",
+            }),
+          }),
+        },
+      ]);
+    });
+
+    try {
+      const client = new OpenRouter({
+        apiKey: "test-key",
+        retryConfig: { strategy: "none" },
+      });
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: "openai/gpt-5.4",
+          modelReasoningEffort: "medium",
+          modelServiceTier: "priority",
+          sleep: async () => {},
+        },
+        client,
+      );
+
+      const reply = await agent.reply({
+        sessionId: "tg:-109",
+        cacheKey: "tg:-109:e1",
+        messages: [{ role: "user", content: "Alice: quick check" }],
+      });
+
+      expect(reply).toBe("Fast answer");
+      expect(requestBodies).toHaveLength(1);
+      expect(requestBodies[0]?.reasoning).toEqual({ effort: "medium" });
+      expect(requestBodies[0]?.service_tier).toBe("priority");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

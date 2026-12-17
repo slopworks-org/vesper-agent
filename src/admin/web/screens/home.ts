@@ -5,7 +5,12 @@ import {
   createToggleRow,
   el,
 } from "../components.ts";
-import { formatCompactNumber, formatShortModelName } from "../state.ts";
+import {
+  formatCompactNumber,
+  formatReasoningEffortLabel,
+  formatServiceTierLabel,
+  formatShortModelName,
+} from "../state.ts";
 import type { ScreenContext } from "./context-types.ts";
 
 function getBotInitials(name: string): string {
@@ -43,6 +48,25 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
   container.appendChild(header);
 
   // Section 1: Agent
+  const modelMetaParts: string[] = [];
+  if (draft.modelProvider) {
+    modelMetaParts.push(
+      draft.modelReasoningEffort === null && draft.modelServiceTier === "auto"
+        ? `Provider: ${draft.modelProvider}`
+        : draft.modelProvider,
+    );
+  }
+  if (draft.modelReasoningEffort !== null) {
+    modelMetaParts.push(
+      draft.modelReasoningEffort === "none"
+        ? "Reasoning off"
+        : `${formatReasoningEffortLabel(draft.modelReasoningEffort)} effort`,
+    );
+  }
+  if (draft.modelServiceTier !== "auto") {
+    modelMetaParts.push(formatServiceTierLabel(draft.modelServiceTier));
+  }
+
   container.appendChild(
     createSection({
       header: "Agent",
@@ -50,9 +74,8 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         createNavRow({
           icon: { name: "spark", tone: "blue" },
           label: "AI & Model",
-          subtitle: draft.modelProvider
-            ? `Provider: ${draft.modelProvider}`
-            : undefined,
+          subtitle:
+            modelMetaParts.length > 0 ? modelMetaParts.join(" · ") : undefined,
           value: formatShortModelName(draft.model),
           onClick: () => ctx.navigate({ name: "model" }),
         }),

@@ -5,6 +5,7 @@ import {
   createSection,
   createToggleRow,
   el,
+  openSheet,
 } from "../components.ts";
 import {
   filterEndpointSuggestions,
@@ -79,61 +80,6 @@ function pinButton(
   button.title = endpoint.tag;
   button.addEventListener("click", onPin);
   return button;
-}
-
-function openSheet(
-  host: HTMLElement,
-  opener: HTMLElement,
-  title: string,
-  render: (content: HTMLElement, dismiss: () => void) => void,
-): void {
-  const dialog = el("dialog", "tg-endpoint-dialog");
-  dialog.setAttribute("aria-label", title);
-  const sheet = el("div", "tg-endpoint-sheet");
-  const heading = el("div", "tg-endpoint-sheet-title", title);
-  const done = el("button", "tg-text-btn", "Done");
-  done.type = "button";
-  const dismiss = (): void => {
-    dialog.close?.();
-    host.replaceChildren();
-    opener.focus?.({ preventScroll: true });
-  };
-  done.addEventListener("click", dismiss);
-  dialog.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    dismiss();
-  });
-  dialog.addEventListener("click", (event) => {
-    if (event.target === dialog) dismiss();
-  });
-  heading.appendChild(done);
-  sheet.appendChild(heading);
-  render(sheet, dismiss);
-  dialog.appendChild(sheet);
-  host.replaceChildren(dialog);
-  // A modal dialog keeps keyboard focus and interactions inside the sheet.
-  if (typeof dialog.showModal === "function") {
-    dialog.showModal();
-  } else {
-    dialog.setAttribute("open", "");
-    dialog.setAttribute("role", "dialog");
-    dialog.setAttribute("aria-modal", "true");
-    done.focus?.();
-    dialog.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        dismiss();
-      } else if (event.key === "Tab") {
-        const last = Array.from(
-          dialog.querySelectorAll<HTMLElement>("button, input"),
-        ).at(-1);
-        if (last && event.target === (event.shiftKey ? done : last)) {
-          event.preventDefault();
-          (event.shiftKey ? last : done).focus();
-        }
-      }
-    });
-  }
 }
 
 function renderDetails(

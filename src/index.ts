@@ -80,9 +80,13 @@ async function main(): Promise<void> {
         model: live.model,
         modelProvider: live.modelProvider,
         modelProviderAllowFallbacks: live.modelProviderAllowFallbacks,
+        modelReasoningEffort: live.modelReasoningEffort,
+        modelServiceTier: live.modelServiceTier,
         compactionModel: live.compactionModel,
         compactionProvider: live.compactionProvider,
         compactionProviderAllowFallbacks: live.compactionProviderAllowFallbacks,
+        compactionReasoningEffort: live.compactionReasoningEffort,
+        compactionServiceTier: live.compactionServiceTier,
         customInstructions: live.customInstructions,
       };
     },

@@ -1752,6 +1752,14 @@ html:has(.tg-endpoint-dialog[open]) {
   font-variant-numeric: tabular-nums;
 }
 
+.tg-endpoint-sheet-title + .tg-section {
+  margin-top: 8px;
+}
+
+.tg-endpoint-sheet .tg-section-footer {
+  padding: 8px 4px 0;
+}
+
 .tg-endpoint-sheet .tg-row {
   justify-content: space-between;
 }

@@ -264,6 +264,79 @@ describe("RuntimeSettingsStore", () => {
     db.close();
   });
 
+  test("persists, validates, and resets reasoning effort and service tier settings", () => {
+    const db = new Database(":memory:");
+    const store = new RuntimeSettingsStore(db);
+
+    expect(store.get().modelReasoningEffort).toBeNull();
+    expect(store.get().modelServiceTier).toBe("auto");
+    expect(store.get().compactionReasoningEffort).toBe("none");
+    expect(store.get().compactionServiceTier).toBe("auto");
+
+    const updated = store.update({
+      modelReasoningEffort: "high",
+      modelServiceTier: "priority",
+      compactionReasoningEffort: "low",
+      compactionServiceTier: "flex",
+    });
+    expect(updated.settings.modelReasoningEffort).toBe("high");
+    expect(updated.settings.modelServiceTier).toBe("priority");
+    expect(updated.settings.compactionReasoningEffort).toBe("low");
+    expect(updated.settings.compactionServiceTier).toBe("flex");
+    expect(updated.overriddenKeys).toEqual(
+      expect.arrayContaining([
+        "modelReasoningEffort",
+        "modelServiceTier",
+        "compactionReasoningEffort",
+        "compactionServiceTier",
+      ]),
+    );
+
+    // Persists across restart
+    const reloaded = new RuntimeSettingsStore(db);
+    expect(reloaded.get().modelReasoningEffort).toBe("high");
+    expect(reloaded.get().modelServiceTier).toBe("priority");
+    expect(reloaded.get().compactionReasoningEffort).toBe("low");
+    expect(reloaded.get().compactionServiceTier).toBe("flex");
+
+    // Empty string resets reasoning effort to null (model default)
+    const cleared = reloaded.update({
+      modelReasoningEffort: "",
+      compactionReasoningEffort: null,
+    });
+    expect(cleared.settings.modelReasoningEffort).toBeNull();
+    expect(cleared.settings.compactionReasoningEffort).toBeNull();
+    expect(cleared.overriddenKeys).not.toContain("modelReasoningEffort");
+    expect(cleared.overriddenKeys).toContain("compactionReasoningEffort");
+
+    // Rejects invalid effort and tier values
+    try {
+      reloaded.update({
+        modelReasoningEffort: "turbo",
+        modelServiceTier: "vip",
+        compactionReasoningEffort: 42,
+        compactionServiceTier: "fast",
+      });
+      throw new Error("Expected validation failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(SettingsValidationError);
+      const fieldErrors = (error as SettingsValidationError).fieldErrors;
+      expect(fieldErrors.modelReasoningEffort).toBeDefined();
+      expect(fieldErrors.modelServiceTier).toBeDefined();
+      expect(fieldErrors.compactionReasoningEffort).toBeDefined();
+      expect(fieldErrors.compactionServiceTier).toBeDefined();
+    }
+
+    const reset = reloaded.reset();
+    expect(reset.settings.modelReasoningEffort).toBeNull();
+    expect(reset.settings.modelServiceTier).toBe("auto");
+    expect(reset.settings.compactionReasoningEffort).toBe("none");
+    expect(reset.settings.compactionServiceTier).toBe("auto");
+    expect(reset.overriddenKeys).toEqual([]);
+
+    db.close();
+  });
+
   test("resolves thread store budgets dynamically including zero summary budget", () => {
     const db = new Database(":memory:");
     const store = new RuntimeSettingsStore(db);

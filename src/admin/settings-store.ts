@@ -1,5 +1,10 @@
 import type { Database, Statement } from "bun:sqlite";
-import { type AgentImageDetail, DEFAULT_MODEL } from "../agent.ts";
+import {
+  type AgentImageDetail,
+  type AgentReasoningEffort,
+  type AgentServiceTier,
+  DEFAULT_MODEL,
+} from "../agent.ts";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_IMAGES_PER_REQUEST,
@@ -25,9 +30,13 @@ export interface RuntimeSettings {
   model: string;
   modelProvider: string | null;
   modelProviderAllowFallbacks: boolean;
+  modelReasoningEffort: AgentReasoningEffort | null;
+  modelServiceTier: AgentServiceTier;
   compactionModel: string | null;
   compactionProvider: string | null;
   compactionProviderAllowFallbacks: boolean;
+  compactionReasoningEffort: AgentReasoningEffort | null;
+  compactionServiceTier: AgentServiceTier;
   customInstructions: string;
 
   // Bot Behavior & Access
@@ -87,13 +96,35 @@ const VALID_IMAGE_DETAILS = new Set<AgentImageDetail>([
   "original",
 ]);
 
+const VALID_REASONING_EFFORTS = new Set<AgentReasoningEffort>([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
+  "auto",
+  "default",
+  "flex",
+  "priority",
+  "ultrafast",
+]);
+
 const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "model",
   "modelProvider",
   "modelProviderAllowFallbacks",
+  "modelReasoningEffort",
+  "modelServiceTier",
   "compactionModel",
   "compactionProvider",
   "compactionProviderAllowFallbacks",
+  "compactionReasoningEffort",
+  "compactionServiceTier",
   "customInstructions",
   "repliesEnabled",
   "allowedChatIds",
@@ -133,6 +164,8 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
         ? null
         : input.modelProvider.trim() || null,
     modelProviderAllowFallbacks: true,
+    modelReasoningEffort: null,
+    modelServiceTier: "auto",
     compactionModel,
     compactionProvider:
       compactionModel === null ||
@@ -141,6 +174,8 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
         ? null
         : input.compactionProvider.trim() || null,
     compactionProviderAllowFallbacks: true,
+    compactionReasoningEffort: "none",
+    compactionServiceTier: "auto",
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],
@@ -312,6 +347,34 @@ function validateRuntimeSettingsPatch(
         break;
       }
 
+      case "modelReasoningEffort": {
+        if (rawValue === null || rawValue === "") {
+          next.modelReasoningEffort = null;
+        } else if (
+          typeof rawValue !== "string" ||
+          !VALID_REASONING_EFFORTS.has(rawValue as AgentReasoningEffort)
+        ) {
+          fieldErrors.modelReasoningEffort =
+            "Reasoning effort must be one of: none, minimal, low, medium, high, xhigh, max.";
+        } else {
+          next.modelReasoningEffort = rawValue as AgentReasoningEffort;
+        }
+        break;
+      }
+
+      case "modelServiceTier": {
+        if (
+          typeof rawValue !== "string" ||
+          !VALID_SERVICE_TIERS.has(rawValue as AgentServiceTier)
+        ) {
+          fieldErrors.modelServiceTier =
+            "Service tier must be one of: auto, default, flex, priority, ultrafast.";
+        } else {
+          next.modelServiceTier = rawValue as AgentServiceTier;
+        }
+        break;
+      }
+
       case "compactionModel": {
         if (rawValue === null || rawValue === "") {
           next.compactionModel = null;
@@ -346,6 +409,34 @@ function validateRuntimeSettingsPatch(
             "Must be true or false.";
         } else {
           next.compactionProviderAllowFallbacks = rawValue;
+        }
+        break;
+      }
+
+      case "compactionReasoningEffort": {
+        if (rawValue === null || rawValue === "") {
+          next.compactionReasoningEffort = null;
+        } else if (
+          typeof rawValue !== "string" ||
+          !VALID_REASONING_EFFORTS.has(rawValue as AgentReasoningEffort)
+        ) {
+          fieldErrors.compactionReasoningEffort =
+            "Reasoning effort must be one of: none, minimal, low, medium, high, xhigh, max.";
+        } else {
+          next.compactionReasoningEffort = rawValue as AgentReasoningEffort;
+        }
+        break;
+      }
+
+      case "compactionServiceTier": {
+        if (
+          typeof rawValue !== "string" ||
+          !VALID_SERVICE_TIERS.has(rawValue as AgentServiceTier)
+        ) {
+          fieldErrors.compactionServiceTier =
+            "Service tier must be one of: auto, default, flex, priority, ultrafast.";
+        } else {
+          next.compactionServiceTier = rawValue as AgentServiceTier;
         }
         break;
       }
