@@ -25,6 +25,7 @@ import {
   splitPlainTextMessage,
 } from "./telegram-rich-message.ts";
 import { type ChatThreadStore, getThreadKey } from "./thread-store.ts";
+import { startTypingIndicator } from "./typing-indicator.ts";
 
 interface BotIdentity {
   id: number;
@@ -44,6 +45,7 @@ export interface BotAdminOptions {
 export interface CreateBotOptions {
   mediaGroupDebounceMs?: number | undefined;
   mediaGroupMaxWaitMs?: number | undefined;
+  typingRefreshIntervalMs?: number | undefined;
   downloadImage?: ImageDownloader | undefined;
   maxImageBytes?: number | undefined;
   maxImagesPerRequest?: number | undefined;
@@ -500,57 +502,6 @@ async function generateAndSendReply(
     deferredReply,
   } = params;
 
-  try {
-    await ctx.replyWithChatAction("typing");
-  } catch (error) {
-    if (runtime.options.logger) {
-      runtime.options.logger.warn("typing_action_failed", {
-        threadKey,
-        ...serializeError(error),
-      });
-    } else {
-      console.warn("Failed to send typing chat action:", error);
-    }
-  }
-
-  try {
-    await compactThreadIfNeeded(runtime.store, runtime.agent, threadKey);
-  } catch (error) {
-    if (runtime.options.logger) {
-      runtime.options.logger.warn("compaction_failed", {
-        threadKey,
-        ...serializeError(error),
-      });
-    } else {
-      console.warn("Failed to compact thread context:", error);
-    }
-  }
-
-  // Re-attach the replied-to image if compaction evicted the referenced event from the active window.
-  if (
-    deferredReply &&
-    !runtime.store.hasActiveEventWithAttachments(
-      threadKey,
-      deferredReply.replyToMessageId,
-    )
-  ) {
-    runtime.store.attachToEvent(
-      deferredReply.eventSeq,
-      deferredReply.attachments,
-    );
-  }
-
-  const mediaSettings = getEffectiveMediaSettings(runtime.options);
-  const snapshot = runtime.store.getPromptSnapshot(threadKey);
-  const messages = await resolvePromptMessagesForAgent(snapshot.messages, {
-    downloader: runtime.downloader,
-    pinnedTelegramMessageId,
-    maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
-    maxTotalImageBytesPerRequest: mediaSettings.maxTotalImageBytesPerRequest,
-    imagesEnabled: mediaSettings.imagesEnabled,
-    imageDetail: mediaSettings.imageDetail,
-  });
-
   const replyOptions = {
     reply_parameters: {
       message_id: replyTargetMessageId,
@@ -558,23 +509,93 @@ async function generateAndSendReply(
     },
   };
 
-  let answer: string;
+  type ChatActionAbortSignal = Parameters<Context["replyWithChatAction"]>[2];
+
+  let answer: string | undefined;
+  let replyFailed = false;
+  const typing = await startTypingIndicator({
+    intervalMs: runtime.options.typingRefreshIntervalMs,
+    sendTyping: async (signal) => {
+      await ctx.replyWithChatAction(
+        "typing",
+        undefined,
+        signal as unknown as ChatActionAbortSignal,
+      );
+    },
+    onError: (error) => {
+      if (runtime.options.logger) {
+        runtime.options.logger.warn("typing_action_failed", {
+          threadKey,
+          ...serializeError(error),
+        });
+      } else {
+        console.warn("Failed to send typing chat action:", error);
+      }
+    },
+  });
+
   try {
-    answer = await runtime.agent.reply({
-      sessionId: `tg:${threadKey}`,
-      cacheKey: `tg:${threadKey}:e${snapshot.epoch}`,
-      messages,
-      botUsername: ctx.me.username,
-    });
-  } catch (error) {
-    if (runtime.options.logger) {
-      runtime.options.logger.error("agent_reply_failed", {
-        threadKey,
-        ...serializeError(error),
-      });
-    } else {
-      console.error("Failed to generate agent response:", error);
+    try {
+      await compactThreadIfNeeded(runtime.store, runtime.agent, threadKey);
+    } catch (error) {
+      if (runtime.options.logger) {
+        runtime.options.logger.warn("compaction_failed", {
+          threadKey,
+          ...serializeError(error),
+        });
+      } else {
+        console.warn("Failed to compact thread context:", error);
+      }
     }
+
+    // Re-attach the replied-to image if compaction evicted the referenced event from the active window.
+    if (
+      deferredReply &&
+      !runtime.store.hasActiveEventWithAttachments(
+        threadKey,
+        deferredReply.replyToMessageId,
+      )
+    ) {
+      runtime.store.attachToEvent(
+        deferredReply.eventSeq,
+        deferredReply.attachments,
+      );
+    }
+
+    const mediaSettings = getEffectiveMediaSettings(runtime.options);
+    const snapshot = runtime.store.getPromptSnapshot(threadKey);
+    const messages = await resolvePromptMessagesForAgent(snapshot.messages, {
+      downloader: runtime.downloader,
+      pinnedTelegramMessageId,
+      maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+      maxTotalImageBytesPerRequest: mediaSettings.maxTotalImageBytesPerRequest,
+      imagesEnabled: mediaSettings.imagesEnabled,
+      imageDetail: mediaSettings.imageDetail,
+    });
+
+    try {
+      answer = await runtime.agent.reply({
+        sessionId: `tg:${threadKey}`,
+        cacheKey: `tg:${threadKey}:e${snapshot.epoch}`,
+        messages,
+        botUsername: ctx.me.username,
+      });
+    } catch (error) {
+      replyFailed = true;
+      if (runtime.options.logger) {
+        runtime.options.logger.error("agent_reply_failed", {
+          threadKey,
+          ...serializeError(error),
+        });
+      } else {
+        console.error("Failed to generate agent response:", error);
+      }
+    }
+  } finally {
+    typing.stop();
+  }
+
+  if (replyFailed) {
     await ctx.reply(ERROR_MESSAGE, replyOptions);
     return;
   }

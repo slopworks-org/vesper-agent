@@ -55,6 +55,7 @@ export interface AgentConfig {
   compactionModel?: string | undefined;
   compactionProvider?: string | undefined;
   compactionProviderAllowFallbacks?: boolean | undefined;
+  streamIdleTimeoutMs?: number | undefined;
   getSettings?: (() => AgentLiveSettings) | undefined;
 }
 
@@ -76,12 +77,17 @@ export interface ModelCallRequest {
   promptCacheKey: string;
   cacheControl: { type: "ephemeral" };
   provider?: ModelProviderPreferences | undefined;
+  signal?: AbortSignal;
+}
+
+export interface ModelCallResult {
+  getFullResponsesStream?: (() => AsyncIterable<unknown>) | undefined;
+  getTextStream?: (() => AsyncIterable<string>) | undefined;
+  getText?: (() => Promise<string>) | undefined;
 }
 
 export interface ModelClient {
-  callModel(request: ModelCallRequest): {
-    getText(): Promise<string>;
-  };
+  callModel(request: ModelCallRequest): ModelCallResult;
 }
 
 const SUMMARY_INSTRUCTIONS: Record<SummaryMode, string> = {
@@ -91,6 +97,7 @@ const SUMMARY_INSTRUCTIONS: Record<SummaryMode, string> = {
     "Consolidate older conversation history into a compact, high-level long-term background summary in the dominant language of the conversation. Keep enduring context: recurring participants and roles/preferences, major concluded topics, settled decisions, and long-lived facts. Actively drop transient details, outdated back-and-forth, and facts superseded by newer episodes (prefer newer information on conflict). Output compact bullet points only, with no preamble or meta-commentary.",
 };
 
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 120_000;
 const VISION_REJECTION_STATUS_CODES = new Set([400, 413, 422]);
 
 const CORE_INSTRUCTIONS_BODY = [
@@ -207,10 +214,208 @@ function buildProviderPreferences(
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function formatErrorFields(
+  record: Record<string, unknown>,
+): string | undefined {
+  const message =
+    typeof record.message === "string" && record.message.trim()
+      ? record.message
+      : undefined;
+  const code =
+    typeof record.code === "string" && record.code.trim()
+      ? record.code
+      : undefined;
+  if (message && code) {
+    return `${code}: ${message}`;
+  }
+  return message ?? code;
+}
+
+function extractStreamFailureMessage(event: Record<string, unknown>): string {
+  const response = isRecord(event.response) ? event.response : undefined;
+  const errObj = response?.error ?? event.error;
+  if (typeof errObj === "string" && errObj.trim()) {
+    return errObj;
+  }
+  if (isRecord(errObj)) {
+    const formatted = formatErrorFields(errObj);
+    if (formatted) {
+      return formatted;
+    }
+    try {
+      return JSON.stringify(errObj);
+    } catch {
+      return "Unknown error";
+    }
+  }
+  return formatErrorFields(event) ?? "Unknown error";
+}
+
+async function consumeModelResponse(
+  client: ModelClient,
+  request: Omit<ModelCallRequest, "signal">,
+  streamIdleTimeoutMs: number,
+): Promise<string> {
+  const controller = new AbortController();
+  const hasTimeout =
+    Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  let timeoutError: Error | undefined;
+  let rejectOnTimeout: ((error: Error) => void) | undefined;
+
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    rejectOnTimeout = reject;
+  });
+  // Ensure a settled call never causes an unhandled rejection if timeout fires during cleanup.
+  timeoutPromise.catch(() => {});
+
+  const clearIdleTimer = (): void => {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+      timeoutId = undefined;
+    }
+  };
+
+  const resetIdleTimer = (): void => {
+    if (!hasTimeout || timeoutError !== undefined) {
+      return;
+    }
+    clearIdleTimer();
+    timeoutId = setTimeout(() => {
+      timeoutId = undefined;
+      timeoutError = new Error(
+        `OpenRouter model stream stalled for ${streamIdleTimeoutMs}ms without receiving data`,
+      );
+      controller.abort(timeoutError);
+      rejectOnTimeout?.(timeoutError);
+    }, streamIdleTimeoutMs);
+  };
+
+  const raceWithIdleTimeout = <T>(promise: Promise<T>): Promise<T> => {
+    if (!hasTimeout) {
+      return promise;
+    }
+    // Suppress late rejection from `promise` if the idle timeout wins the race.
+    promise.catch(() => {});
+    return Promise.race([promise, timeoutPromise]);
+  };
+
+  const iterateWithIdleTimeout = async <T>(
+    iterable: AsyncIterable<T>,
+    onItem: (item: T) => void,
+  ): Promise<void> => {
+    const iterator = iterable[Symbol.asyncIterator]();
+    let completed = false;
+    try {
+      while (true) {
+        resetIdleTimer();
+        const step = await raceWithIdleTimeout(iterator.next());
+        if (step.done) {
+          completed = true;
+          break;
+        }
+        resetIdleTimer();
+        onItem(step.value);
+      }
+    } finally {
+      if (!completed && typeof iterator.return === "function") {
+        try {
+          const closePromise = Promise.resolve(iterator.return()).catch(
+            () => {},
+          );
+          // Do not await cleanup if the underlying stream timed out and may be stuck on an un-aborted read.
+          if (timeoutError === undefined) {
+            await closePromise;
+          }
+        } catch {
+          // Ignore synchronous errors from iterator cleanup.
+        }
+      }
+    }
+  };
+
+  try {
+    resetIdleTimer();
+    const result = client.callModel({
+      ...request,
+      signal: controller.signal,
+    });
+
+    if (typeof result.getFullResponsesStream === "function") {
+      let bufferedText = "";
+      await iterateWithIdleTimeout(result.getFullResponsesStream(), (event) => {
+        if (!isRecord(event)) {
+          return;
+        }
+        if (event.type === "response.failed" || event.type === "error") {
+          throw new Error(
+            `OpenRouter model response failed: ${extractStreamFailureMessage(event)}`,
+          );
+        }
+        if (
+          event.type === "response.output_text.delta" &&
+          typeof event.delta === "string"
+        ) {
+          bufferedText += event.delta;
+        }
+      });
+
+      if (typeof result.getText === "function") {
+        resetIdleTimer();
+        const finalText = await raceWithIdleTimeout(result.getText());
+        return (finalText || bufferedText).trim();
+      }
+      return bufferedText.trim();
+    }
+
+    if (typeof result.getTextStream === "function") {
+      let bufferedText = "";
+      await iterateWithIdleTimeout(result.getTextStream(), (delta) => {
+        if (typeof delta === "string") {
+          bufferedText += delta;
+        }
+      });
+
+      if (typeof result.getText === "function") {
+        resetIdleTimer();
+        const finalText = await raceWithIdleTimeout(result.getText());
+        return (finalText || bufferedText).trim();
+      }
+      return bufferedText.trim();
+    }
+
+    if (typeof result.getText === "function") {
+      resetIdleTimer();
+      const text = await raceWithIdleTimeout(result.getText());
+      return text.trim();
+    }
+
+    throw new Error(
+      "Model call result must implement getFullResponsesStream, getTextStream, or getText",
+    );
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      controller.abort(error);
+    }
+    if (timeoutError !== undefined) {
+      throw timeoutError;
+    }
+    throw error;
+  } finally {
+    clearIdleTimer();
+  }
+}
+
 export function createAgent(
   config: AgentConfig,
   client: ModelClient = new OpenRouter({ apiKey: config.apiKey }),
 ): Agent {
+  const streamIdleTimeoutMs =
+    config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   const getLiveSettings = (): {
     model: string;
     modelProvider: ModelProviderPreferences | undefined;
@@ -284,13 +489,14 @@ export function createAgent(
       };
 
       try {
-        const result = client.callModel({
-          ...baseRequest,
-          input,
-        });
-
-        const text = await result.getText();
-        return text.trim();
+        return await consumeModelResponse(
+          client,
+          {
+            ...baseRequest,
+            input,
+          },
+          streamIdleTimeoutMs,
+        );
       } catch (error) {
         const statusCode = getStatusCode(error);
         if (
@@ -301,12 +507,14 @@ export function createAgent(
           console.warn(
             `Model rejected image payload (status ${statusCode}); retrying without images.`,
           );
-          const fallbackResult = client.callModel({
-            ...baseRequest,
-            input: stripImageParts(input),
-          });
-          const text = await fallbackResult.getText();
-          return text.trim();
+          return await consumeModelResponse(
+            client,
+            {
+              ...baseRequest,
+              input: stripImageParts(input),
+            },
+            streamIdleTimeoutMs,
+          );
         }
         throw error;
       }
@@ -314,24 +522,25 @@ export function createAgent(
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {
       const { compactionModel, compactionProvider } = getLiveSettings();
-      const result = client.callModel({
-        model: compactionModel,
-        instructions: SUMMARY_INSTRUCTIONS[request.mode],
-        input: [
-          {
-            type: "message",
-            role: "user",
-            content: `Target length: at most ~${request.targetChars} characters.\n\n${request.content}`,
-          },
-        ],
-        sessionId: `tg:${request.threadKey}:compact`,
-        promptCacheKey: `tg:compact:${request.mode}`,
-        cacheControl: { type: "ephemeral" },
-        ...(compactionProvider ? { provider: compactionProvider } : {}),
-      });
-
-      const text = await result.getText();
-      return text.trim();
+      return await consumeModelResponse(
+        client,
+        {
+          model: compactionModel,
+          instructions: SUMMARY_INSTRUCTIONS[request.mode],
+          input: [
+            {
+              type: "message",
+              role: "user",
+              content: `Target length: at most ~${request.targetChars} characters.\n\n${request.content}`,
+            },
+          ],
+          sessionId: `tg:${request.threadKey}:compact`,
+          promptCacheKey: `tg:compact:${request.mode}`,
+          cacheControl: { type: "ephemeral" },
+          ...(compactionProvider ? { provider: compactionProvider } : {}),
+        },
+        streamIdleTimeoutMs,
+      );
     },
   };
 }
