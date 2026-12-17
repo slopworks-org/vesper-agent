@@ -252,10 +252,10 @@ function makeDefaultSettings(
   return {
     model: "deepseek/deepseek-v4.1-flash",
     modelProvider: null,
-    modelProviderAllowFallbacks: false,
+    modelProviderAllowFallbacks: true,
     compactionModel: null,
     compactionProvider: null,
-    compactionProviderAllowFallbacks: false,
+    compactionProviderAllowFallbacks: true,
     customInstructions: "",
     repliesEnabled: true,
     allowedChatIds: [],
