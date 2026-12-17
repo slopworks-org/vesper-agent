@@ -372,8 +372,8 @@ export function createInfoRow(options: {
   const row = options.onCopy
     ? el("button", "tg-row tg-row--interactive")
     : el("div", "tg-row");
-  if (row instanceof HTMLButtonElement) {
-    row.type = "button";
+  if (options.onCopy) {
+    (row as HTMLButtonElement).type = "button";
   }
 
   const main = el("div", "tg-row-main");

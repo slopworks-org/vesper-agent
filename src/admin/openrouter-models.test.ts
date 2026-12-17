@@ -23,6 +23,12 @@ describe("fetchOpenRouterModels", () => {
               name: "  OpenAI: GPT-5.4  ",
               context_length: 400_000,
               architecture: { input_modalities: ["text", "image"] },
+              reasoning: {
+                mandatory: false,
+                default_enabled: false,
+                default_effort: "medium",
+                supported_efforts: ["xhigh", "high", "medium", "low", "none"],
+              },
             },
             {
               id: "openai/gpt-5.4",
@@ -34,6 +40,24 @@ describe("fetchOpenRouterModels", () => {
               name: "   ",
               context_length: 0,
               architecture: { input_modalities: ["text"] },
+              reasoning: {
+                mandatory: true,
+                default_enabled: true,
+                default_effort: "high",
+                supported_efforts: ["max", "high", "none"],
+              },
+            },
+            {
+              id: "custom/param-only-reasoning",
+              name: "Param Only",
+              context_length: 64_000,
+              supported_parameters: ["reasoning", "temperature"],
+            },
+            {
+              id: "meta-llama/llama-3.3-70b-instruct",
+              name: "Llama 3.3 70B",
+              context_length: 131_072,
+              supported_parameters: ["temperature"],
             },
             {
               id: "",
@@ -55,12 +79,43 @@ describe("fetchOpenRouterModels", () => {
         name: "OpenAI: GPT-5.4",
         contextLength: 400_000,
         supportsImages: true,
+        reasoning: {
+          mandatory: false,
+          defaultEnabled: false,
+          defaultEffort: "medium",
+          supportedEfforts: ["none", "low", "medium", "high", "xhigh"],
+        },
       },
       {
         id: "deepseek/deepseek-r1",
         name: "deepseek/deepseek-r1",
         contextLength: null,
         supportsImages: false,
+        reasoning: {
+          mandatory: true,
+          defaultEnabled: true,
+          defaultEffort: "high",
+          supportedEfforts: ["high", "max"],
+        },
+      },
+      {
+        id: "custom/param-only-reasoning",
+        name: "Param Only",
+        contextLength: 64_000,
+        supportsImages: false,
+        reasoning: {
+          mandatory: false,
+          defaultEnabled: null,
+          defaultEffort: null,
+          supportedEfforts: null,
+        },
+      },
+      {
+        id: "meta-llama/llama-3.3-70b-instruct",
+        name: "Llama 3.3 70B",
+        contextLength: 131_072,
+        supportsImages: false,
+        reasoning: null,
       },
     ]);
   });

@@ -1,3 +1,4 @@
+import type { AgentReasoningEffort } from "../agent.ts";
 import type { CompactThreadResult } from "../compaction.ts";
 import type {
   KnownUserSummary,
@@ -76,11 +77,19 @@ export interface AdminReapplyGroupSettingsResponse {
   bot: AdminBotInfo;
 }
 
+export interface AdminModelReasoningInfo {
+  mandatory: boolean;
+  defaultEnabled: boolean | null;
+  defaultEffort: AgentReasoningEffort | null;
+  supportedEfforts: AgentReasoningEffort[] | null;
+}
+
 export interface AdminModelInfo {
   id: string;
   name: string;
   contextLength: number | null;
   supportsImages: boolean;
+  reasoning?: AdminModelReasoningInfo | null | undefined;
 }
 
 export interface AdminModelsResponse {

@@ -531,6 +531,37 @@ export function getEndpointMetrics(
   });
 }
 
+const ALL_REASONING_EFFORTS: readonly AgentReasoningEffort[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+const ALL_SERVICE_TIERS: readonly AgentServiceTier[] = [
+  "auto",
+  "default",
+  "flex",
+  "priority",
+  "ultrafast",
+];
+
+export interface ModelReasoningCapabilities {
+  supported: boolean;
+  mandatory: boolean;
+  defaultLabel: string;
+  allowedEfforts: readonly AgentReasoningEffort[];
+}
+
+export interface ModelServiceTierCapabilities {
+  known: boolean;
+  hasSpecialTiers: boolean;
+  allowedTiers: readonly AgentServiceTier[];
+}
+
 export function formatReasoningEffortLabel(
   effort: AgentReasoningEffort | null,
 ): string {
@@ -567,6 +598,151 @@ export function formatServiceTierLabel(tier: AgentServiceTier): string {
     case "ultrafast":
       return "Ultrafast";
   }
+}
+
+export function resolveModelReasoningCapabilities(
+  model: AdminModelInfo | undefined,
+): ModelReasoningCapabilities {
+  if (!model || model.reasoning === undefined) {
+    return {
+      supported: true,
+      mandatory: false,
+      defaultLabel: "Default",
+      allowedEfforts: ALL_REASONING_EFFORTS,
+    };
+  }
+  if (model.reasoning === null) {
+    return {
+      supported: false,
+      mandatory: false,
+      defaultLabel: "Default",
+      allowedEfforts: [],
+    };
+  }
+
+  const { mandatory, defaultEnabled, defaultEffort, supportedEfforts } =
+    model.reasoning;
+
+  const allowedEfforts =
+    supportedEfforts !== null
+      ? ALL_REASONING_EFFORTS.filter(
+          (effort) =>
+            supportedEfforts.includes(effort) &&
+            (!mandatory || effort !== "none"),
+        )
+      : mandatory
+        ? ALL_REASONING_EFFORTS.filter((effort) => effort !== "none")
+        : ALL_REASONING_EFFORTS;
+
+  const defaultLabel =
+    defaultEnabled === false
+      ? "Default (Off)"
+      : defaultEffort !== null
+        ? `Default (${formatReasoningEffortLabel(defaultEffort)})`
+        : "Default";
+
+  return {
+    supported: allowedEfforts.length > 0,
+    mandatory,
+    defaultLabel,
+    allowedEfforts,
+  };
+}
+
+export function isReasoningEffortCompatible(
+  model: AdminModelInfo | undefined,
+  effort: AgentReasoningEffort | null,
+): boolean {
+  if (effort === null) {
+    return true;
+  }
+  const caps = resolveModelReasoningCapabilities(model);
+  if (!caps.supported) {
+    return false;
+  }
+  return caps.allowedEfforts.includes(effort);
+}
+
+export function resolveModelServiceTierCapabilities(
+  entry: ModelEndpointsEntry | undefined,
+): ModelServiceTierCapabilities {
+  if (!entry || entry.status !== "ready" || entry.endpoints.length === 0) {
+    return {
+      known: false,
+      hasSpecialTiers: true,
+      allowedTiers: ALL_SERVICE_TIERS,
+    };
+  }
+
+  let hasStandard = false;
+  let hasFlex = false;
+  let hasPriority = false;
+  let hasUltrafast = false;
+
+  for (const endpoint of entry.endpoints) {
+    switch (endpoint.serviceTier) {
+      case null:
+        hasStandard = true;
+        break;
+      case "flex":
+        hasFlex = true;
+        break;
+      case "priority":
+        hasPriority = true;
+        break;
+      case "ultrafast":
+        hasUltrafast = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  const hasSpecialTiers = hasFlex || hasPriority || hasUltrafast;
+  if (!hasSpecialTiers) {
+    return {
+      known: true,
+      hasSpecialTiers: false,
+      allowedTiers: ["auto"],
+    };
+  }
+
+  const allowedTiers: AgentServiceTier[] = ["auto"];
+  if (hasStandard) {
+    allowedTiers.push("default");
+  }
+  if (hasFlex) {
+    allowedTiers.push("flex");
+  }
+  if (hasPriority) {
+    allowedTiers.push("priority");
+  }
+  if (hasUltrafast) {
+    allowedTiers.push("ultrafast");
+  }
+
+  return {
+    known: true,
+    hasSpecialTiers: true,
+    allowedTiers,
+  };
+}
+
+export function isServiceTierCompatible(
+  entry: ModelEndpointsEntry | undefined,
+  tier: AgentServiceTier,
+): boolean {
+  if (tier === "auto") {
+    return true;
+  }
+  const caps = resolveModelServiceTierCapabilities(entry);
+  if (!caps.known) {
+    return true;
+  }
+  if (!caps.hasSpecialTiers && tier === "default") {
+    return true;
+  }
+  return caps.allowedTiers.includes(tier);
 }
 
 export function formatProviderSummaryValue(

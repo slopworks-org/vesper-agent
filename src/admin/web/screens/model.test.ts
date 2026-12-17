@@ -7,6 +7,8 @@ import {
   test,
 } from "bun:test";
 import type { RuntimeSettings } from "../../settings-store.ts";
+import type { AdminModelInfo } from "../../types.ts";
+import type { ModelEndpointsEntry } from "../state.ts";
 import type { ScreenContext } from "./context-types.ts";
 import { renderHomeScreen } from "./home.ts";
 import { cleanupModelScreen, renderModelScreen } from "./model.ts";
@@ -319,13 +321,18 @@ function makeSettings(
   };
 }
 
-function createHarness(settingsOverrides?: Partial<RuntimeSettings>) {
-  const settings = makeSettings(settingsOverrides);
+function createHarness(options?: {
+  settings?: Partial<RuntimeSettings>;
+  modelCatalog?: AdminModelInfo[];
+  modelEndpointsByModel?: Map<string, ModelEndpointsEntry>;
+}) {
+  const settings = makeSettings(options?.settings);
   const updates: Array<{
     key: string;
     value: unknown;
     save?: string | undefined;
   }> = [];
+  const toasts: string[] = [];
   let root: MockElement = new MockElement("div");
 
   const ctx: ScreenContext = {
@@ -361,9 +368,9 @@ function createHarness(settingsOverrides?: Partial<RuntimeSettings>) {
       threads: [],
       knownUsers: [],
       threadDetails: new Map(),
-      modelCatalog: [],
+      modelCatalog: options?.modelCatalog ?? [],
       modelCatalogStatus: "ready",
-      modelEndpointsByModel: new Map(),
+      modelEndpointsByModel: options?.modelEndpointsByModel ?? new Map(),
     },
     errors: {},
     navigate: () => {},
@@ -394,11 +401,13 @@ function createHarness(settingsOverrides?: Partial<RuntimeSettings>) {
     compactThread: async () => {},
     clearThread: async () => {},
     reapplyGroupSettings: async () => {},
-    showToast: () => {},
+    showToast: (message) => {
+      toasts.push(message);
+    },
   };
 
   root = renderModelScreen(ctx) as unknown as MockElement;
-  return { ctx, getRoot: () => root, updates };
+  return { ctx, getRoot: () => root, updates, toasts };
 }
 
 function findNavRowsByLabel(root: MockElement, label: string): MockElement[] {
@@ -545,8 +554,10 @@ describe("admin model screen reasoning effort and service tier pickers", () => {
 
   test("summarizes non-default effort and service tier on the Home screen AI & Model row", () => {
     const h = createHarness({
-      modelReasoningEffort: "high",
-      modelServiceTier: "priority",
+      settings: {
+        modelReasoningEffort: "high",
+        modelServiceTier: "priority",
+      },
     });
     const home = renderHomeScreen(h.ctx) as unknown as MockElement;
     const modelRow = findNavRowsByLabel(home, "AI & Model")[0]!;
@@ -565,5 +576,248 @@ describe("admin model screen reasoning effort and service tier pickers", () => {
     expect(
       modelRowWithProvider.querySelector(".tg-row-subtitle")?.textContent,
     ).toBe("parasail/fast · Reasoning off");
+  });
+
+  test("filters Reasoning Effort and Service Tier pickers to the selected model's capabilities", () => {
+    const modelCatalog: AdminModelInfo[] = [
+      {
+        id: "deepseek/deepseek-v4.1-flash",
+        name: "DeepSeek V4.1 Flash",
+        contextLength: 128_000,
+        supportsImages: false,
+        reasoning: {
+          mandatory: false,
+          defaultEnabled: true,
+          defaultEffort: "high",
+          supportedEfforts: ["none", "low", "high", "max"],
+        },
+      },
+      {
+        id: "deepseek/deepseek-r1",
+        name: "DeepSeek R1",
+        contextLength: 163_840,
+        supportsImages: false,
+        reasoning: {
+          mandatory: true,
+          defaultEnabled: true,
+          defaultEffort: "high",
+          supportedEfforts: ["low", "high"],
+        },
+      },
+      {
+        id: "meta-llama/llama-4-maverick",
+        name: "Llama 4 Maverick",
+        contextLength: 1_048_576,
+        supportsImages: true,
+        reasoning: null,
+      },
+    ];
+    const modelEndpointsByModel = new Map<string, ModelEndpointsEntry>([
+      [
+        "deepseek/deepseek-v4.1-flash",
+        {
+          status: "ready",
+          cachedAt: 1,
+          endpoints: [
+            {
+              tag: "modelrun/fp8",
+              providerName: "ModelRun",
+              quantization: "fp8",
+              serviceTier: null,
+              contextLength: 1_048_576,
+              promptPricePerMillion: 0.14,
+              completionPricePerMillion: 0.42,
+              latencyMsP50: 450,
+              throughputTpsP50: 148,
+              uptimePercent: 100,
+              status: 0,
+            },
+            {
+              tag: "parasail/fast",
+              providerName: "Parasail",
+              quantization: "fp8",
+              serviceTier: "priority",
+              contextLength: 1_048_576,
+              promptPricePerMillion: 0.45,
+              completionPricePerMillion: 1.8,
+              latencyMsP50: 550,
+              throughputTpsP50: 162,
+              uptimePercent: 100,
+              status: 0,
+            },
+          ],
+        },
+      ],
+      [
+        "meta-llama/llama-4-maverick",
+        {
+          status: "ready",
+          cachedAt: 1,
+          endpoints: [
+            {
+              tag: "deepinfra/fp8",
+              providerName: "DeepInfra",
+              quantization: "fp8",
+              serviceTier: null,
+              contextLength: 1_048_576,
+              promptPricePerMillion: 0.15,
+              completionPricePerMillion: 0.6,
+              latencyMsP50: 400,
+              throughputTpsP50: 120,
+              uptimePercent: 99.9,
+              status: 0,
+            },
+          ],
+        },
+      ],
+    ]);
+
+    const h = createHarness({
+      modelCatalog,
+      modelEndpointsByModel,
+    });
+
+    // Primary effort row displays model's concrete default ("Default (High)")
+    const primaryEffortRow = findNavRowsByLabel(
+      h.getRoot(),
+      "Reasoning Effort",
+    )[0]!;
+    expect(primaryEffortRow.querySelector(".tg-row-value")?.textContent).toBe(
+      "Default (High)",
+    );
+
+    primaryEffortRow.click();
+    const effortLabels = h
+      .getRoot()
+      .querySelector("dialog")!
+      .querySelectorAll('[role="radio"]')
+      .map((opt) => opt.querySelector(".tg-row-label")?.textContent);
+    expect(effortLabels).toEqual([
+      "Default (High)",
+      "Off",
+      "Low",
+      "High",
+      "Max",
+    ]);
+
+    // Dismiss by picking High, then check Service Tier sheet only offers Auto, Standard, Priority
+    h.getRoot()
+      .querySelector("dialog")!
+      .querySelectorAll('[role="radio"]')[3]!
+      .click();
+    const primaryTierRow = findNavRowsByLabel(h.getRoot(), "Service Tier")[0]!;
+    primaryTierRow.click();
+    const tierLabels = h
+      .getRoot()
+      .querySelector("dialog")!
+      .querySelectorAll('[role="radio"]')
+      .map((opt) => opt.querySelector(".tg-row-label")?.textContent);
+    expect(tierLabels).toEqual(["Auto", "Standard", "Priority"]);
+
+    // Non-reasoning + standard-only model renders informational rows instead of pickers
+    const nonReasoning = createHarness({
+      settings: {
+        model: "meta-llama/llama-4-maverick",
+        modelReasoningEffort: null,
+        compactionReasoningEffort: null,
+      },
+      modelCatalog,
+      modelEndpointsByModel,
+    });
+    const infoRows = nonReasoning.getRoot().querySelectorAll(".tg-row");
+    const effortInfo = infoRows.find(
+      (row) =>
+        row.querySelector(".tg-row-label")?.textContent === "Reasoning Effort",
+    );
+    expect(effortInfo?.querySelector(".tg-row-value")?.textContent).toBe(
+      "Not supported",
+    );
+    const tierInfo = infoRows.find(
+      (row) =>
+        row.querySelector(".tg-row-label")?.textContent === "Service Tier",
+    );
+    expect(tierInfo?.querySelector(".tg-row-value")?.textContent).toBe(
+      "Standard only",
+    );
+
+    // Mandatory reasoning model flags unsupported compaction "Off" and hides Off from allowed options
+    const mandatory = createHarness({
+      settings: {
+        model: "deepseek/deepseek-r1",
+        compactionReasoningEffort: "none",
+      },
+      modelCatalog,
+      modelEndpointsByModel,
+    });
+    const compactionEffortRow = findNavRowsByLabel(
+      mandatory.getRoot(),
+      "Reasoning Effort",
+    )[1]!;
+    expect(
+      compactionEffortRow.querySelector(".tg-row-value")?.textContent,
+    ).toBe("Off · Unsupported");
+    compactionEffortRow.click();
+    const mandatoryLabels = mandatory
+      .getRoot()
+      .querySelector("dialog")!
+      .querySelectorAll('[role="radio"]')
+      .map((opt) => opt.querySelector(".tg-row-label")?.textContent);
+    expect(mandatoryLabels).toEqual([
+      "Default (High)",
+      "Low",
+      "High",
+      "Off (Unsupported)",
+    ]);
+  });
+
+  test("resets incompatible reasoning effort when switching to a model that does not support it", () => {
+    const modelCatalog: AdminModelInfo[] = [
+      {
+        id: "openai/gpt-5.4",
+        name: "GPT-5.4",
+        contextLength: 400_000,
+        supportsImages: true,
+        reasoning: {
+          mandatory: false,
+          defaultEnabled: false,
+          defaultEffort: "medium",
+          supportedEfforts: ["none", "low", "medium", "high", "xhigh"],
+        },
+      },
+      {
+        id: "deepseek/deepseek-v4.1-flash",
+        name: "DeepSeek V4.1 Flash",
+        contextLength: 128_000,
+        supportsImages: false,
+        reasoning: {
+          mandatory: false,
+          defaultEnabled: true,
+          defaultEffort: "high",
+          supportedEfforts: ["none", "low", "high", "max"],
+        },
+      },
+    ];
+
+    const h = createHarness({
+      settings: {
+        model: "openai/gpt-5.4",
+        modelReasoningEffort: "medium",
+      },
+      modelCatalog,
+    });
+
+    // Clear and search in primary combobox, then pick DeepSeek V4.1 Flash (which does not support "medium")
+    const clearBtn = h.getRoot().querySelector(".tg-model-clear-btn")!;
+    clearBtn.click();
+    const deepseekOption = h
+      .getRoot()
+      .querySelectorAll('[role="option"]')
+      .find((opt) => opt.textContent.includes("deepseek/deepseek-v4.1-flash"));
+    expect(deepseekOption).toBeDefined();
+    deepseekOption!.click();
+
+    expect(h.ctx.data.draft.model).toBe("deepseek/deepseek-v4.1-flash");
+    expect(h.ctx.data.draft.modelReasoningEffort).toBeNull();
+    expect(h.toasts).toEqual(["Reasoning effort reset for new model"]);
   });
 });

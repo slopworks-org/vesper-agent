@@ -775,6 +775,9 @@ async function handleClearThread(threadKey: string): Promise<void> {
 }
 
 function rerenderModelPreservingFocus(): void {
+  if (appEl.querySelector("dialog[open]")) {
+    return;
+  }
   const active = document.activeElement;
   let focusedField: string | null = null;
   let selectionStart: number | null = null;
@@ -950,10 +953,10 @@ function prefetchEndpointsForRoute(route: Route): void {
   }
   if (route.name === "model") {
     void handleLoadModelCatalog();
-    if (data.draft.modelProvider) {
+    if (data.draft.model.trim()) {
       void handleLoadModelEndpoints(data.draft.model);
     }
-    if (data.draft.compactionModel && data.draft.compactionProvider) {
+    if (data.draft.compactionModel?.trim()) {
       void handleLoadModelEndpoints(data.draft.compactionModel);
     }
   } else if (route.name === "provider") {

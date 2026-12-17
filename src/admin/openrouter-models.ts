@@ -1,5 +1,6 @@
+import type { AgentReasoningEffort } from "../agent.ts";
 import { type Logger, serializeError } from "../log.ts";
-import type { AdminModelInfo } from "./types.ts";
+import type { AdminModelInfo, AdminModelReasoningInfo } from "./types.ts";
 
 export const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
 const DEFAULT_MODELS_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -14,6 +15,25 @@ export interface OpenRouterModelCatalogResult {
   cachedAt: number | null;
 }
 
+const REASONING_EFFORT_ORDER: readonly AgentReasoningEffort[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_ORDER);
+
+interface RawOpenRouterModelReasoning {
+  mandatory?: unknown;
+  default_enabled?: unknown;
+  default_effort?: unknown;
+  supported_efforts?: unknown;
+}
+
 interface RawOpenRouterModel {
   id?: unknown;
   name?: unknown;
@@ -21,6 +41,74 @@ interface RawOpenRouterModel {
   architecture?: {
     input_modalities?: unknown;
   } | null;
+  reasoning?: RawOpenRouterModelReasoning | null;
+  supported_parameters?: unknown;
+}
+
+function parseReasoningEffortValue(raw: unknown): AgentReasoningEffort | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase();
+  return REASONING_EFFORT_SET.has(normalized)
+    ? (normalized as AgentReasoningEffort)
+    : null;
+}
+
+function normalizeReasoningInfo(
+  raw: unknown,
+): AdminModelReasoningInfo | null | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (raw === null) {
+    return null;
+  }
+  if (typeof raw !== "object") {
+    return undefined;
+  }
+
+  const record = raw as Record<string, unknown>;
+  const mandatory = Boolean(record.mandatory);
+
+  const rawDefaultEnabled =
+    record.defaultEnabled !== undefined
+      ? record.defaultEnabled
+      : record.default_enabled;
+  const defaultEnabled =
+    typeof rawDefaultEnabled === "boolean" ? rawDefaultEnabled : null;
+
+  const rawDefaultEffort =
+    record.defaultEffort !== undefined
+      ? record.defaultEffort
+      : record.default_effort;
+  const defaultEffort = parseReasoningEffortValue(rawDefaultEffort);
+
+  const rawSupported =
+    record.supportedEfforts !== undefined
+      ? record.supportedEfforts
+      : record.supported_efforts;
+
+  let supportedEfforts: AgentReasoningEffort[] | null = null;
+  if (Array.isArray(rawSupported)) {
+    const parsedSet = new Set<AgentReasoningEffort>();
+    for (const item of rawSupported) {
+      const parsed = parseReasoningEffortValue(item);
+      if (parsed && (!mandatory || parsed !== "none")) {
+        parsedSet.add(parsed);
+      }
+    }
+    supportedEfforts = REASONING_EFFORT_ORDER.filter((effort) =>
+      parsedSet.has(effort),
+    );
+  }
+
+  return {
+    mandatory,
+    defaultEnabled,
+    defaultEffort,
+    supportedEfforts,
+  };
 }
 
 function normalizeModelInfo(raw: {
@@ -28,6 +116,7 @@ function normalizeModelInfo(raw: {
   name?: unknown;
   contextLength?: unknown;
   supportsImages?: unknown;
+  reasoning?: unknown;
 }): AdminModelInfo | null {
   if (typeof raw.id !== "string") {
     return null;
@@ -47,11 +136,16 @@ function normalizeModelInfo(raw: {
       ? Math.trunc(raw.contextLength)
       : null;
 
+  const normalizedReasoning = normalizeReasoningInfo(raw.reasoning);
+
   return {
     id,
     name,
     contextLength,
     supportsImages: Boolean(raw.supportsImages),
+    ...(normalizedReasoning !== undefined
+      ? { reasoning: normalizedReasoning }
+      : {}),
   };
 }
 
@@ -129,12 +223,27 @@ export async function fetchOpenRouterModels(options?: {
       typeof item.architecture === "object" && item.architecture !== null
         ? item.architecture.input_modalities
         : undefined;
+    const supportsReasoningParam =
+      Array.isArray(item.supported_parameters) &&
+      item.supported_parameters.includes("reasoning");
+    const rawReasoning =
+      typeof item.reasoning === "object" && item.reasoning !== null
+        ? item.reasoning
+        : supportsReasoningParam
+          ? {
+              mandatory: false,
+              defaultEnabled: null,
+              defaultEffort: null,
+              supportedEfforts: null,
+            }
+          : null;
     const normalized = normalizeModelInfo({
       id: item.id,
       name: item.name,
       contextLength: item.context_length,
       supportsImages:
         Array.isArray(inputModalities) && inputModalities.includes("image"),
+      reasoning: rawReasoning,
     });
     if (normalized) {
       parsed.push(normalized);
