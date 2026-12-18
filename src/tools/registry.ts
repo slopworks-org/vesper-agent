@@ -6,7 +6,7 @@ import { buildMcpAgentTools, discoverMcpTools } from "./mcp-client.ts";
 import { createReminderTools } from "./reminders.ts";
 import type { DnsLookupFn, FetchLike } from "./safe-fetch.ts";
 import { createUrlFetchTool } from "./web-fetch.ts";
-import { createWebSearchTool, type WebSearchProvider } from "./web-search.ts";
+import { createWebSearchTool } from "./web-search.ts";
 
 export interface ToolExecutionContext {
   threadKey: string;
@@ -24,7 +24,6 @@ export interface ToolsRuntimePolicy {
   toolsTimeoutMs: number;
   toolsMaxOutputChars: number;
   toolWebSearchEnabled: boolean;
-  toolWebSearchProvider: WebSearchProvider;
   toolWebSearchMaxResults: number;
   toolUrlFetchEnabled: boolean;
   toolUrlFetchAllowedDomains: string[];
@@ -88,7 +87,7 @@ export function buildToolsSystemPromptSection(
   }
   if (toolSet.capabilities.urlFetch) {
     lines.push(
-      "- URL fetch: use `fetch_url` to read public webpages, docs, or JSON/text endpoints shared in conversation.",
+      "- URL fetch: use web fetch to read public web pages, docs, PDFs, or text endpoints shared in conversation.",
     );
   }
   if (toolSet.capabilities.reminders) {
@@ -151,12 +150,9 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     if (policy.toolWebSearchEnabled) {
       tools.push(
         createWebSearchTool({
-          provider: policy.toolWebSearchProvider,
           maxResults: policy.toolWebSearchMaxResults,
           maxOutputChars: policy.toolsMaxOutputChars,
-          timeoutMs: policy.toolsTimeoutMs,
-          fetchFn,
-          lookupFn,
+          maxUses: policy.toolsMaxSteps,
         }),
       );
       capabilities.webSearch = true;
@@ -167,11 +163,8 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         createUrlFetchTool({
           allowedDomains: policy.toolUrlFetchAllowedDomains,
           blockedDomains: policy.toolUrlFetchBlockedDomains,
-          timeoutMs: policy.toolsTimeoutMs,
           maxOutputChars: policy.toolsMaxOutputChars,
-          allowPrivateNetwork,
-          fetchFn,
-          lookupFn,
+          maxUses: policy.toolsMaxSteps,
         }),
       );
       capabilities.urlFetch = true;

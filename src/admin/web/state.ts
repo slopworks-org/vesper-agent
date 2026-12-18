@@ -5,11 +5,7 @@ import type {
   KarmaUserState,
 } from "../../karma-store.ts";
 import type { KnownUserSummary } from "../../thread-store.ts";
-import type {
-  RuntimeSettingKey,
-  RuntimeSettings,
-  WebSearchProviderSetting,
-} from "../settings-store.ts";
+import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
   AdminMcpServer,
   AdminModelEndpointInfo,
@@ -134,7 +130,6 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "toolsTimeoutMs",
   "toolsMaxOutputChars",
   "toolWebSearchEnabled",
-  "toolWebSearchProvider",
   "toolWebSearchMaxResults",
   "toolUrlFetchEnabled",
   "toolUrlFetchAllowedDomains",
@@ -230,11 +225,6 @@ const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
   "flex",
   "priority",
   "ultrafast",
-]);
-
-const VALID_WEB_SEARCH_PROVIDERS = new Set<WebSearchProviderSetting>([
-  "openrouter",
-  "duckduckgo",
 ]);
 
 const MAX_DOMAIN_LIST_ITEMS = 100;
@@ -785,11 +775,6 @@ export function validateDraftSettings(
       errors[spec.key] =
         `${spec.label} must be between ${spec.min.toLocaleString("en-US")} and ${spec.max.toLocaleString("en-US")}.`;
     }
-  }
-
-  if (!VALID_WEB_SEARCH_PROVIDERS.has(draft.toolWebSearchProvider)) {
-    errors.toolWebSearchProvider =
-      "Web search provider must be one of: openrouter, duckduckgo.";
   }
 
   const allowedDomainsError = validateDomainList(

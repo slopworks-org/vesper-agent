@@ -40,20 +40,11 @@ const DEFAULT_KARMA_CONFIDENCE_THRESHOLD = 75;
 const DEFAULT_TOOLS_MAX_STEPS = 5;
 const DEFAULT_TOOLS_TIMEOUT_MS = 15_000;
 const DEFAULT_TOOLS_MAX_OUTPUT_CHARS = 8_000;
-const DEFAULT_TOOL_WEB_SEARCH_PROVIDER: WebSearchProviderSetting = "openrouter";
 const DEFAULT_TOOL_WEB_SEARCH_MAX_RESULTS = 5;
 const DEFAULT_TOOL_REMINDERS_MAX_PER_CHAT = 10;
 const MAX_DOMAIN_LIST_ITEMS = 100;
 const MAX_DOMAIN_LENGTH = 253;
 const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-
-export const WEB_SEARCH_PROVIDER_OPTIONS = [
-  "openrouter",
-  "duckduckgo",
-] as const;
-
-export type WebSearchProviderSetting =
-  (typeof WEB_SEARCH_PROVIDER_OPTIONS)[number];
 
 export interface RuntimeSettings {
   // AI & Model
@@ -114,7 +105,6 @@ export interface RuntimeSettings {
   toolsTimeoutMs: number;
   toolsMaxOutputChars: number;
   toolWebSearchEnabled: boolean;
-  toolWebSearchProvider: WebSearchProviderSetting;
   toolWebSearchMaxResults: number;
   toolUrlFetchEnabled: boolean;
   toolUrlFetchAllowedDomains: string[];
@@ -133,7 +123,6 @@ export interface RuntimeSettingsDefaultsInput {
   maxContextChars?: number | undefined;
   karmaModel?: string | undefined;
   toolsEnabled?: boolean | undefined;
-  toolWebSearchProvider?: WebSearchProviderSetting | undefined;
 }
 
 export interface RuntimeSettingsSnapshot {
@@ -176,10 +165,6 @@ const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
   "priority",
   "ultrafast",
 ]);
-
-const VALID_WEB_SEARCH_PROVIDERS = new Set<WebSearchProviderSetting>(
-  WEB_SEARCH_PROVIDER_OPTIONS,
-);
 
 const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "model",
@@ -229,7 +214,6 @@ const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "toolsTimeoutMs",
   "toolsMaxOutputChars",
   "toolWebSearchEnabled",
-  "toolWebSearchProvider",
   "toolWebSearchMaxResults",
   "toolUrlFetchEnabled",
   "toolUrlFetchAllowedDomains",
@@ -430,8 +414,6 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
     toolsTimeoutMs: DEFAULT_TOOLS_TIMEOUT_MS,
     toolsMaxOutputChars: DEFAULT_TOOLS_MAX_OUTPUT_CHARS,
     toolWebSearchEnabled: true,
-    toolWebSearchProvider:
-      input.toolWebSearchProvider ?? DEFAULT_TOOL_WEB_SEARCH_PROVIDER,
     toolWebSearchMaxResults: DEFAULT_TOOL_WEB_SEARCH_MAX_RESULTS,
     toolUrlFetchEnabled: true,
     toolUrlFetchAllowedDomains: [],
@@ -1091,19 +1073,6 @@ function validateRuntimeSettingsPatch(
           fieldErrors[typedKey] = error;
         } else {
           next[typedKey] = rawValue as number;
-        }
-        break;
-      }
-
-      case "toolWebSearchProvider": {
-        if (
-          typeof rawValue !== "string" ||
-          !VALID_WEB_SEARCH_PROVIDERS.has(rawValue as WebSearchProviderSetting)
-        ) {
-          fieldErrors.toolWebSearchProvider =
-            "Web search provider must be one of: openrouter, duckduckgo.";
-        } else {
-          next.toolWebSearchProvider = rawValue as WebSearchProviderSetting;
         }
         break;
       }

@@ -307,7 +307,6 @@ function makeSettings(
     toolsTimeoutMs: 15_000,
     toolsMaxOutputChars: 8_000,
     toolWebSearchEnabled: true,
-    toolWebSearchProvider: "openrouter",
     toolWebSearchMaxResults: 5,
     toolUrlFetchEnabled: true,
     toolUrlFetchAllowedDomains: [],

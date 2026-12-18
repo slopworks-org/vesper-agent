@@ -2508,7 +2508,7 @@ describe("createAgent tool integration", () => {
   test("falls back without tools and tool instructions on HTTP 400 and 422 before side effects", async () => {
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     const requests: ModelCallRequest[] = [];
-    const dummyTool = createDummyTool("fetch_url");
+    const dummyTool = createDummyTool("web_fetch");
 
     const toolRegistry: ToolRegistry = {
       async resolveForReply(): Promise<ResolvedToolSet> {

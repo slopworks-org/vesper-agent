@@ -293,7 +293,6 @@ function makeDefaultSettings(
     toolsTimeoutMs: 15_000,
     toolsMaxOutputChars: 8_000,
     toolWebSearchEnabled: true,
-    toolWebSearchProvider: "openrouter",
     toolWebSearchMaxResults: 5,
     toolUrlFetchEnabled: true,
     toolUrlFetchAllowedDomains: [],
@@ -616,7 +615,7 @@ describe("renderToolsScreen", () => {
     expect(findSectionByHeader(h.root, "MCP Servers")).toBeDefined();
   });
 
-  test("switches Web Search provider via bottom sheet and manages URL Fetch domain lists", () => {
+  test("renders OpenRouter Web Search and URL Fetch UI without Search Provider picker and manages URL Fetch domain lists", () => {
     const h = createHarness();
     const builtin = findSectionByHeader(h.root, "Built-in Tools")!;
     const providerRow = builtin
@@ -624,25 +623,22 @@ describe("renderToolsScreen", () => {
       .find(
         (btn) =>
           btn.querySelector(".tg-row-label")?.textContent === "Search Provider",
-      )!;
-    expect(providerRow.querySelector(".tg-row-value")?.textContent).toBe(
-      "OpenRouter",
+      );
+    expect(providerRow).toBeUndefined();
+
+    const subtitles = builtin
+      .querySelectorAll(".tg-row-subtitle")
+      .map((el) => el.textContent);
+    expect(subtitles).toContain(
+      "Search the web via OpenRouter for current information",
     );
+    expect(subtitles).toContain("Fetch web pages and PDFs via OpenRouter");
 
-    providerRow.click();
-    const dialog = h.root.querySelector("dialog")!;
-    expect(dialog).toBeDefined();
-    const ddgRadio = dialog
-      .querySelectorAll('[role="radio"]')
-      .find(
-        (btn) =>
-          btn.querySelector(".tg-row-label")?.textContent === "DuckDuckGo",
-      )!;
-    ddgRadio.click();
-    expect(h.ctx.data.draft.toolWebSearchProvider).toBe("duckduckgo");
-
-    // Allowed Domains: reject invalid, normalize valid, reject duplicate, remove
+    // Allowed Domains: footer copy, reject invalid, normalize valid, reject duplicate, remove
     let allowedSection = findSectionByHeader(h.root, "Allowed Domains")!;
+    expect(
+      allowedSection.querySelector(".tg-section-footer")?.textContent,
+    ).toBe("Leave empty to allow all public domains via OpenRouter web fetch.");
     let allowedInput = allowedSection.querySelector(".tg-inline-input")!;
     allowedInput.value = "localhost";
     allowedInput.dispatch("input");

@@ -39,7 +39,6 @@ function toToolsRuntimePolicy(settings: RuntimeSettings): ToolsRuntimePolicy {
     toolsTimeoutMs: settings.toolsTimeoutMs,
     toolsMaxOutputChars: settings.toolsMaxOutputChars,
     toolWebSearchEnabled: settings.toolWebSearchEnabled,
-    toolWebSearchProvider: settings.toolWebSearchProvider,
     toolWebSearchMaxResults: settings.toolWebSearchMaxResults,
     toolUrlFetchEnabled: settings.toolUrlFetchEnabled,
     toolUrlFetchAllowedDomains: settings.toolUrlFetchAllowedDomains,
@@ -96,7 +95,6 @@ async function main(): Promise<void> {
     compactionProvider: config.openRouterCompactionProvider ?? null,
     maxContextChars: config.maxContextChars,
     toolsEnabled: config.toolsEnabled,
-    toolWebSearchProvider: config.toolWebSearchProvider,
   });
 
   const reminderStore = new ReminderStore(store.getDatabase());

@@ -1,14 +1,11 @@
-import type { WebSearchProviderSetting } from "../../settings-store.ts";
 import type { AdminMcpServer, AdminReminder } from "../../types.ts";
 import {
   createInputRow,
   createNavRow,
-  createRadioRow,
   createSection,
   createStepperRow,
   createToggleRow,
   el,
-  openSheet,
   type ValueTone,
 } from "../components.ts";
 import { formatRelativeFutureTime, isValidDomainHostname } from "../state.ts";
@@ -53,10 +50,6 @@ function firstError(
     }
   }
   return undefined;
-}
-
-function formatSearchProviderLabel(provider: WebSearchProviderSetting): string {
-  return provider === "openrouter" ? "OpenRouter" : "DuckDuckGo";
 }
 
 function formatMcpServerStatus(server: AdminMcpServer): {
@@ -239,7 +232,6 @@ function createDomainListSection(
 
 export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
   const container = el("div", "screen-inner");
-  const dialogHost = el("div");
   const {
     draft,
     mcpServers,
@@ -337,7 +329,7 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
   const builtinRows: HTMLElement[] = [
     createToggleRow({
       label: "Web Search",
-      subtitle: "Search the web for current information",
+      subtitle: "Search the web via OpenRouter for current information",
       checked: draft.toolWebSearchEnabled,
       onChange: (checked) => {
         ctx.updateDraft("toolWebSearchEnabled", checked, { rerender: true });
@@ -346,55 +338,6 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
   ];
 
   if (draft.toolWebSearchEnabled) {
-    const providerRow = createNavRow({
-      label: "Search Provider",
-      value: formatSearchProviderLabel(draft.toolWebSearchProvider),
-      onClick: () => {
-        openSheet(
-          dialogHost,
-          providerRow,
-          "Search Provider",
-          (sheet, dismiss) => {
-            const list = el("div", "tg-section");
-            const choices: ReadonlyArray<{
-              value: WebSearchProviderSetting;
-              label: string;
-              subtitle: string;
-            }> = [
-              {
-                value: "openrouter",
-                label: "OpenRouter",
-                subtitle: "Uses OpenRouter web search plugin",
-              },
-              {
-                value: "duckduckgo",
-                label: "DuckDuckGo",
-                subtitle: "Public HTML search without extra API keys",
-              },
-            ];
-            for (const choice of choices) {
-              list.appendChild(
-                createRadioRow({
-                  label: choice.label,
-                  subtitle: choice.subtitle,
-                  selected: draft.toolWebSearchProvider === choice.value,
-                  onSelect: () => {
-                    dismiss();
-                    if (draft.toolWebSearchProvider !== choice.value) {
-                      ctx.updateDraft("toolWebSearchProvider", choice.value, {
-                        rerender: true,
-                      });
-                    }
-                  },
-                }),
-              );
-            }
-            sheet.appendChild(list);
-          },
-        );
-      },
-    });
-    builtinRows.push(providerRow);
     builtinRows.push(
       createStepperRow({
         label: "Max Results",
@@ -411,7 +354,7 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
   builtinRows.push(
     createToggleRow({
       label: "URL Fetch",
-      subtitle: "Fetch and read public web pages",
+      subtitle: "Fetch web pages and PDFs via OpenRouter",
       checked: draft.toolUrlFetchEnabled,
       onChange: (checked) => {
         ctx.updateDraft("toolUrlFetchEnabled", checked, { rerender: true });
@@ -448,7 +391,6 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
   }
 
   const builtinErrorKeys = [
-    "toolWebSearchProvider",
     "toolWebSearchMaxResults",
     "toolRemindersMaxPerChat",
   ] as const;
@@ -472,7 +414,7 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
         inputAriaLabel: "Allowed domain",
         duplicateToast: "Domain already in allowlist",
         footer:
-          "Leave empty to allow all public domains. Private and local network addresses are always blocked.",
+          "Leave empty to allow all public domains via OpenRouter web fetch.",
       }),
     );
     container.appendChild(
@@ -615,6 +557,5 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
     );
   }
 
-  container.appendChild(dialogHost);
   return container;
 }

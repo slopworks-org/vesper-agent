@@ -557,7 +557,7 @@ describe("karma settings validation and diff", () => {
 });
 
 describe("tools settings cloning, diffing, validation, and summary helpers", () => {
-  test("clones domain arrays and tracks all 12 tool settings in computeSettingsDiff", () => {
+  test("clones domain arrays and tracks all 11 tool settings in computeSettingsDiff", () => {
     const saved = makeDraft();
     const draft = cloneRuntimeSettings(saved);
     expect(draft.toolUrlFetchAllowedDomains).not.toBe(
@@ -572,7 +572,6 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
     draft.toolsTimeoutMs = 20_000;
     draft.toolsMaxOutputChars = 16_000;
     draft.toolWebSearchEnabled = false;
-    draft.toolWebSearchProvider = "duckduckgo";
     draft.toolWebSearchMaxResults = 7;
     draft.toolUrlFetchEnabled = false;
     draft.toolUrlFetchAllowedDomains = ["docs.github.com"];
@@ -589,7 +588,6 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
       "toolUrlFetchEnabled",
       "toolWebSearchEnabled",
       "toolWebSearchMaxResults",
-      "toolWebSearchProvider",
       "toolsEnabled",
       "toolsMaxOutputChars",
       "toolsMaxSteps",
@@ -597,7 +595,7 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
     ]);
   });
 
-  test("validates tool limits, web search provider, and domain hostnames", () => {
+  test("validates tool limits and domain hostnames", () => {
     expect(isValidDomainHostname("example.com")).toBe(true);
     expect(isValidDomainHostname("sub.docs.example.co.uk")).toBe(true);
     expect(isValidDomainHostname("localhost")).toBe(false);
@@ -611,8 +609,6 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
     draft.toolsMaxOutputChars = 500;
     draft.toolWebSearchMaxResults = 11;
     draft.toolRemindersMaxPerChat = 101;
-    (draft as unknown as Record<string, unknown>).toolWebSearchProvider =
-      "google";
     draft.toolUrlFetchAllowedDomains = ["https://bad.com"];
     draft.toolUrlFetchBlockedDomains = ["localhost"];
 
@@ -622,7 +618,6 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
     expect(errors.toolsMaxOutputChars).toBeDefined();
     expect(errors.toolWebSearchMaxResults).toBeDefined();
     expect(errors.toolRemindersMaxPerChat).toBeDefined();
-    expect(errors.toolWebSearchProvider).toBeDefined();
     expect(errors.toolUrlFetchAllowedDomains).toBeDefined();
     expect(errors.toolUrlFetchBlockedDomains).toBeDefined();
   });

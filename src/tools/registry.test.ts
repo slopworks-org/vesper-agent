@@ -20,7 +20,6 @@ const DEFAULT_POLICY: ToolsRuntimePolicy = {
   toolsTimeoutMs: 15_000,
   toolsMaxOutputChars: 8_000,
   toolWebSearchEnabled: true,
-  toolWebSearchProvider: "openrouter",
   toolWebSearchMaxResults: 5,
   toolUrlFetchEnabled: true,
   toolUrlFetchAllowedDomains: [],
@@ -120,18 +119,45 @@ describe("createToolRegistry", () => {
 
       const resolved = await registry.resolveForReply(CONTEXT);
 
-      // Built-ins: 1 server web_search + 1 fetch_url + 4 reminder tools = 6
+      // Built-ins: 1 server web_search + 1 server web_fetch + 4 reminder tools = 6
       expect(resolved.builtinCount).toBe(6);
       // MCP: 1 allowed tool from Alpha (dangerous_tool blocked, broken server recorded error gracefully)
       expect(resolved.mcpToolCount).toBe(1);
       expect(resolved.tools).toHaveLength(7);
 
-      expect(isServerTool(resolved.tools[0]!)).toBe(true);
+      const webSearchTool = resolved.tools[0]!;
+      expect(isServerTool(webSearchTool)).toBe(true);
+      if (!isServerTool(webSearchTool)) {
+        throw new Error("Expected web search server tool");
+      }
+      expect(webSearchTool.config).toEqual({
+        type: "openrouter:web_search",
+        parameters: {
+          engine: "auto",
+          maxResults: 5,
+          maxCharacters: 1_600,
+          maxUses: 6,
+        },
+      });
+
+      const webFetchTool = resolved.tools[1]!;
+      expect(isServerTool(webFetchTool)).toBe(true);
+      if (!isServerTool(webFetchTool)) {
+        throw new Error("Expected web fetch server tool");
+      }
+      expect(webFetchTool.config).toEqual({
+        type: "openrouter:web_fetch",
+        parameters: {
+          engine: "auto",
+          maxContentTokens: 2_000,
+          maxUses: 6,
+        },
+      });
+
       const clientNames = resolved.tools
         .filter((t) => isClientTool(t))
         .map((t) => t.function.name);
       expect(clientNames).toEqual([
-        "fetch_url",
         "get_current_time",
         "schedule_reminder",
         "list_reminders",
@@ -150,6 +176,7 @@ describe("createToolRegistry", () => {
       expect(prompt).not.toBeNull();
       expect(prompt).toContain("Web search:");
       expect(prompt).toContain("URL fetch:");
+      expect(prompt).not.toContain("fetch_url");
       expect(prompt).toContain("Reminders:");
       expect(prompt).toContain("External MCP tools:");
 
@@ -168,14 +195,32 @@ describe("createToolRegistry", () => {
       getPolicy: () => ({
         ...DEFAULT_POLICY,
         toolWebSearchEnabled: false,
+        toolUrlFetchAllowedDomains: ["docs.example.com"],
+        toolUrlFetchBlockedDomains: ["private.example.com"],
         toolRemindersEnabled: false,
       }),
     });
 
     const resolved = await registry.resolveForReply(CONTEXT);
     expect(resolved.builtinCount).toBe(1);
+    const webFetchTool = resolved.tools[0]!;
+    expect(isServerTool(webFetchTool)).toBe(true);
+    if (!isServerTool(webFetchTool)) {
+      throw new Error("Expected web fetch server tool");
+    }
+    expect(webFetchTool.config).toEqual({
+      type: "openrouter:web_fetch",
+      parameters: {
+        engine: "auto",
+        maxContentTokens: 2_000,
+        allowedDomains: ["docs.example.com"],
+        blockedDomains: ["private.example.com"],
+        maxUses: 6,
+      },
+    });
     const prompt = buildToolsSystemPromptSection(resolved);
     expect(prompt).toContain("URL fetch:");
+    expect(prompt).not.toContain("fetch_url");
     expect(prompt).not.toContain("Web search:");
     expect(prompt).not.toContain("Reminders:");
     expect(prompt).not.toContain("External MCP tools:");

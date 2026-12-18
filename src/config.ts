@@ -1,8 +1,4 @@
-import {
-  DEFAULT_RUNTIME_SETTINGS,
-  WEB_SEARCH_PROVIDER_OPTIONS,
-  type WebSearchProviderSetting,
-} from "./admin/settings-store.ts";
+import { DEFAULT_RUNTIME_SETTINGS } from "./admin/settings-store.ts";
 import { DEFAULT_MODEL } from "./agent.ts";
 import { type LogFormat, resolveLogFormat } from "./log.ts";
 import {
@@ -33,7 +29,6 @@ export interface Config {
   databasePath: string;
   maxContextChars: number;
   toolsEnabled: boolean;
-  toolWebSearchProvider: WebSearchProviderSetting;
   logFormat: LogFormat;
   http: HttpConfig;
   admin?: AdminConfig | undefined;
@@ -95,24 +90,6 @@ function readOptionalBooleanEnv(
   }
   throw new Error(
     `Invalid ${name}: expected "true", "false", "1", or "0", got "${raw}".`,
-  );
-}
-
-function readOptionalWebSearchProviderEnv(
-  env: Record<string, string | undefined>,
-  name: string,
-  defaultValue: WebSearchProviderSetting,
-): WebSearchProviderSetting {
-  const raw = env[name]?.trim();
-  if (!raw) {
-    return defaultValue;
-  }
-  const normalized = raw.toLowerCase();
-  if ((WEB_SEARCH_PROVIDER_OPTIONS as readonly string[]).includes(normalized)) {
-    return normalized as WebSearchProviderSetting;
-  }
-  throw new Error(
-    `Invalid ${name}: expected ${WEB_SEARCH_PROVIDER_OPTIONS.map((option) => `"${option}"`).join(" or ")}, got "${raw}".`,
   );
 }
 
@@ -218,11 +195,6 @@ export function loadConfig(
     "TOOLS_ENABLED",
     DEFAULT_RUNTIME_SETTINGS.toolsEnabled,
   );
-  const toolWebSearchProvider = readOptionalWebSearchProviderEnv(
-    env,
-    "TOOL_WEB_SEARCH_PROVIDER",
-    DEFAULT_RUNTIME_SETTINGS.toolWebSearchProvider,
-  );
   const logFormat = resolveLogFormat(env);
   const http = loadHttpConfig(env);
   const admin = loadAdminConfig(env, http);
@@ -235,7 +207,6 @@ export function loadConfig(
     databasePath,
     maxContextChars,
     toolsEnabled,
-    toolWebSearchProvider,
     logFormat,
     http,
   };
