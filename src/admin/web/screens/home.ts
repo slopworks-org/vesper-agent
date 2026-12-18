@@ -7,6 +7,7 @@ import {
   type ValueTone,
 } from "../components.ts";
 import {
+  computeToolsSummary,
   formatCompactNumber,
   formatReasoningEffortLabel,
   formatServiceTierLabel,
@@ -68,6 +69,30 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
     modelMetaParts.push(formatServiceTierLabel(draft.modelServiceTier));
   }
 
+  const toolsSummary = computeToolsSummary(
+    draft,
+    ctx.data.toolsSummary,
+    ctx.data.mcpServersLoaded ? ctx.data.mcpServers : null,
+    ctx.data.reminders,
+  );
+  const toolsValue = !draft.toolsEnabled
+    ? "Off"
+    : toolsSummary.mcpErrorCount > 0
+      ? "MCP error"
+      : toolsSummary.activeMcpServerCount > 0
+        ? `${toolsSummary.activeBuiltinCount} built-in · ${toolsSummary.activeMcpServerCount} MCP`
+        : toolsSummary.activeBuiltinCount > 0
+          ? `${toolsSummary.activeBuiltinCount} built-in`
+          : "None active";
+  const toolsTone: ValueTone = !draft.toolsEnabled
+    ? "warn"
+    : toolsSummary.mcpErrorCount > 0
+      ? "destructive"
+      : toolsSummary.activeMcpServerCount > 0 ||
+          toolsSummary.activeBuiltinCount > 0
+        ? "ok"
+        : "warn";
+
   container.appendChild(
     createSection({
       header: "Agent",
@@ -85,6 +110,13 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
           label: "Custom Instructions",
           value: draft.customInstructions.trim() ? "Custom" : "Default",
           onClick: () => ctx.navigate({ name: "prompt" }),
+        }),
+        createNavRow({
+          icon: { name: "tools", tone: "teal" },
+          label: "Tools & MCP",
+          value: toolsValue,
+          valueTone: toolsTone,
+          onClick: () => ctx.navigate({ name: "tools" }),
         }),
         createToggleRow({
           icon: { name: "power", tone: "green" },

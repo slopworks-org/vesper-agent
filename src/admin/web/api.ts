@@ -5,9 +5,14 @@ import type {
   AdminErrorResponse,
   AdminKarmaListResponse,
   AdminKarmaUserDetailResponse,
+  AdminMcpServerCreateInput,
+  AdminMcpServerResponse,
+  AdminMcpServersResponse,
+  AdminMcpServerUpdateInput,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
+  AdminRemindersResponse,
   AdminSettingsResponse,
   AdminStateResponse,
   AdminThreadDetailResponse,
@@ -193,5 +198,52 @@ export const adminApi = {
       `./api/karma/users/${userId}/reset`,
       { method: "POST", body: body ?? {} },
     );
+  },
+
+  listMcpServers(): Promise<AdminMcpServersResponse> {
+    return requestJson<AdminMcpServersResponse>("./api/mcp/servers");
+  },
+
+  createMcpServer(
+    input: AdminMcpServerCreateInput,
+  ): Promise<AdminMcpServerResponse> {
+    return requestJson<AdminMcpServerResponse>("./api/mcp/servers", {
+      method: "POST",
+      body: input,
+    });
+  },
+
+  updateMcpServer(
+    id: string,
+    patch: AdminMcpServerUpdateInput,
+  ): Promise<AdminMcpServerResponse> {
+    return requestJson<AdminMcpServerResponse>(
+      `./api/mcp/servers/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: patch },
+    );
+  },
+
+  deleteMcpServer(id: string): Promise<{ deleted: boolean }> {
+    return requestJson<{ deleted: boolean }>(
+      `./api/mcp/servers/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    );
+  },
+
+  testMcpServer(id: string): Promise<AdminMcpServerResponse> {
+    return requestJson<AdminMcpServerResponse>(
+      `./api/mcp/servers/${encodeURIComponent(id)}/test`,
+      { method: "POST" },
+    );
+  },
+
+  listReminders(): Promise<AdminRemindersResponse> {
+    return requestJson<AdminRemindersResponse>("./api/reminders");
+  },
+
+  cancelReminder(id: number): Promise<{ cancelled: boolean }> {
+    return requestJson<{ cancelled: boolean }>(`./api/reminders/${id}`, {
+      method: "DELETE",
+    });
   },
 };

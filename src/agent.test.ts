@@ -1,5 +1,6 @@
-import { OpenRouter } from "@openrouter/agent";
+import { OpenRouter, type Tool, tool } from "@openrouter/agent";
 import { describe, expect, spyOn, test } from "bun:test";
+import { z } from "zod";
 import {
   type AgentImageDetail,
   createAgent,
@@ -10,6 +11,11 @@ import {
   type ModelClient,
   type SummaryMode,
 } from "./agent.ts";
+import type {
+  ResolvedToolSet,
+  ToolExecutionContext,
+  ToolRegistry,
+} from "./tools/registry.ts";
 
 describe("createAgent", () => {
   test("calls OpenRouter model with static instructions, cache parameters, and EasyInputMessage array", async () => {
@@ -2247,6 +2253,469 @@ describe("createAgent with real OpenRouter streaming", () => {
       expect(requestBodies[0]?.service_tier).toBe("priority");
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+});
+
+function createDummyTool(name = "echo_tool"): Tool {
+  return tool({
+    name,
+    description: "Echoes text.",
+    inputSchema: z.object({ text: z.string() }),
+    execute: async ({ text }) => ({ echoed: text }),
+  });
+}
+
+function createSampleToolContext(
+  overrides: Partial<ToolExecutionContext> = {},
+): ToolExecutionContext {
+  return {
+    threadKey: "-1001",
+    chatId: -1001,
+    topicId: null,
+    messageId: 42,
+    senderId: 101,
+    senderName: "Alice",
+    isOwner: false,
+    ...overrides,
+  };
+}
+
+describe("createAgent tool integration", () => {
+  test("attaches tools, stopWhen, allowFinalResponse, doomLoop, clamped toolTimeoutMs, and deterministic tool instructions", async () => {
+    const requests: ModelCallRequest[] = [];
+    const seenContexts: ToolExecutionContext[] = [];
+    const dummyTool = createDummyTool("web_search");
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply(context): Promise<ResolvedToolSet> {
+        seenContexts.push(context);
+        return {
+          tools: [dummyTool],
+          maxSteps: 4,
+          timeoutMs: 25_000,
+          builtinCount: 1,
+          mcpToolCount: 0,
+          capabilities: {
+            webSearch: true,
+            urlFetch: true,
+            reminders: false,
+            mcp: false,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    const client: ModelClient = {
+      callModel(request) {
+        requests.push(request);
+        return {
+          async getText() {
+            return "Final answer with tools";
+          },
+        };
+      },
+    };
+
+    const agent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        streamIdleTimeoutMs: 10_000,
+        toolRegistry,
+        getSettings: () => ({
+          model: DEFAULT_MODEL,
+          customInstructions: "Keep answers brief.",
+        }),
+      },
+      client,
+    );
+
+    const toolContext = createSampleToolContext();
+    const reply = await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      botUsername: "vesper_bot",
+      messages: [{ role: "user", content: "Alice: What happened today?" }],
+      toolContext,
+    });
+
+    expect(reply).toBe("Final answer with tools");
+    expect(seenContexts).toEqual([toolContext]);
+    expect(requests).toHaveLength(1);
+    const req = requests[0]!;
+    expect(req.tools).toEqual([dummyTool]);
+    expect(typeof req.stopWhen).toBe("function");
+    expect(req.allowFinalResponse).toBe(true);
+    expect(req.doomLoop).toBe(true);
+    expect(req.toolConcurrency).toBe(3);
+    // Clamped to Math.min(25_000, Math.max(1_000, 10_000 - 1_000)) = 9_000
+    expect(req.toolTimeoutMs).toBe(9_000);
+    expect(req.instructions).toContain("Tool use guidelines:");
+    expect(req.instructions).toContain("Web search:");
+    expect(req.instructions).toContain("URL fetch:");
+    // Tool instructions appear before custom owner instructions for prompt cache stability
+    const toolsIdx = req.instructions.indexOf("Tool use guidelines:");
+    const customIdx = req.instructions.indexOf(
+      "Additional instructions from the bot owner:",
+    );
+    expect(toolsIdx).toBeGreaterThan(0);
+    expect(customIdx).toBeGreaterThan(toolsIdx);
+  });
+
+  test("omits tools and tool instructions when registry returns empty tools or toolContext is absent", async () => {
+    const requests: ModelCallRequest[] = [];
+    let resolveCalls = 0;
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply(): Promise<ResolvedToolSet> {
+        resolveCalls += 1;
+        return {
+          tools: [],
+          maxSteps: 5,
+          timeoutMs: 15_000,
+          builtinCount: 0,
+          mcpToolCount: 0,
+          capabilities: {
+            webSearch: false,
+            urlFetch: false,
+            reminders: false,
+            mcp: false,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    const client: ModelClient = {
+      callModel(request) {
+        requests.push(request);
+        return {
+          async getText() {
+            return "Direct answer";
+          },
+        };
+      },
+    };
+
+    const agent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        toolRegistry,
+      },
+      client,
+    );
+
+    await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      messages: [{ role: "user", content: "Alice: hi" }],
+      toolContext: createSampleToolContext(),
+    });
+
+    await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      messages: [{ role: "user", content: "Alice: hi again" }],
+    });
+
+    expect(resolveCalls).toBe(1);
+    expect(requests).toHaveLength(2);
+    for (const req of requests) {
+      expect(req.tools).toBeUndefined();
+      expect(req.stopWhen).toBeUndefined();
+      expect(req.allowFinalResponse).toBeUndefined();
+      expect(req.toolTimeoutMs).toBeUndefined();
+      expect(req.toolConcurrency).toBeUndefined();
+      expect(req.doomLoop).toBeUndefined();
+      expect(req.instructions).not.toContain("Tool use guidelines:");
+    }
+  });
+
+  test("resets bufferedText on turn.start so intermediate pre-tool narration never leaks", async () => {
+    const clientWithFinalText: ModelClient = {
+      callModel() {
+        return {
+          async *getFullResponsesStream() {
+            yield { type: "turn.start", turnNumber: 0, timestamp: 1 };
+            yield {
+              type: "response.output_text.delta",
+              delta: "Let me look that up...",
+            };
+            yield { type: "turn.end", turnNumber: 0, timestamp: 2 };
+            yield { type: "turn.start", turnNumber: 1, timestamp: 3 };
+            yield {
+              type: "response.output_text.delta",
+              delta: "Here is the final answer.",
+            };
+            yield { type: "response.completed" };
+          },
+        };
+      },
+    };
+
+    const agentWithFinal = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL },
+      clientWithFinalText,
+    );
+    expect(
+      await agentWithFinal.reply({
+        sessionId: "tg:-1002",
+        cacheKey: "tg:-1002:e1",
+        messages: [{ role: "user", content: "Alice: check this" }],
+      }),
+    ).toBe("Here is the final answer.");
+
+    const clientWithEmptyFinalTurn: ModelClient = {
+      callModel() {
+        return {
+          async *getFullResponsesStream() {
+            yield { type: "turn.start", turnNumber: 0, timestamp: 1 };
+            yield {
+              type: "response.output_text.delta",
+              delta: "Calling tool now...",
+            };
+            yield { type: "turn.end", turnNumber: 0, timestamp: 2 };
+            yield { type: "turn.start", turnNumber: 1, timestamp: 3 };
+            yield { type: "response.completed" };
+          },
+          async getText() {
+            return "";
+          },
+        };
+      },
+    };
+
+    const agentWithEmpty = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL },
+      clientWithEmptyFinalTurn,
+    );
+    expect(
+      await agentWithEmpty.reply({
+        sessionId: "tg:-1002",
+        cacheKey: "tg:-1002:e1",
+        messages: [{ role: "user", content: "Alice: check this" }],
+      }),
+    ).toBe("");
+  });
+
+  test("falls back without tools and tool instructions on HTTP 400 and 422 before side effects", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const requests: ModelCallRequest[] = [];
+    const dummyTool = createDummyTool("web_fetch");
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply(): Promise<ResolvedToolSet> {
+        return {
+          tools: [dummyTool],
+          maxSteps: 5,
+          timeoutMs: 15_000,
+          builtinCount: 1,
+          mcpToolCount: 0,
+          capabilities: {
+            webSearch: false,
+            urlFetch: true,
+            reminders: false,
+            mcp: false,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    try {
+      let rejectStatus: number | undefined = 400;
+      const client: ModelClient = {
+        callModel(request) {
+          requests.push(request);
+          return {
+            async getText() {
+              if (rejectStatus !== undefined) {
+                const status = rejectStatus;
+                rejectStatus = undefined;
+                const err = new Error(
+                  "Model does not support tools",
+                ) as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = status;
+                throw err;
+              }
+              return "Answered without tools";
+            },
+          };
+        },
+      };
+
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          modelServiceTier: "priority",
+          toolRegistry,
+          getSettings: () => ({
+            model: DEFAULT_MODEL,
+            modelServiceTier: "priority",
+            customInstructions: "Be concise.",
+          }),
+        },
+        client,
+      );
+
+      const reply400 = await agent.reply({
+        sessionId: "tg:-1003",
+        cacheKey: "tg:-1003:e1",
+        messages: [{ role: "user", content: "Alice: hello" }],
+        toolContext: createSampleToolContext(),
+      });
+      expect(reply400).toBe("Answered without tools");
+      expect(requests).toHaveLength(2);
+      expect(requests[0]?.tools).toEqual([dummyTool]);
+      expect(requests[0]?.instructions).toContain("Tool use guidelines:");
+      expect(requests[1]?.tools).toBeUndefined();
+      expect(requests[1]?.stopWhen).toBeUndefined();
+      expect(requests[1]?.allowFinalResponse).toBeUndefined();
+      expect(requests[1]?.toolTimeoutMs).toBeUndefined();
+      expect(requests[1]?.toolConcurrency).toBeUndefined();
+      expect(requests[1]?.doomLoop).toBeUndefined();
+      expect(requests[1]?.instructions).not.toContain("Tool use guidelines:");
+      expect(requests[1]?.instructions).toContain("Be concise.");
+      expect(requests[1]?.serviceTier).toBe("priority");
+
+      // Also falls back on 422
+      rejectStatus = 422;
+      const reply422 = await agent.reply({
+        sessionId: "tg:-1003",
+        cacheKey: "tg:-1003:e1",
+        messages: [{ role: "user", content: "Alice: hello again" }],
+        toolContext: createSampleToolContext(),
+      });
+      expect(reply422).toBe("Answered without tools");
+      expect(requests).toHaveLength(4);
+      expect(requests[2]?.tools).toEqual([dummyTool]);
+      expect(requests[3]?.tools).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("does not retry 429 or tool fallback after onSideEffect has fired", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const dummyTool = createDummyTool("schedule_reminder");
+    let triggerSideEffect: (() => void) | undefined;
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply(_context, options): Promise<ResolvedToolSet> {
+        triggerSideEffect = options?.onSideEffect;
+        return {
+          tools: [dummyTool],
+          maxSteps: 5,
+          timeoutMs: 15_000,
+          builtinCount: 1,
+          mcpToolCount: 0,
+          capabilities: {
+            webSearch: false,
+            urlFetch: false,
+            reminders: true,
+            mcp: false,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    try {
+      let rateLimitCalls = 0;
+      const sleepDelays: number[] = [];
+      const rateLimitAgent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          rateLimitMaxRetries: 3,
+          rateLimitBaseDelayMs: 100,
+          sleep: async (ms) => {
+            sleepDelays.push(ms);
+          },
+          toolRegistry,
+        },
+        {
+          callModel() {
+            rateLimitCalls += 1;
+            return {
+              async getText() {
+                triggerSideEffect?.();
+                const err = new Error(
+                  "Rate limited after side effect",
+                ) as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 429;
+                throw err;
+              },
+            };
+          },
+        },
+      );
+
+      await expect(
+        rateLimitAgent.reply({
+          sessionId: "tg:-1004",
+          cacheKey: "tg:-1004:e1",
+          messages: [{ role: "user", content: "Alice: remind me in 5m" }],
+          toolContext: createSampleToolContext(),
+        }),
+      ).rejects.toThrow("Rate limited after side effect");
+      expect(rateLimitCalls).toBe(1);
+      expect(sleepDelays).toEqual([]);
+
+      let fallbackCalls = 0;
+      const fallbackAgent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          toolRegistry,
+        },
+        {
+          callModel() {
+            fallbackCalls += 1;
+            return {
+              async getText() {
+                triggerSideEffect?.();
+                const err = new Error(
+                  "Bad request after side effect",
+                ) as Error & {
+                  statusCode: number;
+                };
+                err.statusCode = 400;
+                throw err;
+              },
+            };
+          },
+        },
+      );
+
+      await expect(
+        fallbackAgent.reply({
+          sessionId: "tg:-1004",
+          cacheKey: "tg:-1004:e1",
+          messages: [{ role: "user", content: "Alice: remind me in 10m" }],
+          toolContext: createSampleToolContext(),
+        }),
+      ).rejects.toThrow("Bad request after side effect");
+      expect(fallbackCalls).toBe(1);
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

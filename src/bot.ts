@@ -19,6 +19,7 @@ import {
 } from "./karma-store.ts";
 import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
+import type { StoredReminder } from "./reminder-store.ts";
 import {
   createTelegramImageDownloader,
   type ExtractedImageAttachment,
@@ -33,7 +34,12 @@ import {
   prepareRichMessageChunks,
   splitPlainTextMessage,
 } from "./telegram-rich-message.ts";
-import { type ChatThreadStore, getThreadKey } from "./thread-store.ts";
+import {
+  type ChatThreadStore,
+  getThreadKey,
+  parseThreadKey,
+} from "./thread-store.ts";
+import type { ToolExecutionContext } from "./tools/registry.ts";
 import { startTypingIndicator } from "./typing-indicator.ts";
 
 interface BotIdentity {
@@ -60,6 +66,7 @@ export interface CreateBotOptions {
   maxImagesPerRequest?: number | undefined;
   maxTotalImageBytesPerRequest?: number | undefined;
   settingsStore?: RuntimeSettingsStore | undefined;
+  ownerId?: number | undefined;
   admin?: BotAdminOptions | undefined;
   withThreadLock?: ThreadLockRunner | undefined;
   logger?: Logger | undefined;
@@ -67,6 +74,10 @@ export interface CreateBotOptions {
   karmaEvaluator?: KarmaEvaluator | undefined;
   karmaNowMs?: (() => number) | undefined;
 }
+
+export type VesperBot = Bot & {
+  deliverReminder(reminder: StoredReminder): Promise<void>;
+};
 
 export type KarmaPolicySettings = Pick<
   RuntimeSettings,
@@ -122,11 +133,12 @@ function isKarmaApplicableSender(
   options: CreateBotOptions,
   senderId: number | undefined,
 ): senderId is number {
+  const ownerId = options.ownerId ?? options.admin?.ownerId;
   return (
     options.karmaStore !== undefined &&
     (options.settingsStore?.get().karmaEnabled ?? true) &&
     senderId !== undefined &&
-    senderId !== options.admin?.ownerId
+    senderId !== ownerId
   );
 }
 
@@ -811,12 +823,170 @@ async function sendPlainTextChunks(
   return first;
 }
 
+const OVERDUE_REMINDER_NOTE_THRESHOLD_MS = 2 * 60_000;
+
+function formatUtcTimestamp(timestampMs: number): string {
+  return new Date(timestampMs).toISOString().replace("T", " ").slice(0, 16);
+}
+
+function formatReminderMarkdown(
+  reminder: StoredReminder,
+  nowMs: number,
+): string {
+  const trimmedCreator = reminder.createdByName?.trim();
+  const header = trimmedCreator
+    ? `**Reminder** (from ${trimmedCreator})`
+    : "**Reminder**";
+  const parts = [header, reminder.message.trim()];
+  if (nowMs - reminder.dueAt > OVERDUE_REMINDER_NOTE_THRESHOLD_MS) {
+    parts.push(`_(scheduled for ${formatUtcTimestamp(reminder.dueAt)} UTC)_`);
+  }
+  return parts.join("\n\n");
+}
+
+async function sendReminderPlainChunks(
+  api: Bot["api"],
+  chatId: number,
+  chunks: readonly string[],
+  firstChunkOptions: Parameters<Bot["api"]["sendMessage"]>[2],
+  followUpChunkOptions: Parameters<Bot["api"]["sendMessage"]>[2],
+  firstSentMessage:
+    Message.RichMessageMessage | Message.TextMessage | undefined,
+): Promise<Message.RichMessageMessage | Message.TextMessage | undefined> {
+  let first = firstSentMessage;
+  for (const chunk of chunks) {
+    const sent = await api.sendMessage(
+      chatId,
+      chunk,
+      first === undefined ? firstChunkOptions : followUpChunkOptions,
+    );
+    first ??= sent;
+  }
+  return first;
+}
+
+async function deliverReminderToThread(
+  runtime: Pick<
+    BotRuntime,
+    "store" | "options" | "withThreadLock" | "trackTask"
+  >,
+  api: Bot["api"],
+  reminder: StoredReminder,
+): Promise<void> {
+  await runtime.trackTask(
+    runtime.withThreadLock(reminder.threadKey, async () => {
+      const formatted = formatReminderMarkdown(reminder, Date.now());
+      const followUpOptions: Parameters<Bot["api"]["sendMessage"]>[2] =
+        reminder.topicId !== null
+          ? { message_thread_id: reminder.topicId }
+          : undefined;
+      const firstChunkOptions: Parameters<Bot["api"]["sendMessage"]>[2] =
+        reminder.topicId !== null || reminder.replyToMessageId !== null
+          ? {
+              ...(reminder.topicId !== null
+                ? { message_thread_id: reminder.topicId }
+                : {}),
+              ...(reminder.replyToMessageId !== null
+                ? {
+                    reply_parameters: {
+                      message_id: reminder.replyToMessageId,
+                      allow_sending_without_reply: true,
+                    },
+                  }
+                : {}),
+            }
+          : undefined;
+
+      const richChunks = prepareRichMessageChunks(formatted);
+      let firstSentMessage:
+        Message.RichMessageMessage | Message.TextMessage | undefined;
+
+      if (richChunks.length === 0) {
+        const plainChunks = splitPlainTextMessage(formatted);
+        if (plainChunks.length === 0) {
+          return;
+        }
+        firstSentMessage = await sendReminderPlainChunks(
+          api,
+          reminder.chatId,
+          plainChunks,
+          firstChunkOptions,
+          followUpOptions,
+          firstSentMessage,
+        );
+      } else {
+        for (const [index, chunk] of richChunks.entries()) {
+          try {
+            const sent = await api.sendRichMessage(
+              reminder.chatId,
+              { markdown: chunk },
+              firstSentMessage === undefined
+                ? firstChunkOptions
+                : followUpOptions,
+            );
+            firstSentMessage ??= sent;
+          } catch (error) {
+            if (!isRichMessageRejectionError(error)) {
+              throw error;
+            }
+            if (runtime.options.logger) {
+              runtime.options.logger.warn("reminder_rich_message_fallback", {
+                threadKey: reminder.threadKey,
+                reminderId: reminder.id,
+                chunkIndex: index,
+                errorCode: error.error_code,
+                description: error.description,
+              });
+            } else {
+              console.warn(
+                "Reminder rich message rejected, falling back to plain text:",
+                {
+                  threadKey: reminder.threadKey,
+                  reminderId: reminder.id,
+                  chunkIndex: index,
+                  errorCode: error.error_code,
+                  description: error.description,
+                },
+              );
+            }
+            const fallbackChunks = splitPlainTextMessage(chunk);
+            firstSentMessage = await sendReminderPlainChunks(
+              api,
+              reminder.chatId,
+              fallbackChunks.length > 0
+                ? fallbackChunks
+                : splitPlainTextMessage(formatted),
+              firstChunkOptions,
+              followUpOptions,
+              firstSentMessage,
+            );
+          }
+        }
+      }
+
+      runtime.store.appendEvent({
+        threadKey: reminder.threadKey,
+        kind: "assistant",
+        role: "assistant",
+        content: formatted,
+        telegramMessageId:
+          typeof firstSentMessage?.message_id === "number"
+            ? firstSentMessage.message_id
+            : undefined,
+        replyToMessageId: reminder.replyToMessageId ?? undefined,
+      });
+    }),
+  );
+}
+
 async function generateAndSendReply(
   runtime: Pick<BotRuntime, "agent" | "store" | "downloader" | "options">,
   params: {
     ctx: Context;
     threadKey: string;
     replyTargetMessageId: number;
+    senderId?: number | undefined;
+    senderName?: string | undefined;
     pinnedTelegramMessageId?: number | undefined;
     deferredReply?: PendingDeferredReply | undefined;
     karmaTone?: KarmaToneGuidance | undefined;
@@ -826,6 +996,8 @@ async function generateAndSendReply(
     ctx,
     threadKey,
     replyTargetMessageId,
+    senderId,
+    senderName,
     pinnedTelegramMessageId,
     deferredReply,
     karmaTone,
@@ -906,6 +1078,18 @@ async function generateAndSendReply(
       },
     );
     const messages = applyKarmaToneGuidance(resolvedMessages, karmaTone);
+    const { chatId, topicId } = parseThreadKey(threadKey);
+    const ownerId = runtime.options.ownerId ?? runtime.options.admin?.ownerId;
+    const toolContext: ToolExecutionContext = {
+      threadKey,
+      chatId,
+      topicId,
+      messageId: replyTargetMessageId,
+      ...(senderId !== undefined ? { senderId } : {}),
+      ...(senderName !== undefined ? { senderName } : {}),
+      isOwner:
+        ownerId !== undefined && senderId !== undefined && senderId === ownerId,
+    };
 
     try {
       answer = await runtime.agent.reply({
@@ -913,6 +1097,7 @@ async function generateAndSendReply(
         cacheKey: `tg:${threadKey}:e${snapshot.epoch}`,
         messages,
         botUsername: ctx.me.username,
+        toolContext,
       });
     } catch (error) {
       replyFailed = true;
@@ -1219,6 +1404,8 @@ async function flushMediaGroup(
         ctx: triggerTarget.item.ctx,
         threadKey,
         replyTargetMessageId: triggerTarget.item.message.message_id,
+        senderId: resolveVerifiedSenderUserId(triggerTarget.item.message),
+        senderName: triggerTarget.item.senderName,
         pinnedTelegramMessageId: triggerTarget.item.replyToMessageId,
         deferredReply: triggerTarget.deferredReply
           ? {
@@ -1431,6 +1618,8 @@ async function handleIncomingMessage(
         ctx,
         threadKey,
         replyTargetMessageId: message.message_id,
+        senderId,
+        senderName,
         pinnedTelegramMessageId: replyToMessageId,
         deferredReply: ref.deferredReply
           ? { eventSeq: seq, ...ref.deferredReply }
@@ -1505,7 +1694,7 @@ export function createBot(
   store: ChatThreadStore,
   config?: BotConfig<Context>,
   options: CreateBotOptions = {},
-): Bot {
+): VesperBot {
   // Route grammY through Bun's native fetch so HTTP_PROXY / HTTPS_PROXY /
   // NO_PROXY apply to Telegram Bot API requests (grammY's Node shim defaults
   // to node-fetch, which ignores proxy environment variables).
@@ -1632,5 +1821,9 @@ export function createBot(
     return run;
   };
 
-  return bot;
+  const vesperBot = bot as VesperBot;
+  vesperBot.deliverReminder = (reminder: StoredReminder): Promise<void> =>
+    deliverReminderToThread(runtime, bot.api, reminder);
+
+  return vesperBot;
 }

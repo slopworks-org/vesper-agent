@@ -37,6 +37,14 @@ const DEFAULT_KARMA_FIRST_BLOCK_DAYS = 7;
 const DEFAULT_KARMA_SECOND_BLOCK_DAYS = 30;
 const DEFAULT_KARMA_PROBATION_SCORE = 40;
 const DEFAULT_KARMA_CONFIDENCE_THRESHOLD = 75;
+const DEFAULT_TOOLS_MAX_STEPS = 5;
+const DEFAULT_TOOLS_TIMEOUT_MS = 15_000;
+const DEFAULT_TOOLS_MAX_OUTPUT_CHARS = 8_000;
+const DEFAULT_TOOL_WEB_SEARCH_MAX_RESULTS = 5;
+const DEFAULT_TOOL_REMINDERS_MAX_PER_CHAT = 10;
+const MAX_DOMAIN_LIST_ITEMS = 100;
+const MAX_DOMAIN_LENGTH = 253;
+const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
 export interface RuntimeSettings {
   // AI & Model
@@ -90,6 +98,19 @@ export interface RuntimeSettings {
   karmaSecondBlockDays: number;
   karmaProbationScore: number;
   karmaConfidenceThreshold: number;
+
+  // Agentic Tools & Capabilities
+  toolsEnabled: boolean;
+  toolsMaxSteps: number;
+  toolsTimeoutMs: number;
+  toolsMaxOutputChars: number;
+  toolWebSearchEnabled: boolean;
+  toolWebSearchMaxResults: number;
+  toolUrlFetchEnabled: boolean;
+  toolUrlFetchAllowedDomains: string[];
+  toolUrlFetchBlockedDomains: string[];
+  toolRemindersEnabled: boolean;
+  toolRemindersMaxPerChat: number;
 }
 
 export type RuntimeSettingKey = keyof RuntimeSettings;
@@ -101,6 +122,7 @@ export interface RuntimeSettingsDefaultsInput {
   compactionProvider?: string | null | undefined;
   maxContextChars?: number | undefined;
   karmaModel?: string | undefined;
+  toolsEnabled?: boolean | undefined;
 }
 
 export interface RuntimeSettingsSnapshot {
@@ -187,7 +209,62 @@ const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "karmaSecondBlockDays",
   "karmaProbationScore",
   "karmaConfidenceThreshold",
+  "toolsEnabled",
+  "toolsMaxSteps",
+  "toolsTimeoutMs",
+  "toolsMaxOutputChars",
+  "toolWebSearchEnabled",
+  "toolWebSearchMaxResults",
+  "toolUrlFetchEnabled",
+  "toolUrlFetchAllowedDomains",
+  "toolUrlFetchBlockedDomains",
+  "toolRemindersEnabled",
+  "toolRemindersMaxPerChat",
 ];
+
+type ToolBooleanSettingKey =
+  | "toolsEnabled"
+  | "toolWebSearchEnabled"
+  | "toolUrlFetchEnabled"
+  | "toolRemindersEnabled";
+
+type ToolIntegerSettingKey =
+  | "toolsMaxSteps"
+  | "toolsTimeoutMs"
+  | "toolsMaxOutputChars"
+  | "toolWebSearchMaxResults"
+  | "toolRemindersMaxPerChat";
+
+const TOOL_INTEGER_SPECS: Record<
+  ToolIntegerSettingKey,
+  { min: number; max: number; label: string }
+> = {
+  toolsMaxSteps: {
+    min: 1,
+    max: 12,
+    label: "Max tool steps",
+  },
+  toolsTimeoutMs: {
+    min: 3_000,
+    max: 60_000,
+    label: "Tool timeout",
+  },
+  toolsMaxOutputChars: {
+    min: 1_000,
+    max: 32_000,
+    label: "Max tool output characters",
+  },
+  toolWebSearchMaxResults: {
+    min: 1,
+    max: 10,
+    label: "Max web search results",
+  },
+  toolRemindersMaxPerChat: {
+    min: 1,
+    max: 100,
+    label: "Max reminders per chat",
+  },
+};
 
 type KarmaIntegerSettingKey =
   | "karmaWarningThreshold"
@@ -332,14 +409,30 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
     karmaSecondBlockDays: DEFAULT_KARMA_SECOND_BLOCK_DAYS,
     karmaProbationScore: DEFAULT_KARMA_PROBATION_SCORE,
     karmaConfidenceThreshold: DEFAULT_KARMA_CONFIDENCE_THRESHOLD,
+    toolsEnabled: input.toolsEnabled ?? true,
+    toolsMaxSteps: DEFAULT_TOOLS_MAX_STEPS,
+    toolsTimeoutMs: DEFAULT_TOOLS_TIMEOUT_MS,
+    toolsMaxOutputChars: DEFAULT_TOOLS_MAX_OUTPUT_CHARS,
+    toolWebSearchEnabled: true,
+    toolWebSearchMaxResults: DEFAULT_TOOL_WEB_SEARCH_MAX_RESULTS,
+    toolUrlFetchEnabled: true,
+    toolUrlFetchAllowedDomains: [],
+    toolUrlFetchBlockedDomains: [],
+    toolRemindersEnabled: true,
+    toolRemindersMaxPerChat: DEFAULT_TOOL_REMINDERS_MAX_PER_CHAT,
   };
 }
+
+export const DEFAULT_RUNTIME_SETTINGS: Readonly<RuntimeSettings> =
+  buildDefaults({});
 
 function cloneSettings(settings: RuntimeSettings): RuntimeSettings {
   return {
     ...settings,
     allowedChatIds: [...settings.allowedChatIds],
     allowedUserIds: [...settings.allowedUserIds],
+    toolUrlFetchAllowedDomains: [...settings.toolUrlFetchAllowedDomains],
+    toolUrlFetchBlockedDomains: [...settings.toolUrlFetchBlockedDomains],
   };
 }
 
@@ -426,6 +519,73 @@ function validateTelegramIdList(
     }
   }
   return { values: unique };
+}
+
+function isValidDomainHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > MAX_DOMAIN_LENGTH) {
+    return false;
+  }
+  const labels = hostname.split(".");
+  if (labels.length < 2) {
+    return false;
+  }
+  for (const label of labels) {
+    if (!DOMAIN_LABEL_PATTERN.test(label)) {
+      return false;
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!tld || !/[a-z]/.test(tld)) {
+    return false;
+  }
+  return true;
+}
+
+function validateDomainList(
+  rawValue: unknown,
+  label: string,
+): { values?: string[]; error?: string } {
+  if (!Array.isArray(rawValue)) {
+    return { error: `${label} must be a list of domain hostnames.` };
+  }
+  if (rawValue.length > MAX_DOMAIN_LIST_ITEMS) {
+    return {
+      error: `At most ${MAX_DOMAIN_LIST_ITEMS} domains are supported.`,
+    };
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawValue) {
+    if (typeof item !== "string") {
+      return {
+        error: `${label} entries must be domain hostnames like example.com.`,
+      };
+    }
+    const normalized = item.trim().toLowerCase();
+    if (!isValidDomainHostname(normalized)) {
+      return {
+        error: `Invalid domain "${item}": expected a hostname like example.com or sub.example.com.`,
+      };
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(normalized);
+    }
+  }
+  return { values: unique };
+}
+
+export function normalizeDomainList(
+  value: unknown,
+  fieldName: string,
+): string[] {
+  const result = validateDomainList(value, fieldName);
+  if (result.error !== undefined) {
+    throw new SettingsValidationError(result.error, {
+      [fieldName]: result.error,
+    });
+  }
+  return result.values ?? [];
 }
 
 function validateRuntimeSettingsPatch(
@@ -879,6 +1039,60 @@ function validateRuntimeSettingsPatch(
           fieldErrors[typedKey] = error;
         } else {
           next[typedKey] = rawValue as number;
+        }
+        break;
+      }
+
+      case "toolsEnabled":
+      case "toolWebSearchEnabled":
+      case "toolUrlFetchEnabled":
+      case "toolRemindersEnabled": {
+        const typedKey = key as ToolBooleanSettingKey;
+        if (typeof rawValue !== "boolean") {
+          fieldErrors[typedKey] = "Must be true or false.";
+        } else {
+          next[typedKey] = rawValue;
+        }
+        break;
+      }
+
+      case "toolsMaxSteps":
+      case "toolsTimeoutMs":
+      case "toolsMaxOutputChars":
+      case "toolWebSearchMaxResults":
+      case "toolRemindersMaxPerChat": {
+        const typedKey = key as ToolIntegerSettingKey;
+        const spec = TOOL_INTEGER_SPECS[typedKey];
+        const error = validateIntegerRange(
+          rawValue,
+          spec.min,
+          spec.max,
+          spec.label,
+        );
+        if (error) {
+          fieldErrors[typedKey] = error;
+        } else {
+          next[typedKey] = rawValue as number;
+        }
+        break;
+      }
+
+      case "toolUrlFetchAllowedDomains": {
+        const result = validateDomainList(rawValue, "Allowed domains");
+        if (result.error) {
+          fieldErrors.toolUrlFetchAllowedDomains = result.error;
+        } else if (result.values) {
+          next.toolUrlFetchAllowedDomains = result.values;
+        }
+        break;
+      }
+
+      case "toolUrlFetchBlockedDomains": {
+        const result = validateDomainList(rawValue, "Blocked domains");
+        if (result.error) {
+          fieldErrors.toolUrlFetchBlockedDomains = result.error;
+        } else if (result.values) {
+          next.toolUrlFetchBlockedDomains = result.values;
         }
         break;
       }

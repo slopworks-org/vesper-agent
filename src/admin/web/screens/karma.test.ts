@@ -320,6 +320,17 @@ function makeDefaultSettings(
     karmaSecondBlockDays: 30,
     karmaProbationScore: 40,
     karmaConfidenceThreshold: 75,
+    toolsEnabled: true,
+    toolsMaxSteps: 5,
+    toolsTimeoutMs: 15_000,
+    toolsMaxOutputChars: 8_000,
+    toolWebSearchEnabled: true,
+    toolWebSearchMaxResults: 5,
+    toolUrlFetchEnabled: true,
+    toolUrlFetchAllowedDomains: [],
+    toolUrlFetchBlockedDomains: [],
+    toolRemindersEnabled: true,
+    toolRemindersMaxPerChat: 10,
     ...overrides,
   };
 }
@@ -439,6 +450,25 @@ function createHarness(options?: {
       karmaUserDetailLoading: null,
       karmaUserDetailError: null,
       karmaUserBusy: false,
+      toolsSummary: {
+        enabled: true,
+        activeBuiltinCount: 3,
+        mcpServerCount: 0,
+        activeMcpServerCount: 0,
+        activeMcpToolCount: 0,
+        mcpErrorCount: 0,
+        pendingReminderCount: 0,
+      },
+      mcpServers: null,
+      mcpServersLoaded: false,
+      mcpServersLoading: false,
+      mcpServersError: null,
+      reminders: null,
+      remindersLoading: false,
+      remindersError: null,
+      mcpBusy: false,
+      mcpTestingId: null,
+      reminderBusyId: null,
       ...options?.dataOverrides,
     },
     errors: options?.errors ?? {},
@@ -484,6 +514,13 @@ function createHarness(options?: {
       resetCalls.push(userId);
       return true;
     },
+    loadMcpServers: async () => {},
+    createMcpServer: async () => ({ ok: false, error: "not mocked" }),
+    updateMcpServer: async () => ({ ok: false, error: "not mocked" }),
+    deleteMcpServer: async () => false,
+    testMcpServer: async () => null,
+    loadReminders: async () => {},
+    cancelReminder: async () => false,
   };
 
   root = renderFn();

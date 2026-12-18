@@ -2,6 +2,8 @@ import { createHmac } from "node:crypto";
 import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "../karma-store.ts";
+import { McpServerStore } from "../mcp-store.ts";
+import { ReminderStore } from "../reminder-store.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
 import {
@@ -354,6 +356,8 @@ export interface DemoAdminServerHandle {
   store: ChatThreadStore;
   settingsStore: RuntimeSettingsStore;
   karmaStore: KarmaStore;
+  mcpStore: McpServerStore;
+  reminderStore: ReminderStore;
   stop: () => Promise<void>;
 }
 
@@ -522,6 +526,8 @@ function seedDemoData(
   store: ChatThreadStore,
   settingsStore: RuntimeSettingsStore,
   karmaStore: KarmaStore,
+  mcpStore: McpServerStore,
+  reminderStore: ReminderStore,
   now = Date.now(),
 ): void {
   settingsStore.update({
@@ -892,6 +898,66 @@ function seedDemoData(
     policy,
     now - 4 * DAY_MS,
   );
+
+  // Seed realistic MCP servers
+  const githubDocs = mcpStore.create({
+    name: "GitHub Docs",
+    url: "https://mcp.github.example/v1",
+    authHeaderName: "Authorization",
+    authHeaderValue: "Bearer ghp_demoSecretToken9876543210abcd",
+    enabled: true,
+    timeoutMs: 15_000,
+    toolAccessMode: "allowlist",
+    toolList: ["search_docs", "get_release_notes"],
+  });
+  mcpStore.recordDiscoveryResult(githubDocs.id, {
+    ok: true,
+    tools: [
+      {
+        name: "search_docs",
+        description: "Search GitHub documentation and API guides.",
+      },
+      {
+        name: "get_release_notes",
+        description: "Fetch recent release notes for a repository.",
+      },
+      {
+        name: "list_issues",
+        description: "List open issues in a repository.",
+      },
+    ],
+  });
+
+  const linearWorkspace = mcpStore.create({
+    name: "Linear Workspace",
+    url: "https://mcp.linear.example/mcp",
+    enabled: true,
+    timeoutMs: 10_000,
+    toolAccessMode: "all",
+  });
+  mcpStore.recordDiscoveryResult(linearWorkspace.id, {
+    ok: false,
+    error: "Connection timed out after 10000ms",
+  });
+
+  // Seed realistic pending reminders
+  reminderStore.create({
+    threadKey: engKey,
+    chatId: -1002145980112,
+    createdByUserId: demoUserIds.Maya,
+    createdByName: "Maya",
+    message: "Check Q3 deploy metrics with @alex",
+    dueAt: now + 2 * HOUR_MS,
+  });
+  reminderStore.create({
+    threadKey: designKey,
+    chatId: -1002145980205,
+    topicId: 17,
+    createdByUserId: demoUserIds.Noah,
+    createdByName: "Noah",
+    message: "Follow up on design review notes",
+    dueAt: now + 26 * HOUR_MS,
+  });
 }
 
 export async function startDemoAdminServer(options?: {
@@ -918,9 +984,11 @@ export async function startDemoAdminServer(options?: {
     maxContextChars: 120_000,
   });
   const karmaStore = new KarmaStore(store.getDatabase());
+  const mcpStore = new McpServerStore(store.getDatabase());
+  const reminderStore = new ReminderStore(store.getDatabase());
 
   if (!options?.empty) {
-    seedDemoData(store, settingsStore, karmaStore);
+    seedDemoData(store, settingsStore, karmaStore, mcpStore, reminderStore);
   }
 
   const botInfo: AdminBotInfo = {
@@ -956,6 +1024,42 @@ export async function startDemoAdminServer(options?: {
     store,
     settingsStore,
     karmaStore,
+    mcpStore,
+    reminderStore,
+    testMcpServer: async (serverId) => {
+      const existing = mcpStore.getById(serverId);
+      if (!existing) {
+        return null;
+      }
+      const tools =
+        existing.cachedTools.length > 0
+          ? existing.cachedTools
+          : existing.name.toLowerCase().includes("linear")
+            ? [
+                {
+                  name: "search_issues",
+                  description: "Search Linear issues by query or team.",
+                },
+                {
+                  name: "get_issue",
+                  description: "Fetch full details for a Linear issue by key.",
+                },
+              ]
+            : [
+                {
+                  name: "search_records",
+                  description: `Search resources on ${existing.name}.`,
+                },
+                {
+                  name: "get_status",
+                  description: `Check service status for ${existing.name}.`,
+                },
+              ];
+      return mcpStore.recordDiscoveryResult(serverId, {
+        ok: true,
+        tools,
+      });
+    },
     decisionModelCatalog,
     agent: demoAgent,
     withThreadLock: createThreadLockRunner(),
@@ -976,6 +1080,8 @@ export async function startDemoAdminServer(options?: {
     store,
     settingsStore,
     karmaStore,
+    mcpStore,
+    reminderStore,
     async stop() {
       await server.stop();
       store.close();

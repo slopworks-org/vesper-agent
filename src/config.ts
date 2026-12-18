@@ -1,3 +1,4 @@
+import { DEFAULT_RUNTIME_SETTINGS } from "./admin/settings-store.ts";
 import { DEFAULT_MODEL } from "./agent.ts";
 import { type LogFormat, resolveLogFormat } from "./log.ts";
 import {
@@ -27,6 +28,7 @@ export interface Config {
   openRouterCompactionProvider?: string | undefined;
   databasePath: string;
   maxContextChars: number;
+  toolsEnabled: boolean;
   logFormat: LogFormat;
   http: HttpConfig;
   admin?: AdminConfig | undefined;
@@ -68,6 +70,27 @@ function readOptionalPositiveIntEnv(
     return defaultValue;
   }
   return parsePositiveSafeInt(raw, name);
+}
+
+function readOptionalBooleanEnv(
+  env: Record<string, string | undefined>,
+  name: string,
+  defaultValue: boolean,
+): boolean {
+  const raw = env[name]?.trim();
+  if (!raw) {
+    return defaultValue;
+  }
+  const normalized = raw.toLowerCase();
+  if (normalized === "true" || normalized === "1") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0") {
+    return false;
+  }
+  throw new Error(
+    `Invalid ${name}: expected "true", "false", "1", or "0", got "${raw}".`,
+  );
 }
 
 function parseAdminWebAppUrl(raw: string): string {
@@ -167,6 +190,11 @@ export function loadConfig(
     "MAX_CONTEXT_CHARS",
     DEFAULT_MAX_CONTEXT_CHARS,
   );
+  const toolsEnabled = readOptionalBooleanEnv(
+    env,
+    "TOOLS_ENABLED",
+    DEFAULT_RUNTIME_SETTINGS.toolsEnabled,
+  );
   const logFormat = resolveLogFormat(env);
   const http = loadHttpConfig(env);
   const admin = loadAdminConfig(env, http);
@@ -178,6 +206,7 @@ export function loadConfig(
     openRouterCompactionModel,
     databasePath,
     maxContextChars,
+    toolsEnabled,
     logFormat,
     http,
   };

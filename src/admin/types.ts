@@ -51,6 +51,91 @@ export interface AdminStateResponse {
   threads: AdminThreadSummary[];
   knownUsers: KnownUserSummary[];
   karmaSummary: KarmaSummary;
+  toolsSummary?: AdminToolsSummary | undefined;
+}
+
+export type AdminMcpToolAccessMode = "all" | "allowlist" | "blocklist";
+
+type AdminMcpServerStatus = "unknown" | "ok" | "error";
+
+interface AdminMcpDiscoveredTool {
+  name: string;
+  description?: string | undefined;
+}
+
+export interface AdminMcpServer {
+  id: string;
+  name: string;
+  url: string;
+  authHeaderName: string | null;
+  hasAuthHeader: boolean;
+  authHeaderMasked: string | null;
+  enabled: boolean;
+  timeoutMs: number;
+  toolAccessMode: AdminMcpToolAccessMode;
+  toolList: string[];
+  discoveredTools: AdminMcpDiscoveredTool[];
+  activeToolCount: number;
+  lastStatus: AdminMcpServerStatus;
+  lastError: string | null;
+  lastCheckedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AdminMcpServerCreateInput {
+  name: string;
+  url: string;
+  authHeaderName?: string | null | undefined;
+  authHeaderValue?: string | null | undefined;
+  enabled?: boolean | undefined;
+  timeoutMs?: number | undefined;
+  toolAccessMode?: AdminMcpToolAccessMode | undefined;
+  toolList?: string[] | undefined;
+}
+
+export interface AdminMcpServerUpdateInput {
+  name?: string | undefined;
+  url?: string | undefined;
+  authHeaderName?: string | null | undefined;
+  authHeaderValue?: string | null | undefined;
+  enabled?: boolean | undefined;
+  timeoutMs?: number | undefined;
+  toolAccessMode?: AdminMcpToolAccessMode | undefined;
+  toolList?: string[] | undefined;
+}
+
+export interface AdminReminder {
+  id: number;
+  threadKey: string;
+  chatId: number;
+  topicId: number | null;
+  createdByName: string | null;
+  message: string;
+  dueAt: number;
+  createdAt: number;
+}
+
+export interface AdminToolsSummary {
+  enabled: boolean;
+  activeBuiltinCount: number;
+  mcpServerCount: number;
+  activeMcpServerCount: number;
+  activeMcpToolCount: number;
+  mcpErrorCount: number;
+  pendingReminderCount: number;
+}
+
+export interface AdminMcpServersResponse {
+  servers: AdminMcpServer[];
+}
+
+export interface AdminMcpServerResponse {
+  server: AdminMcpServer;
+}
+
+export interface AdminRemindersResponse {
+  reminders: AdminReminder[];
 }
 
 export interface AdminKarmaListResponse {

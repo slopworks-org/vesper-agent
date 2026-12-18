@@ -8,7 +8,18 @@ import { type ThreadLockRunner, toKarmaPolicy } from "../bot.ts";
 import { compactThreadIfNeeded } from "../compaction.ts";
 import { KarmaStore } from "../karma-store.ts";
 import { type Logger, serializeError } from "../log.ts";
+import {
+  type CreateMcpServerInput,
+  McpServerStore,
+  type McpToolAccessMode,
+  McpValidationError,
+  maskSecret,
+  type StoredMcpServer,
+  type UpdateMcpServerInput,
+} from "../mcp-store.ts";
+import { ReminderStore, type StoredReminder } from "../reminder-store.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
+import { discoverMcpTools, isMcpToolAllowed } from "../tools/mcp-client.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
 import {
   createOpenRouterEndpointsCatalog,
@@ -22,6 +33,7 @@ import {
   type OpenRouterModelsLoader,
 } from "./openrouter-models.ts";
 import {
+  type RuntimeSettings,
   type RuntimeSettingsStore,
   SettingsValidationError,
 } from "./settings-store.ts";
@@ -32,9 +44,14 @@ import type {
   AdminErrorResponse,
   AdminKarmaListResponse,
   AdminKarmaUserDetailResponse,
+  AdminMcpServer,
+  AdminMcpServerResponse,
+  AdminMcpServersResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
+  AdminReminder,
+  AdminRemindersResponse,
   AdminSettingsResponse,
   AdminStateResponse,
   AdminStatus,
@@ -42,6 +59,7 @@ import type {
   AdminThreadDetailResponse,
   AdminThreadsResponse,
   AdminThreadSummary,
+  AdminToolsSummary,
 } from "./types.ts";
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -76,6 +94,10 @@ export interface AdminServerOptions {
   store: ChatThreadStore;
   settingsStore: RuntimeSettingsStore;
   karmaStore?: KarmaStore | undefined;
+  mcpStore?: McpServerStore | undefined;
+  reminderStore?: ReminderStore | undefined;
+  testMcpServer?:
+    ((serverId: string) => Promise<StoredMcpServer | null>) | undefined;
   decisionModelCatalog?: OpenRouterModelCatalog | undefined;
   agent: Agent;
   withThreadLock: ThreadLockRunner;
@@ -265,6 +287,192 @@ function parsePositiveUserIdParam(raw: string): number | null {
   }
 }
 
+function decodeMcpServerIdParam(raw: string): string | null {
+  try {
+    const decoded = decodeURIComponent(raw).trim();
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function toAdminMcpServer(server: StoredMcpServer): AdminMcpServer {
+  let activeToolCount = 0;
+  for (const tool of server.cachedTools) {
+    if (isMcpToolAllowed(tool.name, server.toolAccessMode, server.toolList)) {
+      activeToolCount += 1;
+    }
+  }
+  return {
+    id: server.id,
+    name: server.name,
+    url: server.url,
+    authHeaderName: server.authHeaderName,
+    hasAuthHeader: Boolean(server.authHeaderValue),
+    authHeaderMasked: maskSecret(server.authHeaderValue),
+    enabled: server.enabled,
+    timeoutMs: server.timeoutMs,
+    toolAccessMode: server.toolAccessMode,
+    toolList: [...server.toolList],
+    discoveredTools: server.cachedTools.map((tool) =>
+      tool.description !== undefined
+        ? { name: tool.name, description: tool.description }
+        : { name: tool.name },
+    ),
+    activeToolCount,
+    lastStatus: server.lastStatus,
+    lastError: server.lastError,
+    lastCheckedAt: server.lastCheckedAt,
+    createdAt: server.createdAt,
+    updatedAt: server.updatedAt,
+  };
+}
+
+function toAdminReminder(reminder: StoredReminder): AdminReminder {
+  return {
+    id: reminder.id,
+    threadKey: reminder.threadKey,
+    chatId: reminder.chatId,
+    topicId: reminder.topicId,
+    createdByName: reminder.createdByName,
+    message: reminder.message,
+    dueAt: reminder.dueAt,
+    createdAt: reminder.createdAt,
+  };
+}
+
+function mapMcpValidationFieldErrors(
+  error: McpValidationError,
+): Record<string, string> {
+  const msg = error.message;
+  if (/authHeaderName/i.test(msg)) {
+    return { authHeaderName: msg };
+  }
+  if (/authHeaderValue/i.test(msg)) {
+    return { authHeaderValue: msg };
+  }
+  if (/timeoutMs/i.test(msg)) {
+    return { timeoutMs: msg };
+  }
+  if (/toolAccessMode/i.test(msg)) {
+    return { toolAccessMode: msg };
+  }
+  if (/toolList/i.test(msg)) {
+    return { toolList: msg };
+  }
+  if (/\burl\b/i.test(msg)) {
+    return { url: msg };
+  }
+  if (/\bname\b/i.test(msg)) {
+    return { name: msg };
+  }
+  return { _root: msg };
+}
+
+function parseMcpServerBody(
+  body: unknown,
+  mode: "create",
+): { value?: CreateMcpServerInput; fieldErrors?: Record<string, string> };
+function parseMcpServerBody(
+  body: unknown,
+  mode: "update",
+): { value?: UpdateMcpServerInput; fieldErrors?: Record<string, string> };
+function parseMcpServerBody(
+  body: unknown,
+  mode: "create" | "update",
+): {
+  value?: CreateMcpServerInput | UpdateMcpServerInput;
+  fieldErrors?: Record<string, string>;
+} {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return {
+      fieldErrors: { _root: "Request body must be a JSON object." },
+    };
+  }
+  const record = body as Record<string, unknown>;
+  const fieldErrors: Record<string, string> = {};
+  const result: UpdateMcpServerInput = {};
+
+  if (mode === "create" || Object.hasOwn(record, "name")) {
+    if (typeof record.name !== "string") {
+      fieldErrors.name = "Server name must be a string.";
+    } else {
+      result.name = record.name;
+    }
+  }
+
+  if (mode === "create" || Object.hasOwn(record, "url")) {
+    if (typeof record.url !== "string") {
+      fieldErrors.url = "MCP server URL must be a string.";
+    } else {
+      result.url = record.url;
+    }
+  }
+
+  if (Object.hasOwn(record, "authHeaderName")) {
+    const raw = record.authHeaderName;
+    if (raw !== null && raw !== undefined && typeof raw !== "string") {
+      fieldErrors.authHeaderName = "authHeaderName must be a string or null.";
+    } else {
+      result.authHeaderName = raw as string | null | undefined;
+    }
+  }
+
+  if (Object.hasOwn(record, "authHeaderValue")) {
+    const raw = record.authHeaderValue;
+    if (raw !== null && raw !== undefined && typeof raw !== "string") {
+      fieldErrors.authHeaderValue = "authHeaderValue must be a string or null.";
+    } else {
+      result.authHeaderValue = raw as string | null | undefined;
+    }
+  }
+
+  if (Object.hasOwn(record, "enabled")) {
+    if (typeof record.enabled !== "boolean") {
+      fieldErrors.enabled = "enabled must be true or false.";
+    } else {
+      result.enabled = record.enabled;
+    }
+  }
+
+  if (Object.hasOwn(record, "timeoutMs")) {
+    if (
+      typeof record.timeoutMs !== "number" ||
+      !Number.isFinite(record.timeoutMs)
+    ) {
+      fieldErrors.timeoutMs = "timeoutMs must be a whole number.";
+    } else {
+      result.timeoutMs = record.timeoutMs;
+    }
+  }
+
+  if (Object.hasOwn(record, "toolAccessMode")) {
+    if (typeof record.toolAccessMode !== "string") {
+      fieldErrors.toolAccessMode =
+        'toolAccessMode must be "all", "allowlist", or "blocklist".';
+    } else {
+      result.toolAccessMode = record.toolAccessMode as McpToolAccessMode;
+    }
+  }
+
+  if (Object.hasOwn(record, "toolList")) {
+    if (
+      !Array.isArray(record.toolList) ||
+      !record.toolList.every((item) => typeof item === "string")
+    ) {
+      fieldErrors.toolList = "toolList must be an array of tool names.";
+    } else {
+      result.toolList = record.toolList as string[];
+    }
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    return { fieldErrors };
+  }
+
+  return { value: result };
+}
+
 export async function createAdminServer(
   options: AdminServerOptions,
 ): Promise<AdminServerHandle> {
@@ -332,6 +540,42 @@ export async function createAdminServer(
     };
   };
 
+  const buildToolsSummary = (settings: RuntimeSettings): AdminToolsSummary => {
+    const activeBuiltinCount =
+      (settings.toolWebSearchEnabled ? 1 : 0) +
+      (settings.toolUrlFetchEnabled ? 1 : 0) +
+      (settings.toolRemindersEnabled ? 1 : 0);
+    const servers = options.mcpStore?.list() ?? [];
+    let activeMcpServerCount = 0;
+    let activeMcpToolCount = 0;
+    let mcpErrorCount = 0;
+    for (const server of servers) {
+      if (server.enabled) {
+        activeMcpServerCount += 1;
+        if (server.lastStatus === "error") {
+          mcpErrorCount += 1;
+        }
+        for (const tool of server.cachedTools) {
+          if (
+            isMcpToolAllowed(tool.name, server.toolAccessMode, server.toolList)
+          ) {
+            activeMcpToolCount += 1;
+          }
+        }
+      }
+    }
+    const pendingReminderCount = options.reminderStore?.countPendingAll() ?? 0;
+    return {
+      enabled: settings.toolsEnabled,
+      activeBuiltinCount,
+      mcpServerCount: servers.length,
+      activeMcpServerCount,
+      activeMcpToolCount,
+      mcpErrorCount,
+      pendingReminderCount,
+    };
+  };
+
   const handleApiRequest = async (
     request: Request,
     pathname: string,
@@ -379,6 +623,7 @@ export async function createAdminServer(
           toKarmaPolicy(snapshot.settings),
           options.nowMs?.(),
         ),
+        toolsSummary: buildToolsSummary(snapshot.settings),
       };
       return jsonResponse(payload);
     }
@@ -836,6 +1081,174 @@ export async function createAdminServer(
         };
         return jsonResponse(payload);
       }
+    }
+
+    if (pathname === "/api/mcp/servers") {
+      if (method === "GET") {
+        const servers = (options.mcpStore?.list() ?? []).map(toAdminMcpServer);
+        const payload: AdminMcpServersResponse = { servers };
+        return jsonResponse(payload);
+      }
+
+      if (method === "POST") {
+        if (!options.mcpStore) {
+          return errorResponse(503, "MCP server store is not configured.");
+        }
+        try {
+          const body = await readJsonBody(request);
+          const parsed = parseMcpServerBody(body, "create");
+          if (parsed.fieldErrors || !parsed.value) {
+            return errorResponse(400, "Invalid MCP server configuration.", {
+              code: "validation_error",
+              fieldErrors: parsed.fieldErrors,
+            });
+          }
+          const created = options.mcpStore.create(parsed.value);
+          const payload: AdminMcpServerResponse = {
+            server: toAdminMcpServer(created),
+          };
+          return jsonResponse(payload, 201);
+        } catch (error) {
+          if (error instanceof HttpBodyError) {
+            return errorResponse(error.status, error.message);
+          }
+          if (error instanceof McpValidationError) {
+            return errorResponse(400, error.message, {
+              code: "validation_error",
+              fieldErrors: mapMcpValidationFieldErrors(error),
+            });
+          }
+          throw error;
+        }
+      }
+    }
+
+    const mcpServerMatch = /^\/api\/mcp\/servers\/([^/]+?)(?:\/(test))?$/.exec(
+      pathname,
+    );
+    if (mcpServerMatch) {
+      const serverId = decodeMcpServerIdParam(mcpServerMatch[1]!);
+      if (!serverId) {
+        return errorResponse(400, "Invalid MCP server ID.");
+      }
+      const action = mcpServerMatch[2];
+
+      if (!action && method === "PATCH") {
+        if (!options.mcpStore) {
+          return errorResponse(503, "MCP server store is not configured.");
+        }
+        try {
+          const body = await readJsonBody(request);
+          const parsed = parseMcpServerBody(body, "update");
+          if (parsed.fieldErrors || !parsed.value) {
+            return errorResponse(400, "Invalid MCP server configuration.", {
+              code: "validation_error",
+              fieldErrors: parsed.fieldErrors,
+            });
+          }
+          const updated = options.mcpStore.update(serverId, parsed.value);
+          if (!updated) {
+            return errorResponse(404, "MCP server not found.");
+          }
+          const payload: AdminMcpServerResponse = {
+            server: toAdminMcpServer(updated),
+          };
+          return jsonResponse(payload);
+        } catch (error) {
+          if (error instanceof HttpBodyError) {
+            return errorResponse(error.status, error.message);
+          }
+          if (error instanceof McpValidationError) {
+            return errorResponse(400, error.message, {
+              code: "validation_error",
+              fieldErrors: mapMcpValidationFieldErrors(error),
+            });
+          }
+          throw error;
+        }
+      }
+
+      if (!action && method === "DELETE") {
+        if (!options.mcpStore) {
+          return errorResponse(503, "MCP server store is not configured.");
+        }
+        const deleted = options.mcpStore.delete(serverId);
+        if (!deleted) {
+          return errorResponse(404, "MCP server not found.");
+        }
+        return jsonResponse({ deleted: true });
+      }
+
+      if (action === "test" && method === "POST") {
+        if (!options.mcpStore) {
+          return errorResponse(503, "MCP server store is not configured.");
+        }
+        if (options.testMcpServer) {
+          const tested = await options.testMcpServer(serverId);
+          if (!tested) {
+            return errorResponse(404, "MCP server not found.");
+          }
+          const payload: AdminMcpServerResponse = {
+            server: toAdminMcpServer(tested),
+          };
+          return jsonResponse(payload);
+        }
+
+        const existing = options.mcpStore.getById(serverId);
+        if (!existing) {
+          return errorResponse(404, "MCP server not found.");
+        }
+
+        let updated: StoredMcpServer | null;
+        try {
+          const tools = await discoverMcpTools(existing);
+          updated = options.mcpStore.recordDiscoveryResult(serverId, {
+            ok: true,
+            tools,
+          });
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          updated = options.mcpStore.recordDiscoveryResult(serverId, {
+            ok: false,
+            error: message,
+          });
+        }
+
+        if (!updated) {
+          return errorResponse(404, "MCP server not found.");
+        }
+        const payload: AdminMcpServerResponse = {
+          server: toAdminMcpServer(updated),
+        };
+        return jsonResponse(payload);
+      }
+    }
+
+    if (method === "GET" && pathname === "/api/reminders") {
+      const reminders = (options.reminderStore?.listPendingAll(100) ?? []).map(
+        toAdminReminder,
+      );
+      const payload: AdminRemindersResponse = { reminders };
+      return jsonResponse(payload);
+    }
+
+    const reminderMatch = /^\/api\/reminders\/([^/]+)$/.exec(pathname);
+    if (reminderMatch && method === "DELETE") {
+      const reminderId = parsePositiveUserIdParam(reminderMatch[1]!);
+      if (reminderId === null) {
+        return errorResponse(400, "Invalid reminder ID.");
+      }
+      if (!options.reminderStore) {
+        return errorResponse(503, "Reminder store is not configured.");
+      }
+      const result = options.reminderStore.cancel(reminderId, {
+        allowAnyUser: true,
+      });
+      if (!result.cancelled) {
+        return errorResponse(404, "Pending reminder not found.");
+      }
+      return jsonResponse({ cancelled: true });
     }
 
     return errorResponse(404, "Endpoint not found.");

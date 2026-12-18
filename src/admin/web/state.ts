@@ -7,11 +7,14 @@ import type {
 import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
+  AdminMcpServer,
   AdminModelEndpointInfo,
   AdminModelInfo,
+  AdminReminder,
   AdminStatus,
   AdminThreadDetail,
   AdminThreadSummary,
+  AdminToolsSummary,
 } from "../types.ts";
 
 export type ProviderTarget = "primary" | "compaction";
@@ -28,6 +31,8 @@ export type Route =
   | { name: "thread-detail"; threadKey: string }
   | { name: "karma" }
   | { name: "karma-user"; userId: number }
+  | { name: "tools" }
+  | { name: "mcp-server"; serverId: string }
   | { name: "diagnostics" };
 
 export interface ModelEndpointsEntry {
@@ -64,6 +69,17 @@ export interface AppData {
   karmaUserDetailLoading: number | null;
   karmaUserDetailError: string | null;
   karmaUserBusy: boolean;
+  toolsSummary: AdminToolsSummary;
+  mcpServers: AdminMcpServer[] | null;
+  mcpServersLoaded: boolean;
+  mcpServersLoading: boolean;
+  mcpServersError: string | null;
+  reminders: AdminReminder[] | null;
+  remindersLoading: boolean;
+  remindersError: string | null;
+  mcpBusy: boolean;
+  mcpTestingId: string | null;
+  reminderBusyId: number | null;
 }
 
 const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
@@ -109,6 +125,17 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "karmaSecondBlockDays",
   "karmaProbationScore",
   "karmaConfidenceThreshold",
+  "toolsEnabled",
+  "toolsMaxSteps",
+  "toolsTimeoutMs",
+  "toolsMaxOutputChars",
+  "toolWebSearchEnabled",
+  "toolWebSearchMaxResults",
+  "toolUrlFetchEnabled",
+  "toolUrlFetchAllowedDomains",
+  "toolUrlFetchBlockedDomains",
+  "toolRemindersEnabled",
+  "toolRemindersMaxPerChat",
 ];
 
 export function cloneRuntimeSettings(
@@ -118,6 +145,8 @@ export function cloneRuntimeSettings(
     ...settings,
     allowedChatIds: [...settings.allowedChatIds],
     allowedUserIds: [...settings.allowedUserIds],
+    toolUrlFetchAllowedDomains: [...settings.toolUrlFetchAllowedDomains],
+    toolUrlFetchBlockedDomains: [...settings.toolUrlFetchBlockedDomains],
   };
 }
 
@@ -197,6 +226,122 @@ const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
   "priority",
   "ultrafast",
 ]);
+
+const MAX_DOMAIN_LIST_ITEMS = 100;
+const MAX_DOMAIN_LENGTH = 253;
+const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidDomainHostname(hostname: string): boolean {
+  if (hostname.length === 0 || hostname.length > MAX_DOMAIN_LENGTH) {
+    return false;
+  }
+  const labels = hostname.split(".");
+  if (labels.length < 2) {
+    return false;
+  }
+  for (const label of labels) {
+    if (!DOMAIN_LABEL_PATTERN.test(label)) {
+      return false;
+    }
+  }
+  const tld = labels[labels.length - 1];
+  if (!tld || !/[a-z]/.test(tld)) {
+    return false;
+  }
+  return true;
+}
+
+function validateDomainList(
+  rawValue: unknown,
+  label: string,
+): string | undefined {
+  if (!Array.isArray(rawValue)) {
+    return `${label} must be a list of domain hostnames.`;
+  }
+  if (rawValue.length > MAX_DOMAIN_LIST_ITEMS) {
+    return `At most ${MAX_DOMAIN_LIST_ITEMS} domains are supported.`;
+  }
+  for (const item of rawValue) {
+    if (typeof item !== "string") {
+      return `${label} entries must be domain hostnames like example.com.`;
+    }
+    const normalized = item.trim().toLowerCase();
+    if (!isValidDomainHostname(normalized)) {
+      return `Invalid domain "${item}": expected a hostname like example.com or sub.example.com.`;
+    }
+  }
+  return undefined;
+}
+
+export function createDefaultToolsSummary(
+  settings: Pick<
+    RuntimeSettings,
+    | "toolsEnabled"
+    | "toolWebSearchEnabled"
+    | "toolUrlFetchEnabled"
+    | "toolRemindersEnabled"
+  >,
+): AdminToolsSummary {
+  const activeBuiltinCount =
+    (settings.toolWebSearchEnabled ? 1 : 0) +
+    (settings.toolUrlFetchEnabled ? 1 : 0) +
+    (settings.toolRemindersEnabled ? 1 : 0);
+  return {
+    enabled: settings.toolsEnabled,
+    activeBuiltinCount,
+    mcpServerCount: 0,
+    activeMcpServerCount: 0,
+    activeMcpToolCount: 0,
+    mcpErrorCount: 0,
+    pendingReminderCount: 0,
+  };
+}
+
+export function computeToolsSummary(
+  draft: RuntimeSettings,
+  base: AdminToolsSummary,
+  mcpServers: readonly AdminMcpServer[] | null,
+  reminders: readonly AdminReminder[] | null,
+): AdminToolsSummary {
+  const activeBuiltinCount =
+    (draft.toolWebSearchEnabled ? 1 : 0) +
+    (draft.toolUrlFetchEnabled ? 1 : 0) +
+    (draft.toolRemindersEnabled ? 1 : 0);
+
+  let mcpServerCount = base.mcpServerCount;
+  let activeMcpServerCount = base.activeMcpServerCount;
+  let activeMcpToolCount = base.activeMcpToolCount;
+  let mcpErrorCount = base.mcpErrorCount;
+
+  if (mcpServers !== null) {
+    mcpServerCount = mcpServers.length;
+    activeMcpServerCount = 0;
+    activeMcpToolCount = 0;
+    mcpErrorCount = 0;
+    for (const server of mcpServers) {
+      if (server.enabled) {
+        activeMcpServerCount += 1;
+        activeMcpToolCount += server.activeToolCount;
+        if (server.lastStatus === "error") {
+          mcpErrorCount += 1;
+        }
+      }
+    }
+  }
+
+  const pendingReminderCount =
+    reminders !== null ? reminders.length : base.pendingReminderCount;
+
+  return {
+    enabled: draft.toolsEnabled,
+    activeBuiltinCount,
+    mcpServerCount,
+    activeMcpServerCount,
+    activeMcpToolCount,
+    mcpErrorCount,
+    pendingReminderCount,
+  };
+}
 
 /**
  * Client-side validation mirroring server rules in `src/admin/settings-store.ts`.
@@ -578,6 +723,76 @@ export function validateDraftSettings(
       "Second block duration must be greater than or equal to first block duration.";
   }
 
+  const toolBooleanKeys = [
+    "toolsEnabled",
+    "toolWebSearchEnabled",
+    "toolUrlFetchEnabled",
+    "toolRemindersEnabled",
+  ] as const;
+  for (const key of toolBooleanKeys) {
+    if (typeof draft[key] !== "boolean") {
+      errors[key] = "Must be true or false.";
+    }
+  }
+
+  const toolIntegerSpecs: ReadonlyArray<{
+    key:
+      | "toolsMaxSteps"
+      | "toolsTimeoutMs"
+      | "toolsMaxOutputChars"
+      | "toolWebSearchMaxResults"
+      | "toolRemindersMaxPerChat";
+    min: number;
+    max: number;
+    label: string;
+  }> = [
+    { key: "toolsMaxSteps", min: 1, max: 12, label: "Max tool steps" },
+    { key: "toolsTimeoutMs", min: 3_000, max: 60_000, label: "Tool timeout" },
+    {
+      key: "toolsMaxOutputChars",
+      min: 1_000,
+      max: 32_000,
+      label: "Max tool output characters",
+    },
+    {
+      key: "toolWebSearchMaxResults",
+      min: 1,
+      max: 10,
+      label: "Max web search results",
+    },
+    {
+      key: "toolRemindersMaxPerChat",
+      min: 1,
+      max: 100,
+      label: "Max reminders per chat",
+    },
+  ];
+  for (const spec of toolIntegerSpecs) {
+    const val = draft[spec.key];
+    if (!Number.isInteger(val)) {
+      errors[spec.key] = `${spec.label} must be a whole number.`;
+    } else if (val < spec.min || val > spec.max) {
+      errors[spec.key] =
+        `${spec.label} must be between ${spec.min.toLocaleString("en-US")} and ${spec.max.toLocaleString("en-US")}.`;
+    }
+  }
+
+  const allowedDomainsError = validateDomainList(
+    draft.toolUrlFetchAllowedDomains,
+    "Allowed domains",
+  );
+  if (allowedDomainsError) {
+    errors.toolUrlFetchAllowedDomains = allowedDomainsError;
+  }
+
+  const blockedDomainsError = validateDomainList(
+    draft.toolUrlFetchBlockedDomains,
+    "Blocked domains",
+  );
+  if (blockedDomainsError) {
+    errors.toolUrlFetchBlockedDomains = blockedDomainsError;
+  }
+
   return errors;
 }
 
@@ -637,6 +852,33 @@ export function formatRelativeTime(timestampMs: number): string {
   }
   if (days < 7) {
     return `${days}d ago`;
+  }
+  return new Date(timestampMs).toLocaleDateString();
+}
+
+export function formatRelativeFutureTime(
+  timestampMs: number,
+  nowMs: number = Date.now(),
+): string {
+  const diffSec = Math.floor((timestampMs - nowMs) / 1000);
+  if (diffSec <= 0) {
+    return "Due now";
+  }
+  if (diffSec < 60) {
+    return "In <1m";
+  }
+  if (diffSec < 3_600) {
+    return `In ${Math.ceil(diffSec / 60)}m`;
+  }
+  if (diffSec < 86_400) {
+    return `In ${Math.round(diffSec / 3_600)}h`;
+  }
+  const days = Math.round(diffSec / 86_400);
+  if (days === 1) {
+    return "Tomorrow";
+  }
+  if (days < 7) {
+    return `In ${days}d`;
   }
   return new Date(timestampMs).toLocaleDateString();
 }

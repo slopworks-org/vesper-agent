@@ -313,7 +313,7 @@ function resolveStoreBudgets(
   };
 }
 
-function parseThreadKey(threadKey: string): {
+export function parseThreadKey(threadKey: string): {
   chatId: number;
   topicId: number | null;
 } {

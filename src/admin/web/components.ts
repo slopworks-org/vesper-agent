@@ -6,6 +6,7 @@ export type IconTone =
 export type IconName =
   | "spark"
   | "prompt"
+  | "tools"
   | "power"
   | "layers"
   | "image"
@@ -19,6 +20,7 @@ export type IconName =
 const ICON_SVG: Record<IconName, string> = {
   spark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"/></svg>`,
   prompt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h12M4 18h8"/><path d="M17.5 14.5l2.5 2.5-4.5 4.5H13v-2.5l4.5-4.5z"/></svg>`,
+  tools: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0 5.4 5.4l-8.4 8.4a2.1 2.1 0 1 1-3-3l8.4-8.4a4 4 0 0 0-2.4-2.4z"/><path d="M17 7l-1.5 1.5"/></svg>`,
   power: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></svg>`,
   layers: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></svg>`,
   image: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-4.5-4.5L7 20"/></svg>`,
@@ -251,10 +253,12 @@ export function createInputRow(options: {
   value: string;
   placeholder?: string | undefined;
   unit?: string | undefined;
-  inputMode?: "text" | "numeric" | "decimal" | undefined;
+  inputType?: "text" | "password" | "url" | undefined;
+  inputMode?: "text" | "numeric" | "decimal" | "url" | undefined;
   monospace?: boolean | undefined;
   alignLeft?: boolean | undefined;
   error?: boolean | undefined;
+  disabled?: boolean | undefined;
   onInput: (value: string) => void;
   onBlur?: (() => void) | undefined;
 }): HTMLElement {
@@ -274,7 +278,7 @@ export function createInputRow(options: {
     "input",
     `tg-inline-input${options.alignLeft ? " tg-inline-input--left" : ""}${options.monospace ? " tg-inline-input--mono" : ""}${options.error ? " tg-inline-input--error" : ""}`,
   );
-  input.type = "text";
+  input.type = options.inputType ?? "text";
   if (options.fieldKey) {
     input.dataset.fieldKey = options.fieldKey;
   }
@@ -284,6 +288,9 @@ export function createInputRow(options: {
   }
   if (options.inputMode) {
     input.inputMode = options.inputMode;
+  }
+  if (options.disabled) {
+    input.disabled = true;
   }
   input.autocapitalize = "off";
   input.autocomplete = "off";

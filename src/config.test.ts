@@ -24,6 +24,7 @@ describe("loadConfig", () => {
       openRouterCompactionModel: DEFAULT_MODEL,
       databasePath: DEFAULT_DATABASE_PATH,
       maxContextChars: DEFAULT_MAX_CONTEXT_CHARS,
+      toolsEnabled: true,
       logFormat: "pretty",
       http: {
         host: DEFAULT_ADMIN_HOST,
@@ -291,5 +292,42 @@ describe("loadConfig", () => {
         ADMIN_PORT: "70000",
       }),
     ).toThrow("ADMIN_PORT");
+  });
+
+  test("parses TOOLS_ENABLED with strict validation", () => {
+    const defaults = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      TOOLS_ENABLED: "   ",
+    });
+    expect(defaults.toolsEnabled).toBe(true);
+
+    for (const truthy of ["true", "TRUE", " 1 "]) {
+      const cfg = loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        TOOLS_ENABLED: truthy,
+      });
+      expect(cfg.toolsEnabled).toBe(true);
+    }
+
+    for (const falsy of ["false", "FALSE", " 0 "]) {
+      const cfg = loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        TOOLS_ENABLED: falsy,
+      });
+      expect(cfg.toolsEnabled).toBe(false);
+    }
+
+    for (const invalidBool of ["yes", "no", "on", "off", "2", "abc"]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          TOOLS_ENABLED: invalidBool,
+        }),
+      ).toThrow("TOOLS_ENABLED");
+    }
   });
 });

@@ -2,6 +2,8 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_MODEL } from "../agent.ts";
 import {
+  DEFAULT_RUNTIME_SETTINGS,
+  normalizeDomainList,
   resolveThreadStoreBudgets,
   RuntimeSettingsStore,
   SettingsValidationError,
@@ -594,6 +596,324 @@ describe("RuntimeSettingsStore", () => {
     const full = store2.reset();
     expect(full.settings).toEqual(store2.getDefaults());
     expect(full.overriddenKeys).toEqual([]);
+    db.close();
+  });
+
+  test("provides tool defaults and supports env-seeded defaults", () => {
+    const db = new Database(":memory:");
+    const defaultStore = new RuntimeSettingsStore(db);
+
+    expect(DEFAULT_RUNTIME_SETTINGS).toMatchObject({
+      toolsEnabled: true,
+      toolsMaxSteps: 5,
+      toolsTimeoutMs: 15_000,
+      toolsMaxOutputChars: 8_000,
+      toolWebSearchEnabled: true,
+      toolWebSearchMaxResults: 5,
+      toolUrlFetchEnabled: true,
+      toolUrlFetchAllowedDomains: [],
+      toolUrlFetchBlockedDomains: [],
+      toolRemindersEnabled: true,
+      toolRemindersMaxPerChat: 10,
+    });
+    expect(defaultStore.get()).toMatchObject({
+      toolsEnabled: true,
+      toolsMaxSteps: 5,
+      toolsTimeoutMs: 15_000,
+      toolsMaxOutputChars: 8_000,
+      toolWebSearchEnabled: true,
+      toolWebSearchMaxResults: 5,
+      toolUrlFetchEnabled: true,
+      toolUrlFetchAllowedDomains: [],
+      toolUrlFetchBlockedDomains: [],
+      toolRemindersEnabled: true,
+      toolRemindersMaxPerChat: 10,
+    });
+    expect(defaultStore.getSnapshot().overriddenKeys).toEqual([]);
+
+    const seededStore = new RuntimeSettingsStore(db, {
+      toolsEnabled: false,
+    });
+    expect(seededStore.get().toolsEnabled).toBe(false);
+    expect(seededStore.getSnapshot().overriddenKeys).toEqual([]);
+    db.close();
+  });
+
+  test("validates tool settings, domain lists, and boundaries", () => {
+    const db = new Database(":memory:");
+    const store = new RuntimeSettingsStore(db);
+
+    const invalidSingleFields: Array<{
+      patch: Record<string, unknown>;
+      errorKey: string;
+    }> = [
+      { patch: { toolsEnabled: "yes" }, errorKey: "toolsEnabled" },
+      { patch: { toolsMaxSteps: 0 }, errorKey: "toolsMaxSteps" },
+      { patch: { toolsMaxSteps: 13 }, errorKey: "toolsMaxSteps" },
+      { patch: { toolsMaxSteps: 2.5 }, errorKey: "toolsMaxSteps" },
+      { patch: { toolsTimeoutMs: 2_999 }, errorKey: "toolsTimeoutMs" },
+      { patch: { toolsTimeoutMs: 60_001 }, errorKey: "toolsTimeoutMs" },
+      { patch: { toolsMaxOutputChars: 999 }, errorKey: "toolsMaxOutputChars" },
+      {
+        patch: { toolsMaxOutputChars: 32_001 },
+        errorKey: "toolsMaxOutputChars",
+      },
+      {
+        patch: { toolWebSearchEnabled: 1 },
+        errorKey: "toolWebSearchEnabled",
+      },
+      {
+        patch: { toolWebSearchMaxResults: 0 },
+        errorKey: "toolWebSearchMaxResults",
+      },
+      {
+        patch: { toolWebSearchMaxResults: 11 },
+        errorKey: "toolWebSearchMaxResults",
+      },
+      {
+        patch: { toolUrlFetchEnabled: "false" },
+        errorKey: "toolUrlFetchEnabled",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: "example.com" },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: [123] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: [""] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["localhost"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["https://example.com"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["*.example.com"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["example.com/path"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["example.com:8080"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["-example.com"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["example-.com"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: [".example.com"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["example.com."] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["example..com"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchAllowedDomains: ["127.0.0.1"] },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: {
+          toolUrlFetchAllowedDomains: Array.from(
+            { length: 101 },
+            (_, idx) => `d${idx}.example.com`,
+          ),
+        },
+        errorKey: "toolUrlFetchAllowedDomains",
+      },
+      {
+        patch: { toolUrlFetchBlockedDomains: ["bad_domain.com"] },
+        errorKey: "toolUrlFetchBlockedDomains",
+      },
+      {
+        patch: { toolUrlFetchBlockedDomains: [`${"a".repeat(64)}.com`] },
+        errorKey: "toolUrlFetchBlockedDomains",
+      },
+      {
+        patch: { toolRemindersEnabled: null },
+        errorKey: "toolRemindersEnabled",
+      },
+      {
+        patch: { toolRemindersMaxPerChat: 0 },
+        errorKey: "toolRemindersMaxPerChat",
+      },
+      {
+        patch: { toolRemindersMaxPerChat: 101 },
+        errorKey: "toolRemindersMaxPerChat",
+      },
+    ];
+
+    for (const { patch, errorKey } of invalidSingleFields) {
+      try {
+        store.update(patch);
+        throw new Error(`Expected validation failure for ${errorKey}`);
+      } catch (error) {
+        expect(error).toBeInstanceOf(SettingsValidationError);
+        expect(
+          (error as SettingsValidationError).fieldErrors[errorKey],
+        ).toBeDefined();
+      }
+    }
+
+    // Valid boundaries, normalization, deduplication, and coexistence of allow/block lists
+    const boundary = store.update({
+      toolsEnabled: false,
+      toolsMaxSteps: 12,
+      toolsTimeoutMs: 60_000,
+      toolsMaxOutputChars: 32_000,
+      toolWebSearchEnabled: false,
+      toolWebSearchMaxResults: 10,
+      toolUrlFetchEnabled: false,
+      toolUrlFetchAllowedDomains: [
+        "  Example.COM  ",
+        "sub.example.com",
+        "example.com",
+        "my-app-1.example.co.uk",
+      ],
+      toolUrlFetchBlockedDomains: [
+        "PRIVATE.EXAMPLE.COM",
+        "xn--bcher-kva.example",
+      ],
+      toolRemindersEnabled: false,
+      toolRemindersMaxPerChat: 100,
+    });
+    expect(boundary.settings.toolsEnabled).toBe(false);
+    expect(boundary.settings.toolsMaxSteps).toBe(12);
+    expect(boundary.settings.toolsTimeoutMs).toBe(60_000);
+    expect(boundary.settings.toolsMaxOutputChars).toBe(32_000);
+    expect(boundary.settings.toolWebSearchEnabled).toBe(false);
+    expect(boundary.settings.toolWebSearchMaxResults).toBe(10);
+    expect(boundary.settings.toolUrlFetchEnabled).toBe(false);
+    expect(boundary.settings.toolUrlFetchAllowedDomains).toEqual([
+      "example.com",
+      "sub.example.com",
+      "my-app-1.example.co.uk",
+    ]);
+    expect(boundary.settings.toolUrlFetchBlockedDomains).toEqual([
+      "private.example.com",
+      "xn--bcher-kva.example",
+    ]);
+    expect(boundary.settings.toolRemindersEnabled).toBe(false);
+    expect(boundary.settings.toolRemindersMaxPerChat).toBe(100);
+    expect(boundary.overriddenKeys).toHaveLength(11);
+
+    // Lower bounds also accepted
+    const minBounds = store.update({
+      toolsMaxSteps: 1,
+      toolsTimeoutMs: 3_000,
+      toolsMaxOutputChars: 1_000,
+      toolWebSearchMaxResults: 1,
+      toolRemindersMaxPerChat: 1,
+    });
+    expect(minBounds.settings.toolsMaxSteps).toBe(1);
+    expect(minBounds.settings.toolsTimeoutMs).toBe(3_000);
+    expect(minBounds.settings.toolsMaxOutputChars).toBe(1_000);
+    expect(minBounds.settings.toolWebSearchMaxResults).toBe(1);
+    expect(minBounds.settings.toolRemindersMaxPerChat).toBe(1);
+
+    // Pure normalizeDomainList helper
+    expect(
+      normalizeDomainList(
+        ["  Docs.Example.com ", "docs.example.com", "api.example.com"],
+        "toolUrlFetchAllowedDomains",
+      ),
+    ).toEqual(["docs.example.com", "api.example.com"]);
+    expect(() =>
+      normalizeDomainList(
+        ["https://example.com"],
+        "toolUrlFetchAllowedDomains",
+      ),
+    ).toThrow(SettingsValidationError);
+
+    db.close();
+  });
+
+  test("persists, clones, reverts, and resets tool settings across restarts", () => {
+    const db = new Database(":memory:");
+    const store1 = new RuntimeSettingsStore(db);
+
+    const updated = store1.update({
+      toolsMaxSteps: 8,
+      toolWebSearchMaxResults: 8,
+      toolUrlFetchAllowedDomains: ["docs.example.com", "api.example.com"],
+      toolUrlFetchBlockedDomains: ["internal.example.com"],
+    });
+
+    // Mutating returned snapshot arrays must not corrupt store state
+    updated.settings.toolUrlFetchAllowedDomains.push("mutated.example.com");
+    updated.settings.toolUrlFetchBlockedDomains.push("mutated.example.com");
+    expect(store1.get().toolUrlFetchAllowedDomains).toEqual([
+      "docs.example.com",
+      "api.example.com",
+    ]);
+    expect(store1.get().toolUrlFetchBlockedDomains).toEqual([
+      "internal.example.com",
+    ]);
+
+    // Reload from same SQLite database
+    const store2 = new RuntimeSettingsStore(db);
+    expect(store2.get().toolsMaxSteps).toBe(8);
+    expect(store2.get().toolWebSearchMaxResults).toBe(8);
+    expect(store2.get().toolUrlFetchAllowedDomains).toEqual([
+      "docs.example.com",
+      "api.example.com",
+    ]);
+    expect(store2.get().toolUrlFetchBlockedDomains).toEqual([
+      "internal.example.com",
+    ]);
+    expect(store2.getSnapshot().overriddenKeys).toEqual([
+      "toolsMaxSteps",
+      "toolWebSearchMaxResults",
+      "toolUrlFetchAllowedDomains",
+      "toolUrlFetchBlockedDomains",
+    ]);
+
+    // Reverting array back to empty removes DB override
+    const reverted = store2.update({ toolUrlFetchAllowedDomains: [] });
+    expect(reverted.overriddenKeys).not.toContain("toolUrlFetchAllowedDomains");
+
+    // Partial reset
+    const partial = store2.reset([
+      "toolsMaxSteps",
+      "toolUrlFetchBlockedDomains",
+    ]);
+    expect(partial.settings.toolsMaxSteps).toBe(5);
+    expect(partial.settings.toolUrlFetchBlockedDomains).toEqual([]);
+    expect(partial.overriddenKeys).toEqual(["toolWebSearchMaxResults"]);
+
+    // Corrupt DB row for domain list and legacy unknown keys fall back safely
+    db.prepare(
+      "INSERT OR REPLACE INTO bot_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+    ).run(
+      "toolUrlFetchAllowedDomains",
+      JSON.stringify(["not a domain"]),
+      Date.now(),
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO bot_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+    ).run("toolWebSearchProvider", JSON.stringify("duckduckgo"), Date.now());
+    const store3 = new RuntimeSettingsStore(db);
+    expect(store3.get().toolUrlFetchAllowedDomains).toEqual([]);
+    expect(store3.get().toolWebSearchMaxResults).toBe(8);
+
     db.close();
   });
 });
