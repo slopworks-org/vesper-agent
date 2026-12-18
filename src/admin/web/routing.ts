@@ -1,7 +1,10 @@
 import type { ProviderTarget, Route } from "./state.ts";
 
 const NESTED_SCREENS = new Set<
-  Exclude<Route["name"], "home" | "thread-detail" | "provider" | "karma-user">
+  Exclude<
+    Route["name"],
+    "home" | "thread-detail" | "provider" | "karma-user" | "mcp-server"
+  >
 >([
   "model",
   "prompt",
@@ -10,6 +13,7 @@ const NESTED_SCREENS = new Set<
   "media",
   "threads",
   "karma",
+  "tools",
   "diagnostics",
 ]);
 
@@ -17,12 +21,12 @@ function isNestedScreen(
   screen: string,
 ): screen is Exclude<
   Route["name"],
-  "home" | "thread-detail" | "provider" | "karma-user"
+  "home" | "thread-detail" | "provider" | "karma-user" | "mcp-server"
 > {
   return NESTED_SCREENS.has(
     screen as Exclude<
       Route["name"],
-      "home" | "thread-detail" | "provider" | "karma-user"
+      "home" | "thread-detail" | "provider" | "karma-user" | "mcp-server"
     >,
   );
 }
@@ -73,6 +77,12 @@ export function parseRouteFromSearch(
       }
     }
   }
+  if (screen === "mcp-server") {
+    const rawServerId = params.get("serverId")?.trim();
+    if (rawServerId && rawServerId.length > 0) {
+      return { name: "mcp-server", serverId: rawServerId };
+    }
+  }
   return { name: "home" };
 }
 
@@ -92,6 +102,9 @@ export function buildNavStackForRoute(route: Route): Route[] {
   if (route.name === "karma-user") {
     return [{ name: "home" }, { name: "karma" }, route];
   }
+  if (route.name === "mcp-server") {
+    return [{ name: "home" }, { name: "tools" }, route];
+  }
   return [{ name: "home" }, route];
 }
 
@@ -108,15 +121,18 @@ export function buildRouteUrl(
     params.delete("thread");
     params.delete("target");
     params.delete("userId");
+    params.delete("serverId");
   } else if (route.name === "thread-detail") {
     params.set("screen", "thread-detail");
     params.set("thread", route.threadKey);
     params.delete("target");
     params.delete("userId");
+    params.delete("serverId");
   } else if (route.name === "provider") {
     params.set("screen", "provider");
     params.delete("thread");
     params.delete("userId");
+    params.delete("serverId");
     if (route.target === "compaction") {
       params.set("target", "compaction");
     } else {
@@ -127,11 +143,19 @@ export function buildRouteUrl(
     params.set("userId", String(route.userId));
     params.delete("thread");
     params.delete("target");
+    params.delete("serverId");
+  } else if (route.name === "mcp-server") {
+    params.set("screen", "mcp-server");
+    params.set("serverId", route.serverId);
+    params.delete("thread");
+    params.delete("target");
+    params.delete("userId");
   } else {
     params.set("screen", route.name);
     params.delete("thread");
     params.delete("target");
     params.delete("userId");
+    params.delete("serverId");
   }
   const query = params.toString();
   return `${locationLike.pathname}${query ? `?${query}` : ""}${locationLike.hash}`;
@@ -152,6 +176,9 @@ export function routesEqual(a: Route, b: Route): boolean {
   }
   if (a.name === "karma-user" && b.name === "karma-user") {
     return a.userId === b.userId;
+  }
+  if (a.name === "mcp-server" && b.name === "mcp-server") {
+    return a.serverId === b.serverId;
   }
   return true;
 }

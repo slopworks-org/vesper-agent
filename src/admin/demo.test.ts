@@ -10,8 +10,12 @@ import {
 import type {
   AdminKarmaListResponse,
   AdminKarmaUserDetailResponse,
+  AdminMcpServerResponse,
+  AdminMcpServersResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
+  AdminRemindersResponse,
+  AdminToolsSummary,
 } from "./types.ts";
 
 let demoHandle: DemoAdminServerHandle | undefined;
@@ -67,6 +71,7 @@ describe("startDemoAdminServer", () => {
         cooldownCount: number;
         blockedCount: number;
       };
+      toolsSummary?: AdminToolsSummary;
     };
     expect(state.threads.length).toBe(4);
     expect(
@@ -177,6 +182,58 @@ describe("startDemoAdminServer", () => {
       DEMO_OPENROUTER_ENDPOINTS["deepseek/deepseek-v4.1-flash"]!.length,
     );
     expect(endpointsBody.endpoints[0]?.tag).toBe("modelrun/fp8");
+
+    // Seeded toolsSummary, MCP servers, offline test endpoint, and reminders
+    expect(state.toolsSummary).toEqual({
+      enabled: true,
+      activeBuiltinCount: 3,
+      mcpServerCount: 2,
+      activeMcpServerCount: 2,
+      activeMcpToolCount: 2,
+      mcpErrorCount: 1,
+      pendingReminderCount: 2,
+    });
+
+    const mcpListRes = await fetch(`${baseUrl}/api/mcp/servers`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(mcpListRes.status).toBe(200);
+    const mcpListText = await mcpListRes.text();
+    expect(mcpListText).not.toContain("ghp_demoSecretToken");
+    const mcpList = JSON.parse(mcpListText) as AdminMcpServersResponse;
+    expect(mcpList.servers).toHaveLength(2);
+    const ghServer = mcpList.servers.find((s) => s.name === "GitHub Docs")!;
+    const linearServer = mcpList.servers.find(
+      (s) => s.name === "Linear Workspace",
+    )!;
+    expect(ghServer.hasAuthHeader).toBe(true);
+    expect(ghServer.authHeaderMasked).toBe("••••abcd");
+    expect(ghServer.activeToolCount).toBe(2);
+    expect(ghServer.discoveredTools).toHaveLength(3);
+    expect(linearServer.lastStatus).toBe("error");
+    expect(linearServer.lastError).toBe("Connection timed out after 10000ms");
+
+    // Offline mock test recovers Linear Workspace to status "ok" with tools
+    const testLinearRes = await fetch(
+      `${baseUrl}/api/mcp/servers/${encodeURIComponent(linearServer.id)}/test`,
+      {
+        method: "POST",
+        headers: { Authorization: `tma ${demoInitData}` },
+      },
+    );
+    expect(testLinearRes.status).toBe(200);
+    const testedLinear = (
+      (await testLinearRes.json()) as AdminMcpServerResponse
+    ).server;
+    expect(testedLinear.lastStatus).toBe("ok");
+    expect(testedLinear.discoveredTools.length).toBeGreaterThan(0);
+
+    const remindersRes = await fetch(`${baseUrl}/api/reminders`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(remindersRes.status).toBe(200);
+    const remindersBody = (await remindersRes.json()) as AdminRemindersResponse;
+    expect(remindersBody.reminders).toHaveLength(2);
   });
 
   test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {
@@ -208,6 +265,7 @@ describe("startDemoAdminServer", () => {
         cooldownCount: number;
         blockedCount: number;
       };
+      toolsSummary?: AdminToolsSummary;
     };
     expect(state.threads).toEqual([]);
     expect(state.knownUsers).toEqual([]);
@@ -234,5 +292,17 @@ describe("startDemoAdminServer", () => {
       },
       users: [],
     });
+
+    const emptyMcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(emptyMcpRes.status).toBe(200);
+    expect(await emptyMcpRes.json()).toEqual({ servers: [] });
+
+    const emptyRemRes = await fetch(`${baseUrl}/api/reminders`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(emptyRemRes.status).toBe(200);
+    expect(await emptyRemRes.json()).toEqual({ reminders: [] });
   });
 });

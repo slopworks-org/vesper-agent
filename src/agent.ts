@@ -1,4 +1,17 @@
-import { type EasyInputMessage, OpenRouter } from "@openrouter/agent";
+import {
+  type DoomLoopOption,
+  type EasyInputMessage,
+  OpenRouter,
+  type StopWhen,
+  stepCountIs,
+  type Tool,
+} from "@openrouter/agent";
+import {
+  buildToolsSystemPromptSection,
+  type ResolvedToolSet,
+  type ToolExecutionContext,
+  type ToolRegistry,
+} from "./tools/registry.ts";
 
 export const DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash";
 
@@ -27,6 +40,7 @@ export interface AgentReplyRequest {
   cacheKey: string;
   messages: AgentMessage[];
   botUsername?: string | undefined;
+  toolContext?: ToolExecutionContext | undefined;
 }
 
 export interface AgentSummarizeRequest {
@@ -73,6 +87,7 @@ export interface AgentConfig {
   rateLimitMaxDelayMs?: number | undefined;
   sleep?: ((ms: number) => Promise<void>) | undefined;
   getSettings?: (() => AgentLiveSettings) | undefined;
+  toolRegistry?: ToolRegistry | undefined;
 }
 
 type AgentInputMessage =
@@ -100,6 +115,12 @@ export interface ModelCallRequest {
   provider?: ModelProviderPreferences | undefined;
   reasoning?: ModelReasoningConfig | undefined;
   serviceTier?: Exclude<AgentServiceTier, "auto"> | undefined;
+  tools?: readonly Tool[];
+  stopWhen?: StopWhen<readonly Tool[]>;
+  allowFinalResponse?: boolean;
+  toolTimeoutMs?: number;
+  toolConcurrency?: number;
+  doomLoop?: DoomLoopOption;
   signal?: AbortSignal;
 }
 
@@ -126,6 +147,8 @@ const DEFAULT_RATE_LIMIT_BASE_DELAY_MS = 1_000;
 const DEFAULT_RATE_LIMIT_MAX_DELAY_MS = 10_000;
 const VISION_REJECTION_STATUS_CODES = new Set([400, 413, 422]);
 const REASONING_REJECTION_STATUS_CODES = new Set([400, 422]);
+const TOOLS_REJECTION_STATUS_CODES = new Set([400, 422]);
+const DEFAULT_TOOL_CONCURRENCY = 3;
 
 const CORE_INSTRUCTIONS_BODY = [
   "## Input Context",
@@ -161,13 +184,20 @@ export function getCoreSystemInstructions(botUsername?: string): string {
 function buildInstructions(
   botUsername?: string,
   customInstructions?: string,
+  toolsSection?: string | null,
 ): string {
-  const core = getCoreSystemInstructions(botUsername);
-  const trimmedCustom = customInstructions?.trim();
-  if (!trimmedCustom) {
-    return core;
+  const sections = [getCoreSystemInstructions(botUsername)];
+  const trimmedTools = toolsSection?.trim();
+  if (trimmedTools) {
+    sections.push(trimmedTools);
   }
-  return `${core}\n\nAdditional instructions from the bot owner:\n${trimmedCustom}`;
+  const trimmedCustom = customInstructions?.trim();
+  if (trimmedCustom) {
+    sections.push(
+      `Additional instructions from the bot owner:\n${trimmedCustom}`,
+    );
+  }
+  return sections.join("\n\n");
 }
 
 function toInputContent(
@@ -491,6 +521,10 @@ async function consumeModelResponse(
         if (!isRecord(event)) {
           return;
         }
+        if (event.type === "turn.start") {
+          bufferedText = "";
+          return;
+        }
         if (event.type === "response.failed" || event.type === "error") {
           const streamError = new Error(
             `OpenRouter model response failed: ${extractStreamFailureMessage(event)}`,
@@ -566,12 +600,17 @@ async function consumeModelResponseWithRateLimitRetry(
   request: Omit<ModelCallRequest, "signal">,
   streamIdleTimeoutMs: number,
   retryOptions: RateLimitRetryOptions,
+  canRetry?: () => boolean,
 ): Promise<string> {
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await consumeModelResponse(client, request, streamIdleTimeoutMs);
     } catch (error) {
-      if (getStatusCode(error) !== 429 || attempt >= retryOptions.maxRetries) {
+      if (
+        getStatusCode(error) !== 429 ||
+        attempt >= retryOptions.maxRetries ||
+        (canRetry !== undefined && !canRetry())
+      ) {
         throw error;
       }
       const delayMs = computeRateLimitDelayMs(
@@ -725,21 +764,94 @@ export function createAgent(
         modelServiceTier,
         customInstructions,
       } = getLiveSettings();
-      const instructions = buildInstructions(
+
+      let sideEffectExecuted = false;
+      const canRetry = (): boolean => !sideEffectExecuted;
+
+      let resolvedTools: ResolvedToolSet | undefined;
+      if (config.toolRegistry && request.toolContext) {
+        resolvedTools = await config.toolRegistry.resolveForReply(
+          request.toolContext,
+          {
+            onSideEffect: () => {
+              sideEffectExecuted = true;
+            },
+          },
+        );
+      }
+
+      const activeTools =
+        resolvedTools !== undefined && resolvedTools.tools.length > 0
+          ? resolvedTools
+          : undefined;
+      const hasTools = activeTools !== undefined;
+      const toolsSection = activeTools
+        ? buildToolsSystemPromptSection(activeTools)
+        : null;
+      const instructionsWithoutTools = buildInstructions(
         request.botUsername,
         customInstructions,
       );
+      const instructionsWithTools = toolsSection
+        ? buildInstructions(
+            request.botUsername,
+            customInstructions,
+            toolsSection,
+          )
+        : instructionsWithoutTools;
+
+      const effectiveToolTimeoutMs = activeTools
+        ? Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0
+          ? Math.min(
+              activeTools.timeoutMs,
+              Math.max(1_000, streamIdleTimeoutMs - 1_000),
+            )
+          : activeTools.timeoutMs
+        : undefined;
+
+      const toolRequestOptions:
+        | Pick<
+            ModelCallRequest,
+            | "tools"
+            | "stopWhen"
+            | "allowFinalResponse"
+            | "toolTimeoutMs"
+            | "toolConcurrency"
+            | "doomLoop"
+          >
+        | undefined =
+        activeTools !== undefined && effectiveToolTimeoutMs !== undefined
+          ? {
+              tools: activeTools.tools,
+              stopWhen: stepCountIs(activeTools.maxSteps),
+              allowFinalResponse: true,
+              toolTimeoutMs: effectiveToolTimeoutMs,
+              toolConcurrency: DEFAULT_TOOL_CONCURRENCY,
+              doomLoop: true,
+            }
+          : undefined;
+
       const input: AgentInputMessage[] = request.messages.map((message) => ({
         type: "message",
         role: message.role,
         content: toInputContent(message.content),
       }));
+      const hasImages = hasImageParts(input);
+
       const baseRequest: Omit<
         ModelCallRequest,
-        "input" | "reasoning" | "signal"
+        | "instructions"
+        | "input"
+        | "reasoning"
+        | "tools"
+        | "stopWhen"
+        | "allowFinalResponse"
+        | "toolTimeoutMs"
+        | "toolConcurrency"
+        | "doomLoop"
+        | "signal"
       > = {
         model,
-        instructions,
         sessionId: request.sessionId,
         promptCacheKey: request.cacheKey,
         cacheControl: { type: "ephemeral" },
@@ -747,91 +859,102 @@ export function createAgent(
         ...(modelServiceTier ? { serviceTier: modelServiceTier } : {}),
       };
 
-      const callWithVisionFallback = async (
-        reasoning?: ModelReasoningConfig,
-      ): Promise<string> => {
-        const requestWithReasoning: Omit<ModelCallRequest, "input" | "signal"> =
-          {
-            ...baseRequest,
-            ...(reasoning ? { reasoning } : {}),
-          };
+      const executeReply = async (opts: {
+        includeReasoning: boolean;
+        includeTools: boolean;
+        includeImages: boolean;
+      }): Promise<string> => {
+        const effectiveInput = opts.includeImages
+          ? input
+          : stripImageParts(input);
+        const effectiveInstructions = opts.includeTools
+          ? instructionsWithTools
+          : instructionsWithoutTools;
+        const callRequest: Omit<ModelCallRequest, "signal"> = {
+          ...baseRequest,
+          instructions: effectiveInstructions,
+          input: effectiveInput,
+          ...(opts.includeReasoning && modelReasoning
+            ? { reasoning: modelReasoning }
+            : {}),
+          ...(opts.includeTools && toolRequestOptions
+            ? toolRequestOptions
+            : {}),
+        };
+
         try {
           return await consumeModelResponseWithRateLimitRetry(
             client,
-            {
-              ...requestWithReasoning,
-              input,
-            },
+            callRequest,
             streamIdleTimeoutMs,
             rateLimitRetryOptions,
+            canRetry,
           );
         } catch (error) {
+          if (sideEffectExecuted) {
+            throw error;
+          }
           const statusCode = getStatusCode(error);
+          if (statusCode === undefined) {
+            throw error;
+          }
+          if (statusCode === 413 && opts.includeImages && hasImages) {
+            console.warn(
+              `Model rejected image payload (status ${statusCode}); retrying without images.`,
+            );
+            return await executeReply({
+              ...opts,
+              includeImages: false,
+            });
+          }
           if (
-            statusCode !== undefined &&
-            VISION_REJECTION_STATUS_CODES.has(statusCode) &&
-            hasImageParts(input)
+            opts.includeReasoning &&
+            modelReasoning !== undefined &&
+            REASONING_REJECTION_STATUS_CODES.has(statusCode)
+          ) {
+            console.warn(
+              `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
+            );
+            return await executeReply({
+              ...opts,
+              includeReasoning: false,
+            });
+          }
+          if (
+            opts.includeTools &&
+            hasTools &&
+            TOOLS_REJECTION_STATUS_CODES.has(statusCode)
+          ) {
+            console.warn(
+              `Model rejected tool configuration (status ${statusCode}); retrying without tools.`,
+            );
+            return await executeReply({
+              ...opts,
+              includeTools: false,
+            });
+          }
+          if (
+            opts.includeImages &&
+            hasImages &&
+            VISION_REJECTION_STATUS_CODES.has(statusCode)
           ) {
             console.warn(
               `Model rejected image payload (status ${statusCode}); retrying without images.`,
             );
-            return await consumeModelResponseWithRateLimitRetry(
-              client,
-              {
-                ...requestWithReasoning,
-                input: stripImageParts(input),
-              },
-              streamIdleTimeoutMs,
-              rateLimitRetryOptions,
-            );
+            return await executeReply({
+              ...opts,
+              includeImages: false,
+            });
           }
           throw error;
         }
       };
 
-      if (!modelReasoning) {
-        return await callWithVisionFallback();
-      }
-
-      try {
-        return await consumeModelResponseWithRateLimitRetry(
-          client,
-          {
-            ...baseRequest,
-            input,
-            reasoning: modelReasoning,
-          },
-          streamIdleTimeoutMs,
-          rateLimitRetryOptions,
-        );
-      } catch (error) {
-        const statusCode = getStatusCode(error);
-        if (statusCode === 413 && hasImageParts(input)) {
-          console.warn(
-            `Model rejected image payload (status ${statusCode}); retrying without images.`,
-          );
-          return await consumeModelResponseWithRateLimitRetry(
-            client,
-            {
-              ...baseRequest,
-              input: stripImageParts(input),
-              reasoning: modelReasoning,
-            },
-            streamIdleTimeoutMs,
-            rateLimitRetryOptions,
-          );
-        }
-        if (
-          statusCode !== undefined &&
-          REASONING_REJECTION_STATUS_CODES.has(statusCode)
-        ) {
-          console.warn(
-            `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
-          );
-          return await callWithVisionFallback();
-        }
-        throw error;
-      }
+      return await executeReply({
+        includeReasoning: modelReasoning !== undefined,
+        includeTools: hasTools,
+        includeImages: hasImages,
+      });
     },
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {

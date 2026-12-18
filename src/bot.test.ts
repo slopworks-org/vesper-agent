@@ -21,6 +21,7 @@ import type {
 } from "./karma-evaluator.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "./karma-store.ts";
 import type { LogFields, Logger } from "./log.ts";
+import type { StoredReminder } from "./reminder-store.ts";
 import {
   MAX_PLAIN_MESSAGE_CHARS,
   MAX_RICH_MESSAGE_CHARS,
@@ -325,6 +326,15 @@ describe("createBot", () => {
                 "[Background group chat]\nАндрей: Привет\n\n[Triggering message]\nБорис Иванов: Прив, @VESPER_AGENT_BOT",
             },
           ],
+          toolContext: {
+            threadKey: "-1001",
+            chatId: -1001,
+            topicId: null,
+            messageId: 11,
+            senderId: 102,
+            senderName: "Борис Иванов",
+            isOwner: false,
+          },
         },
       ]);
 
@@ -527,6 +537,15 @@ describe("createBot", () => {
                 "[Background group chat]\nAlice: Starting discussion in topic\n\n[Triggering message]\nBob: @vesper_agent_bot summarize",
             },
           ],
+          toolContext: {
+            threadKey: "-1001:77",
+            chatId: -1001,
+            topicId: 77,
+            messageId: 2,
+            senderId: 11,
+            senderName: "Bob",
+            isOwner: false,
+          },
         },
       ]);
     } finally {
@@ -5264,6 +5283,212 @@ describe("ensureGroupBotSettings", () => {
       expect(result.botInfo.can_read_all_group_messages).toBe(true);
       expect(calls).toEqual([{ method: "getMe", payload: {} }]);
     } finally {
+      store.close();
+    }
+  });
+});
+
+describe("toolContext and deliverReminder", () => {
+  test("passes complete toolContext including topicId, messageId, sender details, and isOwner into agent.reply", async () => {
+    const requests: AgentReplyRequest[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Got it!";
+        },
+      },
+      {
+        botOptions: {
+          ownerId: 777,
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 50,
+          chatId: -100555,
+          isTopicMessage: true,
+          messageThreadId: 12,
+          from: { id: 777, first_name: "Owner", last_name: "Boss" },
+          text: "@vesper_agent_bot check status",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 51,
+          chatId: -100555,
+          from: { id: 888, first_name: "Guest" },
+          text: "@vesper_agent_bot hello",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(requests).toHaveLength(2);
+      expect(requests[0]?.toolContext).toEqual({
+        threadKey: "-100555:12",
+        chatId: -100555,
+        topicId: 12,
+        messageId: 50,
+        senderId: 777,
+        senderName: "Owner Boss",
+        isOwner: true,
+      });
+      expect(requests[1]?.toolContext).toEqual({
+        threadKey: "-100555",
+        chatId: -100555,
+        topicId: null,
+        messageId: 51,
+        senderId: 888,
+        senderName: "Guest",
+        isOwner: false,
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("deliverReminder sends rich message with topicId and reply_parameters, adds overdue note when late, and records assistant event", async () => {
+    const { bot, store, calls } = setupTestBot({
+      async reply() {
+        return "unused";
+      },
+    });
+
+    try {
+      const now = Date.now();
+      const overdueDueAt = now - 5 * 60_000;
+      const reminder: StoredReminder = {
+        id: 7,
+        threadKey: "-100999:42",
+        chatId: -100999,
+        topicId: 42,
+        replyToMessageId: 123,
+        createdByUserId: 10,
+        createdByName: "Alice",
+        message: "Deploy release v2.0",
+        dueAt: overdueDueAt,
+        status: "sending",
+        errorMessage: null,
+        createdAt: overdueDueAt - 60_000,
+        updatedAt: now,
+        deliveredAt: null,
+      };
+
+      await bot.deliverReminder(reminder);
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.method).toBe("sendRichMessage");
+      expect(calls[0]?.payload).toEqual({
+        chat_id: -100999,
+        message_thread_id: 42,
+        reply_parameters: {
+          message_id: 123,
+          allow_sending_without_reply: true,
+        },
+        rich_message: {
+          markdown: expect.stringContaining("**Reminder** (from Alice)"),
+        },
+      });
+      const sentMarkdown = (
+        calls[0]!.payload.rich_message as { markdown: string }
+      ).markdown;
+      expect(sentMarkdown).toContain("Deploy release v2.0");
+      expect(sentMarkdown).toContain("_(scheduled for ");
+      expect(sentMarkdown).toContain(" UTC)_");
+
+      const snapshot = store.getPromptSnapshot("-100999:42");
+      expect(snapshot.messages).toEqual([
+        {
+          role: "assistant",
+          content: sentMarkdown,
+        },
+      ]);
+      const detail = store.getThreadDetail("-100999:42", 5);
+      expect(detail?.recentEvents).toHaveLength(1);
+      expect(detail?.recentEvents[0]?.kind).toBe("assistant");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("deliverReminder falls back to plain text sendMessage on 400 GrammyError and records assistant event", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          return "unused";
+        },
+      },
+      {
+        onApiCall(method) {
+          if (method === "sendRichMessage") {
+            throw new GrammyError(
+              "Call to 'sendRichMessage' failed! (400: Bad Request: rich message invalid)",
+              {
+                ok: false,
+                error_code: 400,
+                description: "Bad Request: rich message invalid",
+              },
+              "sendRichMessage",
+              {},
+            );
+          }
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      const now = Date.now();
+      const reminder: StoredReminder = {
+        id: 8,
+        threadKey: "-100888",
+        chatId: -100888,
+        topicId: null,
+        replyToMessageId: 456,
+        createdByUserId: 11,
+        createdByName: null,
+        message: "Ping staging server",
+        dueAt: now,
+        status: "sending",
+        errorMessage: null,
+        createdAt: now - 10_000,
+        updatedAt: now,
+        deliveredAt: null,
+      };
+
+      await bot.deliverReminder(reminder);
+
+      expect(calls.map((c) => c.method)).toEqual([
+        "sendRichMessage",
+        "sendMessage",
+      ]);
+      expect(calls[1]?.payload).toEqual({
+        chat_id: -100888,
+        reply_parameters: {
+          message_id: 456,
+          allow_sending_without_reply: true,
+        },
+        text: "**Reminder**\n\nPing staging server",
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      const snapshot = store.getPromptSnapshot("-100888");
+      expect(snapshot.messages).toEqual([
+        {
+          role: "assistant",
+          content: "**Reminder**\n\nPing staging server",
+        },
+      ]);
+    } finally {
+      warnSpy.mockRestore();
       store.close();
     }
   });

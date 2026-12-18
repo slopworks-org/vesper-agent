@@ -24,6 +24,8 @@ describe("loadConfig", () => {
       openRouterCompactionModel: DEFAULT_MODEL,
       databasePath: DEFAULT_DATABASE_PATH,
       maxContextChars: DEFAULT_MAX_CONTEXT_CHARS,
+      toolsEnabled: true,
+      toolWebSearchProvider: "openrouter",
       logFormat: "pretty",
       http: {
         host: DEFAULT_ADMIN_HOST,
@@ -291,5 +293,68 @@ describe("loadConfig", () => {
         ADMIN_PORT: "70000",
       }),
     ).toThrow("ADMIN_PORT");
+  });
+
+  test("parses TOOLS_ENABLED and TOOL_WEB_SEARCH_PROVIDER with strict validation", () => {
+    const defaults = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      TOOLS_ENABLED: "   ",
+      TOOL_WEB_SEARCH_PROVIDER: "   ",
+    });
+    expect(defaults.toolsEnabled).toBe(true);
+    expect(defaults.toolWebSearchProvider).toBe("openrouter");
+
+    for (const truthy of ["true", "TRUE", " 1 "]) {
+      const cfg = loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        TOOLS_ENABLED: truthy,
+      });
+      expect(cfg.toolsEnabled).toBe(true);
+    }
+
+    for (const falsy of ["false", "FALSE", " 0 "]) {
+      const cfg = loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        TOOLS_ENABLED: falsy,
+      });
+      expect(cfg.toolsEnabled).toBe(false);
+    }
+
+    const duckduckgo = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      TOOL_WEB_SEARCH_PROVIDER: "  DuckDuckGo  ",
+    });
+    expect(duckduckgo.toolWebSearchProvider).toBe("duckduckgo");
+
+    const openrouter = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      TOOL_WEB_SEARCH_PROVIDER: "openrouter",
+    });
+    expect(openrouter.toolWebSearchProvider).toBe("openrouter");
+
+    for (const invalidBool of ["yes", "no", "on", "off", "2", "abc"]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          TOOLS_ENABLED: invalidBool,
+        }),
+      ).toThrow("TOOLS_ENABLED");
+    }
+
+    for (const invalidProvider of ["google", "bing", "brave", "none"]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          TOOL_WEB_SEARCH_PROVIDER: invalidProvider,
+        }),
+      ).toThrow("TOOL_WEB_SEARCH_PROVIDER");
+    }
   });
 });

@@ -3,19 +3,23 @@ import { describe, expect, test } from "bun:test";
 import { RuntimeSettingsStore } from "../settings-store.ts";
 import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
 import {
+  cloneRuntimeSettings,
   computeSettingsDiff,
+  computeToolsSummary,
   filterEndpointSuggestions,
   filterModelSuggestions,
   formatLatencyMs,
   formatPricePerMillion,
   formatProviderSummaryValue,
   formatReasoningEffortLabel,
+  formatRelativeFutureTime,
   formatServiceTierLabel,
   formatShortModelName,
   formatUptimePercent,
   getEndpointMetrics,
   isReasoningEffortCompatible,
   isServiceTierCompatible,
+  isValidDomainHostname,
   resolveModelReasoningCapabilities,
   resolveModelServiceTierCapabilities,
   validateDraftSettings,
@@ -548,6 +552,154 @@ describe("karma settings validation and diff", () => {
     cross4.karmaSecondBlockDays = 7;
     expect(validateDraftSettings(cross4).karmaSecondBlockDays).toBe(
       "Second block duration must be greater than or equal to first block duration.",
+    );
+  });
+});
+
+describe("tools settings cloning, diffing, validation, and summary helpers", () => {
+  test("clones domain arrays and tracks all 12 tool settings in computeSettingsDiff", () => {
+    const saved = makeDraft();
+    const draft = cloneRuntimeSettings(saved);
+    expect(draft.toolUrlFetchAllowedDomains).not.toBe(
+      saved.toolUrlFetchAllowedDomains,
+    );
+    expect(draft.toolUrlFetchBlockedDomains).not.toBe(
+      saved.toolUrlFetchBlockedDomains,
+    );
+
+    draft.toolsEnabled = false;
+    draft.toolsMaxSteps = 8;
+    draft.toolsTimeoutMs = 20_000;
+    draft.toolsMaxOutputChars = 16_000;
+    draft.toolWebSearchEnabled = false;
+    draft.toolWebSearchProvider = "duckduckgo";
+    draft.toolWebSearchMaxResults = 7;
+    draft.toolUrlFetchEnabled = false;
+    draft.toolUrlFetchAllowedDomains = ["docs.github.com"];
+    draft.toolUrlFetchBlockedDomains = ["evil.example"];
+    draft.toolRemindersEnabled = false;
+    draft.toolRemindersMaxPerChat = 25;
+
+    const diff = computeSettingsDiff(saved, draft);
+    expect(Object.keys(diff).toSorted()).toEqual([
+      "toolRemindersEnabled",
+      "toolRemindersMaxPerChat",
+      "toolUrlFetchAllowedDomains",
+      "toolUrlFetchBlockedDomains",
+      "toolUrlFetchEnabled",
+      "toolWebSearchEnabled",
+      "toolWebSearchMaxResults",
+      "toolWebSearchProvider",
+      "toolsEnabled",
+      "toolsMaxOutputChars",
+      "toolsMaxSteps",
+      "toolsTimeoutMs",
+    ]);
+  });
+
+  test("validates tool limits, web search provider, and domain hostnames", () => {
+    expect(isValidDomainHostname("example.com")).toBe(true);
+    expect(isValidDomainHostname("sub.docs.example.co.uk")).toBe(true);
+    expect(isValidDomainHostname("localhost")).toBe(false);
+    expect(isValidDomainHostname("https://example.com")).toBe(false);
+    expect(isValidDomainHostname("127.0.0.1")).toBe(false);
+    expect(isValidDomainHostname("-bad.example.com")).toBe(false);
+
+    const draft = makeDraft();
+    draft.toolsMaxSteps = 0;
+    draft.toolsTimeoutMs = 1_000;
+    draft.toolsMaxOutputChars = 500;
+    draft.toolWebSearchMaxResults = 11;
+    draft.toolRemindersMaxPerChat = 101;
+    (draft as unknown as Record<string, unknown>).toolWebSearchProvider =
+      "google";
+    draft.toolUrlFetchAllowedDomains = ["https://bad.com"];
+    draft.toolUrlFetchBlockedDomains = ["localhost"];
+
+    const errors = validateDraftSettings(draft);
+    expect(errors.toolsMaxSteps).toBeDefined();
+    expect(errors.toolsTimeoutMs).toBeDefined();
+    expect(errors.toolsMaxOutputChars).toBeDefined();
+    expect(errors.toolWebSearchMaxResults).toBeDefined();
+    expect(errors.toolRemindersMaxPerChat).toBeDefined();
+    expect(errors.toolWebSearchProvider).toBeDefined();
+    expect(errors.toolUrlFetchAllowedDomains).toBeDefined();
+    expect(errors.toolUrlFetchBlockedDomains).toBeDefined();
+  });
+
+  test("computes live toolsSummary and formats future reminder times", () => {
+    const draft = makeDraft();
+    draft.toolRemindersEnabled = false;
+    const summary = computeToolsSummary(
+      draft,
+      {
+        enabled: true,
+        activeBuiltinCount: 3,
+        mcpServerCount: 0,
+        activeMcpServerCount: 0,
+        activeMcpToolCount: 0,
+        mcpErrorCount: 0,
+        pendingReminderCount: 0,
+      },
+      [
+        {
+          id: "s1",
+          name: "GitHub",
+          url: "https://mcp.example/v1",
+          authHeaderName: null,
+          hasAuthHeader: false,
+          authHeaderMasked: null,
+          enabled: true,
+          timeoutMs: 15_000,
+          toolAccessMode: "all",
+          toolList: [],
+          discoveredTools: [{ name: "search" }],
+          activeToolCount: 1,
+          lastStatus: "ok",
+          lastError: null,
+          lastCheckedAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
+          id: "s2",
+          name: "PausedBroken",
+          url: "https://mcp.example/v2",
+          authHeaderName: null,
+          hasAuthHeader: false,
+          authHeaderMasked: null,
+          enabled: false,
+          timeoutMs: 15_000,
+          toolAccessMode: "all",
+          toolList: [],
+          discoveredTools: [],
+          activeToolCount: 0,
+          lastStatus: "error",
+          lastError: "Timeout",
+          lastCheckedAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      null,
+    );
+    expect(summary).toEqual({
+      enabled: true,
+      activeBuiltinCount: 2,
+      mcpServerCount: 2,
+      activeMcpServerCount: 1,
+      activeMcpToolCount: 1,
+      mcpErrorCount: 0,
+      pendingReminderCount: 0,
+    });
+
+    const now = 1_750_000_000_000;
+    expect(formatRelativeFutureTime(now - 5_000, now)).toBe("Due now");
+    expect(formatRelativeFutureTime(now + 30_000, now)).toBe("In <1m");
+    expect(formatRelativeFutureTime(now + 15 * 60_000, now)).toBe("In 15m");
+    expect(formatRelativeFutureTime(now + 3 * 3_600_000, now)).toBe("In 3h");
+    expect(formatRelativeFutureTime(now + 26 * 3_600_000, now)).toBe(
+      "Tomorrow",
     );
   });
 });

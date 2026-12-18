@@ -1,8 +1,10 @@
 import type { BotFullInfo } from "grammy/types";
+import { isChatAllowed } from "./access-control.ts";
 import { createOpenRouterDecisionModelCatalog } from "./admin/openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./admin/server.ts";
 import {
   resolveThreadStoreBudgets,
+  type RuntimeSettings,
   RuntimeSettingsStore,
 } from "./admin/settings-store.ts";
 import type { AdminBotInfo } from "./admin/types.ts";
@@ -21,7 +23,31 @@ import {
 import { createKarmaEvaluator } from "./karma-evaluator.ts";
 import { KarmaStore } from "./karma-store.ts";
 import { createLogger, resolveLogFormat, serializeError } from "./log.ts";
+import { McpServerStore } from "./mcp-store.ts";
+import { ReminderStore } from "./reminder-store.ts";
 import { ChatThreadStore } from "./thread-store.ts";
+import {
+  createToolRegistry,
+  type ToolsRuntimePolicy,
+} from "./tools/registry.ts";
+import { createReminderScheduler } from "./tools/reminder-scheduler.ts";
+
+function toToolsRuntimePolicy(settings: RuntimeSettings): ToolsRuntimePolicy {
+  return {
+    toolsEnabled: settings.toolsEnabled,
+    toolsMaxSteps: settings.toolsMaxSteps,
+    toolsTimeoutMs: settings.toolsTimeoutMs,
+    toolsMaxOutputChars: settings.toolsMaxOutputChars,
+    toolWebSearchEnabled: settings.toolWebSearchEnabled,
+    toolWebSearchProvider: settings.toolWebSearchProvider,
+    toolWebSearchMaxResults: settings.toolWebSearchMaxResults,
+    toolUrlFetchEnabled: settings.toolUrlFetchEnabled,
+    toolUrlFetchAllowedDomains: settings.toolUrlFetchAllowedDomains,
+    toolUrlFetchBlockedDomains: settings.toolUrlFetchBlockedDomains,
+    toolRemindersEnabled: settings.toolRemindersEnabled,
+    toolRemindersMaxPerChat: settings.toolRemindersMaxPerChat,
+  };
+}
 
 function toAdminBotInfo(botInfo?: BotFullInfo): AdminBotInfo {
   return {
@@ -69,6 +95,17 @@ async function main(): Promise<void> {
         : config.openRouterCompactionModel,
     compactionProvider: config.openRouterCompactionProvider ?? null,
     maxContextChars: config.maxContextChars,
+    toolsEnabled: config.toolsEnabled,
+    toolWebSearchProvider: config.toolWebSearchProvider,
+  });
+
+  const reminderStore = new ReminderStore(store.getDatabase());
+  const mcpStore = new McpServerStore(store.getDatabase());
+  const toolRegistry = createToolRegistry({
+    getPolicy: () => toToolsRuntimePolicy(settingsStore.get()),
+    reminderStore,
+    mcpStore,
+    logger,
   });
 
   const agent = createAgent({
@@ -77,6 +114,7 @@ async function main(): Promise<void> {
     modelProvider: config.openRouterProvider,
     compactionModel: config.openRouterCompactionModel,
     compactionProvider: config.openRouterCompactionProvider,
+    toolRegistry,
     getSettings: () => {
       const live = settingsStore.get();
       return {
@@ -111,6 +149,7 @@ async function main(): Promise<void> {
   const withThreadLock = createThreadLockRunner();
   const bot = createBot(config.telegramBotToken, agent, store, undefined, {
     settingsStore,
+    ownerId: config.admin?.ownerId,
     admin: config.admin
       ? {
           ownerId: config.admin.ownerId,
@@ -123,6 +162,22 @@ async function main(): Promise<void> {
     karmaEvaluator,
   });
 
+  const reminderScheduler = createReminderScheduler({
+    store: reminderStore,
+    shouldDeliver: (reminder) => {
+      const live = settingsStore.get();
+      if (!isChatAllowed(live.allowedChatIds, reminder.chatId)) {
+        return "cancel";
+      }
+      if (!live.repliesEnabled || !live.toolRemindersEnabled) {
+        return "defer";
+      }
+      return "deliver";
+    },
+    deliver: (reminder) => bot.deliverReminder(reminder),
+    logger,
+  });
+
   let latestBotInfo: BotFullInfo | undefined;
   let httpServer: AdminServerHandle | HealthServerHandle | undefined;
 
@@ -132,6 +187,11 @@ async function main(): Promise<void> {
   const stopResources = (): Promise<void> => {
     if (!stopPromise) {
       stopPromise = (async () => {
+        try {
+          await reminderScheduler.stop();
+        } catch (error) {
+          logger.error("reminder_scheduler_stop_failed", serializeError(error));
+        }
         try {
           await bot.stop();
         } catch (error) {
@@ -186,6 +246,9 @@ async function main(): Promise<void> {
         store,
         settingsStore,
         karmaStore,
+        mcpStore,
+        reminderStore,
+        testMcpServer: (serverId) => toolRegistry.testMcpServer(serverId),
         decisionModelCatalog: createOpenRouterDecisionModelCatalog({ logger }),
         agent,
         withThreadLock,
@@ -224,6 +287,8 @@ async function main(): Promise<void> {
         url: httpServer.url,
       });
     }
+
+    reminderScheduler.start();
 
     await bot.start({
       drop_pending_updates: false,

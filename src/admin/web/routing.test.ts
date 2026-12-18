@@ -21,7 +21,7 @@ describe("parseRouteFromSearch", () => {
     const screens: Array<
       Exclude<
         Route["name"],
-        "home" | "thread-detail" | "provider" | "karma-user"
+        "home" | "thread-detail" | "provider" | "karma-user" | "mcp-server"
       >
     > = [
       "model",
@@ -31,6 +31,7 @@ describe("parseRouteFromSearch", () => {
       "media",
       "threads",
       "karma",
+      "tools",
       "diagnostics",
     ];
     for (const screen of screens) {
@@ -118,6 +119,25 @@ describe("parseRouteFromSearch", () => {
       name: "home",
     });
   });
+
+  test("parses mcp-server with serverId or new and falls back to home when missing", () => {
+    expect(parseRouteFromSearch("?screen=mcp-server&serverId=new")).toEqual({
+      name: "mcp-server",
+      serverId: "new",
+    });
+    expect(
+      parseRouteFromSearch("?screen=mcp-server&serverId=github-docs-a1b2c3"),
+    ).toEqual({
+      name: "mcp-server",
+      serverId: "github-docs-a1b2c3",
+    });
+    expect(parseRouteFromSearch("?screen=mcp-server")).toEqual({
+      name: "home",
+    });
+    expect(parseRouteFromSearch("?screen=mcp-server&serverId=   ")).toEqual({
+      name: "home",
+    });
+  });
 });
 
 describe("buildNavStackForRoute", () => {
@@ -160,6 +180,14 @@ describe("buildNavStackForRoute", () => {
       { name: "home" },
       { name: "karma" },
       { name: "karma-user", userId: 42 },
+    ]);
+
+    expect(
+      buildNavStackForRoute({ name: "mcp-server", serverId: "github-a1b2c3" }),
+    ).toEqual([
+      { name: "home" },
+      { name: "tools" },
+      { name: "mcp-server", serverId: "github-a1b2c3" },
     ]);
   });
 });
@@ -296,6 +324,44 @@ describe("buildRouteUrl", () => {
       ),
     ).toBe(`/?theme=dark${hash}`);
   });
+
+  test("builds and cleans tools and mcp-server query params", () => {
+    expect(
+      buildRouteUrl(
+        { pathname: "/", search: "?theme=dark", hash },
+        { name: "tools" },
+      ),
+    ).toBe(`/?theme=dark&screen=tools${hash}`);
+
+    expect(
+      buildRouteUrl(
+        { pathname: "/", search: "?theme=dark", hash },
+        { name: "mcp-server", serverId: "new" },
+      ),
+    ).toBe(`/?theme=dark&screen=mcp-server&serverId=new${hash}`);
+
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?theme=dark&screen=mcp-server&serverId=github-123",
+          hash,
+        },
+        { name: "tools" },
+      ),
+    ).toBe(`/?theme=dark&screen=tools${hash}`);
+
+    expect(
+      buildRouteUrl(
+        {
+          pathname: "/",
+          search: "?theme=dark&screen=mcp-server&serverId=github-123",
+          hash,
+        },
+        { name: "home" },
+      ),
+    ).toBe(`/?theme=dark${hash}`);
+  });
 });
 
 describe("routesEqual", () => {
@@ -345,5 +411,18 @@ describe("routesEqual", () => {
       ),
     ).toBe(false);
     expect(routesEqual({ name: "karma" }, { name: "karma" })).toBe(true);
+    expect(routesEqual({ name: "tools" }, { name: "tools" })).toBe(true);
+    expect(
+      routesEqual(
+        { name: "mcp-server", serverId: "a" },
+        { name: "mcp-server", serverId: "a" },
+      ),
+    ).toBe(true);
+    expect(
+      routesEqual(
+        { name: "mcp-server", serverId: "a" },
+        { name: "mcp-server", serverId: "b" },
+      ),
+    ).toBe(false);
   });
 });

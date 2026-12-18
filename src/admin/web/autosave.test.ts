@@ -96,6 +96,25 @@ function createTestHarness(options?: {
     karmaUserDetailLoading: null,
     karmaUserDetailError: null,
     karmaUserBusy: false,
+    toolsSummary: {
+      enabled: true,
+      activeBuiltinCount: 3,
+      mcpServerCount: 0,
+      activeMcpServerCount: 0,
+      activeMcpToolCount: 0,
+      mcpErrorCount: 0,
+      pendingReminderCount: 0,
+    },
+    mcpServers: null,
+    mcpServersLoaded: false,
+    mcpServersLoading: false,
+    mcpServersError: null,
+    reminders: null,
+    remindersLoading: false,
+    remindersError: null,
+    mcpBusy: false,
+    mcpTestingId: null,
+    reminderBusyId: null,
   };
 
   let serverErrors: Record<string, string> = {};

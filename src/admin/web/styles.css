@@ -1887,3 +1887,35 @@ html:has(.tg-endpoint-dialog[open]) {
 .tg-karma-event-left .tg-pill {
   margin-left: 0;
 }
+
+/* ==========================================================================
+   Tools & MCP Management
+   ========================================================================== */
+
+.tg-list-item-row {
+  justify-content: space-between;
+}
+
+.tg-list-item-row .tg-text-btn {
+  flex-shrink: 0;
+}
+
+.tg-mcp-tool-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tg-mcp-tool-header .tg-pill {
+  margin-left: 0;
+}
+
+.tg-reminder-row {
+  align-items: flex-start;
+}
+
+.tg-reminder-row .tg-text-btn {
+  margin-top: 1px;
+  flex-shrink: 0;
+}

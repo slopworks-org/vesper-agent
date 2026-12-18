@@ -1,5 +1,18 @@
 import type { RuntimeSettings } from "../../settings-store.ts";
+import type {
+  AdminMcpServer,
+  AdminMcpServerCreateInput,
+  AdminMcpServerUpdateInput,
+} from "../../types.ts";
 import type { AppData, Route } from "../state.ts";
+
+export type McpServerMutationResult =
+  | { ok: true; server: AdminMcpServer }
+  | {
+      ok: false;
+      error: string;
+      fieldErrors?: Record<string, string> | undefined;
+    };
 
 export type DraftSaveMode = "immediate" | "debounced" | "deferred";
 
@@ -42,4 +55,16 @@ export interface ScreenContext {
     },
   ) => Promise<boolean>;
   resetKarmaUser: (userId: number) => Promise<boolean>;
+  loadMcpServers: (force?: boolean) => Promise<void>;
+  createMcpServer: (
+    input: AdminMcpServerCreateInput,
+  ) => Promise<McpServerMutationResult>;
+  updateMcpServer: (
+    id: string,
+    patch: AdminMcpServerUpdateInput,
+  ) => Promise<McpServerMutationResult>;
+  deleteMcpServer: (id: string) => Promise<boolean>;
+  testMcpServer: (id: string) => Promise<AdminMcpServer | null>;
+  loadReminders: (force?: boolean) => Promise<void>;
+  cancelReminder: (id: number) => Promise<boolean>;
 }

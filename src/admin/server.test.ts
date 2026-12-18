@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "../karma-store.ts";
+import { McpServerStore, type StoredMcpServer } from "../mcp-store.ts";
+import { ReminderStore } from "../reminder-store.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import { signInitData } from "./auth.test.ts";
 import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
@@ -20,11 +22,14 @@ import type {
   AdminCompactThreadResponse,
   AdminKarmaListResponse,
   AdminKarmaUserDetailResponse,
+  AdminMcpServerResponse,
+  AdminMcpServersResponse,
   AdminModelEndpointInfo,
   AdminModelEndpointsResponse,
   AdminModelInfo,
   AdminModelsResponse,
   AdminReapplyGroupSettingsResponse,
+  AdminRemindersResponse,
   AdminSettingsResponse,
   AdminStateResponse,
   AdminThreadDetailResponse,
@@ -142,6 +147,8 @@ async function startTestAdminServer(options?: {
   openRouterEndpointsCacheTtlMs?: number;
   decisionModelCatalog?: OpenRouterModelCatalog;
   nowMs?: () => number;
+  withToolsStores?: boolean;
+  testMcpServer?: (serverId: string) => Promise<StoredMcpServer | null>;
 }) {
   let settingsStore: RuntimeSettingsStore | undefined;
   const store = new ChatThreadStore(":memory:", {
@@ -157,6 +164,14 @@ async function startTestAdminServer(options?: {
     maxContextChars: options?.maxContextChars ?? 120_000,
   });
   const karmaStore = new KarmaStore(store.getDatabase(), options?.nowMs);
+  const mcpStore =
+    options?.withToolsStores === false
+      ? undefined
+      : new McpServerStore(store.getDatabase(), options?.nowMs);
+  const reminderStore =
+    options?.withToolsStores === false
+      ? undefined
+      : new ReminderStore(store.getDatabase(), options?.nowMs);
 
   const agent: Agent = {
     async reply() {
@@ -178,6 +193,9 @@ async function startTestAdminServer(options?: {
     store,
     settingsStore,
     karmaStore,
+    mcpStore,
+    reminderStore,
+    testMcpServer: options?.testMcpServer,
     decisionModelCatalog: options?.decisionModelCatalog ?? {
       async getCatalog() {
         return {
@@ -243,6 +261,8 @@ async function startTestAdminServer(options?: {
     store,
     settingsStore,
     karmaStore,
+    mcpStore,
+    reminderStore,
     ownerAuth,
     otherUserAuth,
     getReapplyCalls: () => reapplyCalls,
@@ -1108,5 +1128,264 @@ describe("createAdminServer", () => {
     });
     expect(fallbackRes.status).toBe(200);
     expect(settingsStore.get().karmaModel).toBe("custom/fallback-decision");
+  });
+
+  test("manages MCP servers (CRUD + test) without leaking secrets, surfaces toolsSummary, and cancels reminders", async () => {
+    const SECRET_VALUE = "Bearer super-secret-mcp-token-9876";
+    let customTestResult: "ok" | "error" = "ok";
+
+    const { handle, mcpStore, reminderStore, ownerAuth } =
+      await startTestAdminServer({
+        nowMs: () => NOW_SEC * 1000,
+        testMcpServer: async (serverId) => {
+          const existing = mcpStore!.getById(serverId);
+          if (!existing) {
+            return null;
+          }
+          if (customTestResult === "ok") {
+            return mcpStore!.recordDiscoveryResult(serverId, {
+              ok: true,
+              tools: [
+                { name: "search_docs", description: "Search documentation" },
+                { name: "list_issues", description: "List issues" },
+              ],
+            });
+          }
+          return mcpStore!.recordDiscoveryResult(serverId, {
+            ok: false,
+            error: "Remote host refused connection",
+          });
+        },
+      });
+
+    // Initially empty list
+    const list0 = await fetch(`${handle.url}/api/mcp/servers`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(list0.status).toBe(200);
+    expect(await list0.json()).toEqual({ servers: [] });
+
+    // Validation errors on create return 400 + validation_error + fieldErrors
+    const badCreate = await fetch(`${handle.url}/api/mcp/servers`, {
+      method: "POST",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Bad Server",
+        url: "ftp://invalid.example.com",
+      }),
+    });
+    expect(badCreate.status).toBe(400);
+    const badCreateBody = (await badCreate.json()) as {
+      code?: string;
+      fieldErrors?: Record<string, string>;
+    };
+    expect(badCreateBody.code).toBe("validation_error");
+    expect(badCreateBody.fieldErrors?.url).toBeDefined();
+
+    // Create MCP server with secret auth header
+    const createRes = await fetch(`${handle.url}/api/mcp/servers`, {
+      method: "POST",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "GitHub Docs",
+        url: "https://mcp.github.example/v1",
+        authHeaderName: "Authorization",
+        authHeaderValue: SECRET_VALUE,
+        toolAccessMode: "allowlist",
+        toolList: ["search_docs"],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createText = await createRes.text();
+    expect(createText).not.toContain(SECRET_VALUE);
+    const created = (JSON.parse(createText) as AdminMcpServerResponse).server;
+    expect(created.name).toBe("GitHub Docs");
+    expect(created.authHeaderName).toBe("Authorization");
+    expect(created.hasAuthHeader).toBe(true);
+    expect(created.authHeaderMasked).toBe("••••9876");
+    expect("authHeaderValue" in created).toBe(false);
+
+    // GET list never leaks secret
+    const list1 = await fetch(`${handle.url}/api/mcp/servers`, {
+      headers: { Authorization: ownerAuth },
+    });
+    const list1Text = await list1.text();
+    expect(list1Text).not.toContain(SECRET_VALUE);
+    const list1Body = JSON.parse(list1Text) as AdminMcpServersResponse;
+    expect(list1Body.servers).toHaveLength(1);
+
+    // POST /test records discovered tools & computes activeToolCount using allowlist
+    const testOkRes = await fetch(
+      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}/test`,
+      {
+        method: "POST",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(testOkRes.status).toBe(200);
+    const testOkText = await testOkRes.text();
+    expect(testOkText).not.toContain(SECRET_VALUE);
+    const testedOk = (JSON.parse(testOkText) as AdminMcpServerResponse).server;
+    expect(testedOk.lastStatus).toBe("ok");
+    expect(testedOk.discoveredTools).toHaveLength(2);
+    expect(testedOk.activeToolCount).toBe(1);
+
+    // PATCH preserves secret when authHeaderValue omitted, updates name & mode
+    const patchRes = await fetch(
+      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: ownerAuth,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "GitHub Docs Pro",
+          toolAccessMode: "all",
+        }),
+      },
+    );
+    expect(patchRes.status).toBe(200);
+    const patchText = await patchRes.text();
+    expect(patchText).not.toContain(SECRET_VALUE);
+    const patched = (JSON.parse(patchText) as AdminMcpServerResponse).server;
+    expect(patched.name).toBe("GitHub Docs Pro");
+    expect(patched.hasAuthHeader).toBe(true);
+    expect(patched.authHeaderMasked).toBe("••••9876");
+    expect(patched.activeToolCount).toBe(2);
+
+    // Test failure returns 200 with lastStatus === "error" and lastError
+    customTestResult = "error";
+    const testErrRes = await fetch(
+      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}/test`,
+      {
+        method: "POST",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(testErrRes.status).toBe(200);
+    const testedErr = ((await testErrRes.json()) as AdminMcpServerResponse)
+      .server;
+    expect(testedErr.lastStatus).toBe("error");
+    expect(testedErr.lastError).toBe("Remote host refused connection");
+
+    // Seed a reminder and verify /api/state toolsSummary + /api/reminders + cancel
+    const reminder = reminderStore!.create({
+      threadKey: "-1001",
+      chatId: -1001,
+      createdByName: "Alice",
+      message: "Check deployment health",
+      dueAt: NOW_SEC * 1000 + 3_600_000,
+    });
+
+    const stateRes = await fetch(`${handle.url}/api/state`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as AdminStateResponse;
+    expect(state.toolsSummary).toEqual({
+      enabled: true,
+      activeBuiltinCount: 3,
+      mcpServerCount: 1,
+      activeMcpServerCount: 1,
+      activeMcpToolCount: 2,
+      mcpErrorCount: 1,
+      pendingReminderCount: 1,
+    });
+
+    const remindersRes = await fetch(`${handle.url}/api/reminders`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(remindersRes.status).toBe(200);
+    const remindersBody = (await remindersRes.json()) as AdminRemindersResponse;
+    expect(remindersBody.reminders).toHaveLength(1);
+    expect(remindersBody.reminders[0]?.message).toBe("Check deployment health");
+
+    const cancelRes = await fetch(
+      `${handle.url}/api/reminders/${reminder.id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(await cancelRes.json()).toEqual({ cancelled: true });
+
+    // Cancelling again returns 404
+    const cancelAgain = await fetch(
+      `${handle.url}/api/reminders/${reminder.id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(cancelAgain.status).toBe(404);
+
+    // Invalid reminder ID returns 400
+    const badReminderId = await fetch(`${handle.url}/api/reminders/abc`, {
+      method: "DELETE",
+      headers: { Authorization: ownerAuth },
+    });
+    expect(badReminderId.status).toBe(400);
+
+    // Delete MCP server & verify 404 on repeat
+    const deleteRes = await fetch(
+      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(deleteRes.status).toBe(200);
+    expect(await deleteRes.json()).toEqual({ deleted: true });
+
+    const deleteAgain = await fetch(
+      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: ownerAuth },
+      },
+    );
+    expect(deleteAgain.status).toBe(404);
+  });
+
+  test("handles omitted mcpStore and reminderStore gracefully", async () => {
+    const { handle, ownerAuth } = await startTestAdminServer({
+      withToolsStores: false,
+    });
+
+    const mcpList = await fetch(`${handle.url}/api/mcp/servers`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(mcpList.status).toBe(200);
+    expect(await mcpList.json()).toEqual({ servers: [] });
+
+    const mcpCreate = await fetch(`${handle.url}/api/mcp/servers`, {
+      method: "POST",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Test", url: "https://mcp.example/v1" }),
+    });
+    expect(mcpCreate.status).toBe(503);
+
+    const remList = await fetch(`${handle.url}/api/reminders`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(remList.status).toBe(200);
+    expect(await remList.json()).toEqual({ reminders: [] });
+
+    const remCancel = await fetch(`${handle.url}/api/reminders/1`, {
+      method: "DELETE",
+      headers: { Authorization: ownerAuth },
+    });
+    expect(remCancel.status).toBe(503);
   });
 });

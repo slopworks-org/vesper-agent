@@ -1,5 +1,10 @@
 import type { KarmaUserState } from "../../karma-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
+import type {
+  AdminMcpServer,
+  AdminMcpServerCreateInput,
+  AdminMcpServerUpdateInput,
+} from "../types.ts";
 import { adminApi, ApiError } from "./api.ts";
 import {
   type AutosaveSnapshot,
@@ -18,7 +23,11 @@ import {
   resetAccessScreenState,
 } from "./screens/access.ts";
 import { renderContextScreen } from "./screens/context.ts";
-import type { DraftSaveMode, ScreenContext } from "./screens/context-types.ts";
+import type {
+  DraftSaveMode,
+  McpServerMutationResult,
+  ScreenContext,
+} from "./screens/context-types.ts";
 import {
   renderDiagnosticsScreen,
   setReapplyingGroupSettings,
@@ -30,6 +39,10 @@ import {
   renderKarmaUserScreen,
   resetKarmaScreenState,
 } from "./screens/karma.ts";
+import {
+  renderMcpServerScreen,
+  resetMcpServerScreenState,
+} from "./screens/mcp-server.ts";
 import { renderMediaScreen } from "./screens/media.ts";
 import { cleanupModelScreen, renderModelScreen } from "./screens/model.ts";
 import { renderPromptScreen } from "./screens/prompt.ts";
@@ -43,9 +56,12 @@ import {
   setThreadBusyAction,
   setThreadDetailLoading,
 } from "./screens/threads.ts";
+import { renderToolsScreen, resetToolsScreenState } from "./screens/tools.ts";
 import {
   type AppData,
   cloneRuntimeSettings,
+  computeToolsSummary,
+  createDefaultToolsSummary,
   type Route,
   validateDraftSettings,
 } from "./state.ts";
@@ -77,6 +93,8 @@ let validDecisionModelIds: ReadonlySet<string> | null = null;
 let modelCatalogPromise: Promise<void> | null = null;
 let karmaUsersPromise: Promise<void> | null = null;
 let decisionModelsPromise: Promise<void> | null = null;
+let mcpServersPromise: Promise<void> | null = null;
+let remindersPromise: Promise<void> | null = null;
 const modelEndpointsPromises = new Map<string, Promise<void>>();
 let isResetting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -242,6 +260,15 @@ function syncScreenResets(fromRoute: Route | undefined, toRoute: Route): void {
     toRoute.name !== "karma-user"
   ) {
     resetKarmaScreenState();
+  }
+  if (fromRoute?.name === "tools" && toRoute.name !== "tools") {
+    resetToolsScreenState();
+  }
+  if (
+    fromRoute?.name === "mcp-server" &&
+    (toRoute.name !== "mcp-server" || toRoute.serverId !== fromRoute.serverId)
+  ) {
+    resetMcpServerScreenState();
   }
 }
 
@@ -618,6 +645,14 @@ async function handleResetAllSettings(): Promise<void> {
     resetAccessScreenState();
     resetProviderScreenState();
     resetKarmaScreenState();
+    resetToolsScreenState();
+    resetMcpServerScreenState();
+    data.toolsSummary = computeToolsSummary(
+      data.draft,
+      data.toolsSummary,
+      data.mcpServersLoaded ? data.mcpServers : null,
+      data.reminders,
+    );
     haptics.success();
     renderCurrentScreen("none");
     syncChrome();
@@ -1307,6 +1342,421 @@ async function handleResetKarmaUser(userId: number): Promise<boolean> {
   }
 }
 
+function syncToolsSummary(currentData: AppData): void {
+  currentData.toolsSummary = computeToolsSummary(
+    currentData.draft,
+    currentData.toolsSummary,
+    currentData.mcpServersLoaded ? currentData.mcpServers : null,
+    currentData.reminders,
+  );
+}
+
+function rerenderToolsPreservingScroll(): void {
+  const active = currentRoute();
+  if (
+    active.name === "tools" ||
+    active.name === "mcp-server" ||
+    active.name === "home"
+  ) {
+    const scrollY = getScrollY();
+    renderCurrentScreen("none");
+    applyScrollTop(scrollY);
+  }
+}
+
+async function handleLoadMcpServers(force = false): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (!force && data.mcpServersLoaded) {
+    return;
+  }
+  if (mcpServersPromise && !force) {
+    return mcpServersPromise;
+  }
+
+  const currentData = data;
+  currentData.mcpServersLoading = true;
+  currentData.mcpServersError = null;
+  const routeOnStart = currentRoute();
+  const needsMcpServerLoadingRender =
+    routeOnStart.name === "mcp-server" &&
+    routeOnStart.serverId !== "new" &&
+    !currentData.mcpServers?.some((item) => item.id === routeOnStart.serverId);
+  if (routeOnStart.name === "tools" || needsMcpServerLoadingRender) {
+    rerenderToolsPreservingScroll();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.listMcpServers();
+      if (data !== currentData) {
+        return;
+      }
+      currentData.mcpServers = res.servers;
+      currentData.mcpServersLoaded = true;
+      currentData.mcpServersError = null;
+      syncToolsSummary(currentData);
+    } catch (error) {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.mcpServersError =
+        error instanceof Error ? error.message : "Failed to load MCP servers.";
+    } finally {
+      if (mcpServersPromise === request) {
+        mcpServersPromise = null;
+      }
+      if (data === currentData) {
+        currentData.mcpServersLoading = false;
+        const active = currentRoute();
+        if (
+          active.name === "tools" ||
+          active.name === "home" ||
+          (active.name === "mcp-server" &&
+            active.serverId !== "new" &&
+            !isTextEntryFocused())
+        ) {
+          rerenderToolsPreservingScroll();
+        }
+      }
+    }
+  })();
+
+  mcpServersPromise = request;
+  return request;
+}
+
+async function handleCreateMcpServer(
+  input: AdminMcpServerCreateInput,
+): Promise<McpServerMutationResult> {
+  if (!data || data.mcpBusy) {
+    return { ok: false, error: "Another operation is already in progress." };
+  }
+  const currentData = data;
+  currentData.mcpBusy = true;
+  const startScrollY = getScrollY();
+  renderCurrentScreen("none");
+  applyScrollTop(startScrollY);
+
+  let shouldBackfillMcpServers = false;
+
+  try {
+    const res = await adminApi.createMcpServer(input);
+    if (data !== currentData) {
+      return { ok: false, error: "Session changed." };
+    }
+    if (currentData.mcpServersLoaded) {
+      const existing = currentData.mcpServers ?? [];
+      currentData.mcpServers = [...existing, res.server];
+      syncToolsSummary(currentData);
+    } else {
+      currentData.mcpServers = [res.server];
+      currentData.toolsSummary = {
+        ...currentData.toolsSummary,
+        mcpServerCount: currentData.toolsSummary.mcpServerCount + 1,
+        activeMcpServerCount:
+          currentData.toolsSummary.activeMcpServerCount +
+          (res.server.enabled ? 1 : 0),
+        activeMcpToolCount:
+          currentData.toolsSummary.activeMcpToolCount +
+          (res.server.enabled ? res.server.activeToolCount : 0),
+        mcpErrorCount:
+          currentData.toolsSummary.mcpErrorCount +
+          (res.server.enabled && res.server.lastStatus === "error" ? 1 : 0),
+      };
+      shouldBackfillMcpServers = true;
+    }
+
+    const top = navStack.at(-1);
+    if (top?.route.name === "mcp-server" && top.route.serverId === "new") {
+      top.route = { name: "mcp-server", serverId: res.server.id };
+      replaceHistoryForCurrentRoute();
+    }
+    haptics.success();
+    showToast("MCP server added");
+    return { ok: true, server: res.server };
+  } catch (error) {
+    haptics.error();
+    if (error instanceof ApiError) {
+      return {
+        ok: false,
+        error: error.message,
+        fieldErrors: error.fieldErrors,
+      };
+    }
+    return {
+      ok: false,
+      error:
+        error instanceof Error ? error.message : "Failed to add MCP server.",
+    };
+  } finally {
+    if (data === currentData) {
+      currentData.mcpBusy = false;
+      renderCurrentScreen("none");
+      if (shouldBackfillMcpServers) {
+        void handleLoadMcpServers(true);
+      }
+    }
+  }
+}
+
+async function handleUpdateMcpServer(
+  id: string,
+  patch: AdminMcpServerUpdateInput,
+): Promise<McpServerMutationResult> {
+  if (!data || data.mcpBusy) {
+    return { ok: false, error: "Another operation is already in progress." };
+  }
+  const currentData = data;
+  currentData.mcpBusy = true;
+  const startScrollY = getScrollY();
+  renderCurrentScreen("none");
+  applyScrollTop(startScrollY);
+
+  try {
+    const res = await adminApi.updateMcpServer(id, patch);
+    if (data !== currentData) {
+      return { ok: false, error: "Session changed." };
+    }
+    const list = currentData.mcpServers ?? [];
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx >= 0) {
+      currentData.mcpServers = list.map((item) =>
+        item.id === id ? res.server : item,
+      );
+    } else {
+      currentData.mcpServers = [...list, res.server];
+    }
+    syncToolsSummary(currentData);
+    const active = currentRoute();
+    if (active.name === "mcp-server" && active.serverId === id) {
+      resetMcpServerScreenState();
+    }
+    haptics.success();
+    showToast("MCP server saved");
+    return { ok: true, server: res.server };
+  } catch (error) {
+    haptics.error();
+    if (error instanceof ApiError) {
+      return {
+        ok: false,
+        error: error.message,
+        fieldErrors: error.fieldErrors,
+      };
+    }
+    return {
+      ok: false,
+      error:
+        error instanceof Error ? error.message : "Failed to save MCP server.",
+    };
+  } finally {
+    if (data === currentData) {
+      currentData.mcpBusy = false;
+      const scrollY = getScrollY();
+      renderCurrentScreen("none");
+      applyScrollTop(scrollY);
+    }
+  }
+}
+
+async function handleDeleteMcpServer(id: string): Promise<boolean> {
+  if (!data || data.mcpBusy) {
+    return false;
+  }
+  const server = data.mcpServers?.find((item) => item.id === id);
+  const confirmed = await showDestructiveConfirm({
+    title: "Remove MCP Server?",
+    message: server
+      ? `Remove "${server.name}" and its cached tools?`
+      : "Remove this MCP server and its cached tools?",
+    confirmText: "Remove",
+  });
+  if (!confirmed || !data || data.mcpBusy) {
+    return false;
+  }
+
+  const currentData = data;
+  currentData.mcpBusy = true;
+  renderCurrentScreen("none");
+
+  try {
+    await adminApi.deleteMcpServer(id);
+    if (data !== currentData) {
+      return false;
+    }
+    currentData.mcpServers = (currentData.mcpServers ?? []).filter(
+      (item) => item.id !== id,
+    );
+    syncToolsSummary(currentData);
+    resetMcpServerScreenState();
+    haptics.success();
+    showToast("MCP server removed");
+    currentData.mcpBusy = false;
+    const active = currentRoute();
+    if (active.name === "mcp-server" && active.serverId === id) {
+      if (navStack.length > 1) {
+        goBack();
+      } else {
+        navigate({ name: "tools" });
+      }
+    } else {
+      renderCurrentScreen("none");
+    }
+    return true;
+  } catch (error) {
+    haptics.error();
+    await showNativeAlert(
+      error instanceof Error ? error.message : "Failed to remove MCP server.",
+    );
+    return false;
+  } finally {
+    if (data === currentData && currentData.mcpBusy) {
+      currentData.mcpBusy = false;
+      renderCurrentScreen("none");
+    }
+  }
+}
+
+async function handleTestMcpServer(id: string): Promise<AdminMcpServer | null> {
+  if (!data || data.mcpTestingId !== null || data.mcpBusy) {
+    return null;
+  }
+  const currentData = data;
+  currentData.mcpTestingId = id;
+  const startScrollY = getScrollY();
+  renderCurrentScreen("none");
+  applyScrollTop(startScrollY);
+
+  try {
+    const res = await adminApi.testMcpServer(id);
+    if (data !== currentData) {
+      return null;
+    }
+    const list = currentData.mcpServers ?? [];
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx >= 0) {
+      currentData.mcpServers = list.map((item) =>
+        item.id === id ? res.server : item,
+      );
+    } else {
+      currentData.mcpServers = [...list, res.server];
+    }
+    syncToolsSummary(currentData);
+    if (res.server.lastStatus === "ok") {
+      haptics.success();
+      const count = res.server.discoveredTools.length;
+      showToast(
+        `Connected · ${count} ${count === 1 ? "tool" : "tools"} discovered`,
+      );
+    } else {
+      haptics.error();
+      showToast("Connection check failed");
+    }
+    return res.server;
+  } catch (error) {
+    haptics.error();
+    await showNativeAlert(
+      error instanceof Error ? error.message : "Failed to test MCP server.",
+    );
+    return null;
+  } finally {
+    if (data === currentData) {
+      currentData.mcpTestingId = null;
+      const scrollY = getScrollY();
+      renderCurrentScreen("none");
+      applyScrollTop(scrollY);
+    }
+  }
+}
+
+async function handleLoadReminders(force = false): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (!force && data.reminders !== null) {
+    return;
+  }
+  if (remindersPromise && !force) {
+    return remindersPromise;
+  }
+
+  const currentData = data;
+  currentData.remindersLoading = true;
+  currentData.remindersError = null;
+  if (currentRoute().name === "tools") {
+    rerenderToolsPreservingScroll();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.listReminders();
+      if (data !== currentData) {
+        return;
+      }
+      currentData.reminders = res.reminders;
+      currentData.remindersError = null;
+      syncToolsSummary(currentData);
+      if (force) {
+        showToast("Reminders refreshed");
+      }
+    } catch (error) {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.remindersError =
+        error instanceof Error ? error.message : "Failed to load reminders.";
+    } finally {
+      if (remindersPromise === request) {
+        remindersPromise = null;
+      }
+      if (data === currentData) {
+        currentData.remindersLoading = false;
+        rerenderToolsPreservingScroll();
+      }
+    }
+  })();
+
+  remindersPromise = request;
+  return request;
+}
+
+async function handleCancelReminder(id: number): Promise<boolean> {
+  if (!data || data.reminderBusyId !== null) {
+    return false;
+  }
+  const currentData = data;
+  currentData.reminderBusyId = id;
+  rerenderToolsPreservingScroll();
+
+  try {
+    await adminApi.cancelReminder(id);
+    if (data !== currentData) {
+      return false;
+    }
+    currentData.reminders = (currentData.reminders ?? []).filter(
+      (item) => item.id !== id,
+    );
+    syncToolsSummary(currentData);
+    haptics.success();
+    showToast("Reminder cancelled");
+    return true;
+  } catch (error) {
+    haptics.error();
+    await showNativeAlert(
+      error instanceof Error ? error.message : "Failed to cancel reminder.",
+    );
+    return false;
+  } finally {
+    if (data === currentData) {
+      currentData.reminderBusyId = null;
+      rerenderToolsPreservingScroll();
+    }
+  }
+}
+
 function prefetchEndpointsForRoute(route: Route): void {
   if (!data) {
     return;
@@ -1330,6 +1780,15 @@ function prefetchEndpointsForRoute(route: Route): void {
     void handleLoadDecisionModels();
   } else if (route.name === "karma-user") {
     void handleLoadKarmaUserDetail(route.userId, true);
+  } else if (route.name === "tools") {
+    void handleLoadMcpServers();
+    if (data.draft.toolRemindersEnabled) {
+      void handleLoadReminders();
+    }
+  } else if (route.name === "mcp-server") {
+    if (route.serverId !== "new") {
+      void handleLoadMcpServers();
+    }
   }
 }
 
@@ -1445,7 +1904,8 @@ function handlePopState(event: PopStateEvent): void {
     (nextRoute.name === "thread-detail" &&
       previousTop?.route.name === "threads") ||
     (nextRoute.name === "provider" && previousTop?.route.name === "model") ||
-    (nextRoute.name === "karma-user" && previousTop?.route.name === "karma")
+    (nextRoute.name === "karma-user" && previousTop?.route.name === "karma") ||
+    (nextRoute.name === "mcp-server" && previousTop?.route.name === "tools")
   ) {
     navStack.push({
       route: nextRoute,
@@ -1535,7 +1995,40 @@ function createScreenContext(): ScreenContext {
       autosave.flush();
     },
     rerender: () => {
+      const active = document.activeElement;
+      let focusedFieldKey: string | null = null;
+      let selectionStart: number | null = null;
+      let selectionEnd: number | null = null;
+
+      if (active instanceof HTMLInputElement && active.dataset.fieldKey) {
+        focusedFieldKey = active.dataset.fieldKey;
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+      }
+
+      const scrollY = getScrollY();
       renderCurrentScreen("none");
+      applyScrollTop(scrollY);
+
+      if (focusedFieldKey) {
+        const nextInput = appEl.querySelector<HTMLInputElement>(
+          `input[data-field-key="${focusedFieldKey}"]`,
+        );
+        if (nextInput) {
+          nextInput.focus({ preventScroll: true });
+          if (selectionStart !== null && selectionEnd !== null) {
+            const len = nextInput.value.length;
+            try {
+              nextInput.setSelectionRange(
+                Math.min(selectionStart, len),
+                Math.min(selectionEnd, len),
+              );
+            } catch {
+              // Input types that disallow selection ranges can ignore this
+            }
+          }
+        }
+      }
       syncChrome();
     },
     showToast,
@@ -1551,6 +2044,13 @@ function createScreenContext(): ScreenContext {
     loadKarmaUserDetail: handleLoadKarmaUserDetail,
     adjustKarmaUser: handleAdjustKarmaUser,
     resetKarmaUser: handleResetKarmaUser,
+    loadMcpServers: handleLoadMcpServers,
+    createMcpServer: handleCreateMcpServer,
+    updateMcpServer: handleUpdateMcpServer,
+    deleteMcpServer: handleDeleteMcpServer,
+    testMcpServer: handleTestMcpServer,
+    loadReminders: handleLoadReminders,
+    cancelReminder: handleCancelReminder,
   };
 }
 
@@ -1604,6 +2104,12 @@ function renderCurrentScreen(
       break;
     case "karma-user":
       content = renderKarmaUserScreen(ctx, route.userId);
+      break;
+    case "tools":
+      content = renderToolsScreen(ctx);
+      break;
+    case "mcp-server":
+      content = renderMcpServerScreen(ctx, route.serverId);
       break;
     case "diagnostics":
       content = renderDiagnosticsScreen(ctx);
@@ -1667,6 +2173,17 @@ async function boot(): Promise<void> {
       karmaUserDetailLoading: null,
       karmaUserDetailError: null,
       karmaUserBusy: false,
+      toolsSummary: res.toolsSummary ?? createDefaultToolsSummary(res.settings),
+      mcpServers: null,
+      mcpServersLoaded: false,
+      mcpServersLoading: false,
+      mcpServersError: null,
+      reminders: null,
+      remindersLoading: false,
+      remindersError: null,
+      mcpBusy: false,
+      mcpTestingId: null,
+      reminderBusyId: null,
     };
     serverErrors = {};
     validModelIds = null;
@@ -1674,6 +2191,8 @@ async function boot(): Promise<void> {
     modelCatalogPromise = null;
     karmaUsersPromise = null;
     decisionModelsPromise = null;
+    mcpServersPromise = null;
+    remindersPromise = null;
     modelEndpointsPromises.clear();
     const initialRoute = applyInitialRouteFromQuery();
     if (initialRoute.name === "access") {
@@ -1684,6 +2203,12 @@ async function boot(): Promise<void> {
     }
     if (initialRoute.name === "karma" || initialRoute.name === "karma-user") {
       resetKarmaScreenState();
+    }
+    if (initialRoute.name === "tools") {
+      resetToolsScreenState();
+    }
+    if (initialRoute.name === "mcp-server") {
+      resetMcpServerScreenState();
     }
     if (initialRoute.name === "thread-detail") {
       void handleLoadThreadDetail(initialRoute.threadKey, {
