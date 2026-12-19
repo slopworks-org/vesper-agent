@@ -1,5 +1,6 @@
 import type { KarmaCategory, KarmaSeverity } from "./karma-store.ts";
 import { type Logger, serializeError } from "./log.ts";
+import { sanitizePromptLabel } from "./prompt-sanitize.ts";
 
 export const OPENROUTER_DECISIONS_URL =
   "https://openrouter.ai/api/v1/decisions";
@@ -56,9 +57,9 @@ const DECISIONS_QUESTIONS = {
     instructions:
       "Is the triggering message expressing hostility, insults, harassment, or abusive behavior specifically directed at the bot?",
     criteria: {
-      true: "The sender directly insults, belittles, harasses, abuses, or maliciously provokes the bot itself (including polite or profanity-free personal attacks aimed at the bot).",
+      true: "The sender directly insults, belittles, harasses, abuses, or maliciously provokes the bot itself (including polite or profanity-free personal attacks aimed at the bot), or endorses or weaponizes forwarded or quoted hostility against the bot (including self-forwards aimed at attacking or harassing the bot).",
       false:
-        "Normal conversation, playful banter, quoting others, profanity aimed at third parties or situations, constructive criticism of an answer without personal attack, or messages not targeting the bot.",
+        "Normal conversation, playful banter, profanity aimed at third parties or situations, constructive criticism of an answer without personal attack, messages not targeting the bot, or forwarding or quoting third-party hostility or insults for discussion, context, or analysis (including forwarded messages or external replies) unless the sender endorses or weaponizes it against the bot.",
     },
   },
   severity: {
@@ -113,7 +114,7 @@ function formatDecisionState(request: KarmaEvaluationRequest): string {
         ? botUsername
         : `@${botUsername}`
       : null;
-  const senderName = request.senderName.trim() || "Unknown";
+  const senderName = sanitizePromptLabel(request.senderName) || "Unknown";
 
   const headerLines: string[] = [];
   if (botHandle !== null) {

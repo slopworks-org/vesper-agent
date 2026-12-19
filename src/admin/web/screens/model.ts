@@ -397,13 +397,80 @@ export function cleanupModelScreen(): void {
   screenAbortController = null;
 }
 
+interface DisplayInputModality {
+  key: string;
+  label: string;
+}
+
+const INPUT_MODALITY_LABELS: Readonly<Record<string, string>> = {
+  image: "Vision",
+  audio: "Audio",
+  video: "Video",
+  file: "Files",
+};
+
+const INPUT_MODALITY_ORDER = ["image", "audio", "video", "file"] as const;
+
+function formatModalityLabel(modality: string): string {
+  const known = INPUT_MODALITY_LABELS[modality];
+  if (known) {
+    return known;
+  }
+  return modality.charAt(0).toUpperCase() + modality.slice(1);
+}
+
+function getDisplayInputModalities(
+  model: Pick<AdminModelInfo, "inputModalities" | "supportsImages">,
+): DisplayInputModality[] {
+  const rawModalities =
+    model.inputModalities !== undefined
+      ? model.inputModalities
+      : model.supportsImages
+        ? ["image"]
+        : [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of rawModalities) {
+    const key = item.trim().toLowerCase();
+    if (!key || key === "text" || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    normalized.push(key);
+  }
+  normalized.sort((a, b) => {
+    const aIdx = INPUT_MODALITY_ORDER.indexOf(
+      a as (typeof INPUT_MODALITY_ORDER)[number],
+    );
+    const bIdx = INPUT_MODALITY_ORDER.indexOf(
+      b as (typeof INPUT_MODALITY_ORDER)[number],
+    );
+    if (aIdx !== -1 && bIdx !== -1) {
+      return aIdx - bIdx;
+    }
+    if (aIdx !== -1) {
+      return -1;
+    }
+    if (bIdx !== -1) {
+      return 1;
+    }
+    return 0;
+  });
+
+  return normalized.map((key) => ({
+    key,
+    label: formatModalityLabel(key),
+  }));
+}
+
 function formatResolvedModelSummary(model: AdminModelInfo): string {
   const parts = [model.name];
   if (model.contextLength !== null) {
     parts.push(`${formatCompactNumber(model.contextLength)} ctx`);
   }
-  if (model.supportsImages) {
-    parts.push("Vision");
+  const modalities = getDisplayInputModalities(model);
+  if (modalities.length > 0) {
+    parts.push(modalities.map((m) => m.label).join(", "));
   }
   return parts.join(" · ");
 }
@@ -584,6 +651,7 @@ function createModelCombobox(options: {
         option.classList.add("tg-model-option--active");
       }
 
+      const body = el("div", "tg-model-option-body");
       const top = el("div", "tg-model-option-top");
       top.appendChild(el("span", "tg-model-option-name", model.name));
 
@@ -597,19 +665,22 @@ function createModelCombobox(options: {
           ),
         );
       }
-      if (model.supportsImages) {
-        badges.appendChild(
-          el("span", "tg-model-badge tg-model-badge--vision", "Vision"),
-        );
-      }
-      if (isSelected) {
-        badges.insertAdjacentHTML("beforeend", SUGGESTION_CHECKMARK_SVG);
+      for (const modality of getDisplayInputModalities(model)) {
+        const badgeClass =
+          modality.key === "image"
+            ? "tg-model-badge tg-model-badge--vision"
+            : "tg-model-badge tg-model-badge--modality";
+        badges.appendChild(el("span", badgeClass, modality.label));
       }
       if (badges.childNodes.length > 0) {
         top.appendChild(badges);
       }
 
-      option.append(top, el("span", "tg-model-option-id", model.id));
+      body.append(top, el("span", "tg-model-option-id", model.id));
+      option.appendChild(body);
+      if (isSelected) {
+        option.insertAdjacentHTML("beforeend", SUGGESTION_CHECKMARK_SVG);
+      }
 
       option.addEventListener("mousedown", (event) => {
         // Prevent blur before click so touch & desktop taps always select cleanly.

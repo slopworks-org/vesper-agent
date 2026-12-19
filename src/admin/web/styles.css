@@ -33,6 +33,7 @@
   --status-ok: #34c759;
   --status-warn: #ff9500;
   --budget-summary: #af52de;
+  --modality-badge: #8944ab;
   --shimmer-base: color-mix(in srgb, var(--hint) 16%, transparent);
   --shimmer-highlight: color-mix(in srgb, var(--hint) 28%, transparent);
 
@@ -75,6 +76,7 @@
   --switch-track-on: #30d158;
   --status-ok: #30d158;
   --status-warn: #ff9f0a;
+  --modality-badge: #cf8cf9;
 }
 
 *,
@@ -1252,9 +1254,7 @@ textarea {
   font-size: 12.5px;
   line-height: 1.35;
   color: var(--subtitle);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1278,8 +1278,8 @@ textarea {
 .tg-model-option {
   position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 10px;
   width: 100%;
   padding: 9px 16px;
   border: 0;
@@ -1287,6 +1287,14 @@ textarea {
   text-align: left;
   color: var(--text);
   cursor: pointer;
+}
+
+.tg-model-option-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .tg-model-option + .tg-model-option::before {
@@ -1323,14 +1331,15 @@ textarea {
 
 .tg-model-option-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
   min-width: 0;
 }
 
 .tg-model-option-name {
-  flex: 1 1 auto;
+  flex: 1 1 150px;
   min-width: 0;
   font-size: 15px;
   font-weight: 500;
@@ -1343,9 +1352,10 @@ textarea {
 
 .tg-model-option-badges {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
+  gap: 4px 5px;
+  max-width: 100%;
 }
 
 .tg-model-badge {
@@ -1357,11 +1367,21 @@ textarea {
   font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--hint) 16%, transparent);
   color: var(--subtitle);
+  white-space: nowrap;
 }
 
 .tg-model-badge--vision {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent);
+}
+
+.tg-model-badge--modality {
+  background: color-mix(in srgb, var(--modality-badge) 14%, transparent);
+  color: var(--modality-badge);
+}
+
+:root[data-color-scheme="dark"] .tg-model-badge--modality {
+  background: color-mix(in srgb, var(--modality-badge) 18%, transparent);
 }
 
 .tg-model-option-check {

@@ -14,6 +14,7 @@ export type ChatEventRole = "user" | "assistant";
 export type CompactionTier = 1 | 2;
 export type ImageAttachmentKind =
   "photo" | "document" | "document_thumbnail" | "sticker";
+export type AttachmentSourceRole = "primary" | "reply" | "external_reply";
 
 export interface ChatThreadStoreOptions {
   maxContextChars?: number | undefined;
@@ -88,6 +89,8 @@ export interface AppendChatAttachmentInput {
   fileSize?: number | undefined;
   hasSpoiler?: boolean | undefined;
   mediaGroupId?: string | undefined;
+  originTelegramMessageId?: number | null | undefined;
+  sourceRole?: AttachmentSourceRole | null | undefined;
 }
 
 export interface AppendChatEventInput {
@@ -104,6 +107,7 @@ export interface AppendChatEventInput {
   isTrigger?: boolean | undefined;
   triggerGroup?: string | undefined;
   attachments?: readonly AppendChatAttachmentInput[] | undefined;
+  supersedePriorMessageAttachments?: boolean | undefined;
 }
 
 export interface AppendChatEventResult {
@@ -115,6 +119,8 @@ export interface StoredAttachment {
   id: number;
   eventSeq: number;
   telegramMessageId?: number | undefined;
+  originTelegramMessageId?: number | undefined;
+  sourceRole?: AttachmentSourceRole | undefined;
   kind: ImageAttachmentKind;
   fileId: string;
   fileUniqueId: string;
@@ -339,6 +345,8 @@ interface AttachmentRow {
   id: number;
   event_seq: number;
   telegram_message_id: number | null;
+  origin_telegram_message_id: number | null;
+  source_role: AttachmentSourceRole | null;
   kind: ImageAttachmentKind;
   file_id: string;
   file_unique_id: string;
@@ -407,6 +415,8 @@ export class ChatThreadStore {
       number | null,
       number,
       string | null,
+      number | null,
+      AttachmentSourceRole | null,
     ]
   >;
   private readonly upsertThreadStmt: Statement<
@@ -436,6 +446,14 @@ export class ChatThreadStore {
   private readonly selectAttachmentsStmt: Statement<
     AttachmentRow,
     [string, number]
+  >;
+  private readonly selectActiveMessageAttachmentsStmt: Statement<
+    AttachmentRow,
+    [string, number, number]
+  >;
+  private readonly supersedeMessageAttachmentsStmt: Statement<
+    never,
+    [number, string, number, number, number]
   >;
   private readonly hasActiveAttachmentStmt: Statement<
     { found: number },
@@ -539,7 +557,10 @@ export class ChatThreadStore {
         height INTEGER,
         file_size INTEGER,
         has_spoiler INTEGER NOT NULL DEFAULT 0,
-        media_group_id TEXT
+        media_group_id TEXT,
+        superseded_by_seq INTEGER,
+        origin_telegram_message_id INTEGER,
+        source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'))
       );
 
       CREATE INDEX IF NOT EXISTS idx_chat_event_attachments_event_seq
@@ -589,6 +610,34 @@ export class ChatThreadStore {
       this.db.run("ALTER TABLE chat_events ADD COLUMN trigger_group TEXT;");
     }
 
+    // Additive migrations for attachment provenance and superseding columns.
+    const attachmentColumns = this.db
+      .prepare<{ name: string }, []>(
+        "PRAGMA table_info(chat_event_attachments)",
+      )
+      .all();
+    if (
+      !attachmentColumns.some((column) => column.name === "superseded_by_seq")
+    ) {
+      this.db.run(
+        "ALTER TABLE chat_event_attachments ADD COLUMN superseded_by_seq INTEGER;",
+      );
+    }
+    if (
+      !attachmentColumns.some(
+        (column) => column.name === "origin_telegram_message_id",
+      )
+    ) {
+      this.db.run(
+        "ALTER TABLE chat_event_attachments ADD COLUMN origin_telegram_message_id INTEGER;",
+      );
+    }
+    if (!attachmentColumns.some((column) => column.name === "source_role")) {
+      this.db.run(
+        "ALTER TABLE chat_event_attachments ADD COLUMN source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'));",
+      );
+    }
+
     this.insertEventStmt = this.db.prepare(`
       INSERT OR IGNORE INTO chat_events (
         thread_key,
@@ -618,8 +667,10 @@ export class ChatThreadStore {
         height,
         file_size,
         has_spoiler,
-        media_group_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        media_group_id,
+        origin_telegram_message_id,
+        source_role
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     this.upsertThreadStmt = this.db.prepare(`
@@ -673,7 +724,7 @@ export class ChatThreadStore {
         (
           SELECT COUNT(*)
           FROM chat_event_attachments a
-          WHERE a.event_seq = e.seq
+          WHERE a.event_seq = e.seq AND a.superseded_by_seq IS NULL
         ) AS attachment_count
       FROM chat_events e
       WHERE e.thread_key = ? AND e.seq >= ?
@@ -686,6 +737,8 @@ export class ChatThreadStore {
         a.id,
         a.event_seq,
         e.telegram_message_id,
+        a.origin_telegram_message_id,
+        a.source_role,
         a.kind,
         a.file_id,
         a.file_unique_id,
@@ -698,15 +751,61 @@ export class ChatThreadStore {
         a.media_group_id
       FROM chat_event_attachments a
       INNER JOIN chat_events e ON e.seq = a.event_seq
-      WHERE e.thread_key = ? AND e.seq >= ?
+      WHERE e.thread_key = ? AND e.seq >= ? AND a.superseded_by_seq IS NULL
       ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
+    `);
+
+    this.selectActiveMessageAttachmentsStmt = this.db.prepare(`
+      SELECT
+        a.id,
+        a.event_seq,
+        e.telegram_message_id,
+        a.origin_telegram_message_id,
+        a.source_role,
+        a.kind,
+        a.file_id,
+        a.file_unique_id,
+        a.mime_type,
+        a.file_name,
+        a.width,
+        a.height,
+        a.file_size,
+        a.has_spoiler,
+        a.media_group_id
+      FROM chat_event_attachments a
+      INNER JOIN chat_events e ON e.seq = a.event_seq
+      WHERE e.thread_key = ?
+        AND e.seq >= ?
+        AND e.telegram_message_id = ?
+        AND a.superseded_by_seq IS NULL
+        AND (a.source_role IS NULL OR a.source_role = 'primary')
+      ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
+    `);
+
+    this.supersedeMessageAttachmentsStmt = this.db.prepare(`
+      UPDATE chat_event_attachments
+      SET superseded_by_seq = ?
+      WHERE superseded_by_seq IS NULL
+        AND (source_role IS NULL OR source_role = 'primary')
+        AND event_seq IN (
+          SELECT seq
+          FROM chat_events
+          WHERE thread_key = ?
+            AND seq >= ?
+            AND telegram_message_id = ?
+            AND seq != ?
+        )
     `);
 
     this.hasActiveAttachmentStmt = this.db.prepare(`
       SELECT 1 AS found
       FROM chat_events e
       INNER JOIN chat_event_attachments a ON a.event_seq = e.seq
-      WHERE e.thread_key = ? AND e.seq >= ? AND e.telegram_message_id = ?
+      WHERE e.thread_key = ?
+        AND e.seq >= ?
+        AND e.telegram_message_id = ?
+        AND a.superseded_by_seq IS NULL
+        AND (a.source_role IS NULL OR a.source_role = 'primary')
       LIMIT 1
     `);
 
@@ -1001,6 +1100,18 @@ export class ChatThreadStore {
         createdAt,
         input.chatTitle?.trim() || null,
       );
+
+      if (
+        input.supersedePriorMessageAttachments &&
+        input.telegramMessageId !== undefined
+      ) {
+        this.supersedeAttachmentsInTx(
+          input.threadKey,
+          input.telegramMessageId,
+          seq,
+        );
+      }
+
       return { inserted: true, seq };
     })();
   }
@@ -1044,8 +1155,58 @@ export class ChatThreadStore {
         attachment.fileSize ?? null,
         attachment.hasSpoiler ? 1 : 0,
         attachment.mediaGroupId ?? null,
+        attachment.originTelegramMessageId ?? null,
+        attachment.sourceRole ?? null,
       );
     }
+  }
+
+  private supersedeAttachmentsInTx(
+    threadKey: string,
+    telegramMessageId: number,
+    supersededBySeq: number,
+  ): number {
+    const thread = this.selectThreadStmt.get(threadKey);
+    if (!thread) {
+      return 0;
+    }
+    const result = this.supersedeMessageAttachmentsStmt.run(
+      supersededBySeq,
+      threadKey,
+      thread.start_seq,
+      telegramMessageId,
+      supersededBySeq,
+    );
+    return result.changes;
+  }
+
+  getActiveAttachmentsForMessage(
+    threadKey: string,
+    telegramMessageId: number,
+  ): StoredAttachment[] {
+    return this.db.transaction(() => {
+      const thread = this.selectThreadStmt.get(threadKey);
+      if (!thread) {
+        return [];
+      }
+      return this.selectActiveMessageAttachmentsStmt
+        .all(threadKey, thread.start_seq, telegramMessageId)
+        .map(mapAttachmentRow);
+    })();
+  }
+
+  supersedeAttachmentsForMessage(
+    threadKey: string,
+    telegramMessageId: number,
+    supersededBySeq: number,
+  ): number {
+    return this.db.transaction(() =>
+      this.supersedeAttachmentsInTx(
+        threadKey,
+        telegramMessageId,
+        supersededBySeq,
+      ),
+    )();
   }
 
   hasActiveEventWithAttachments(
@@ -1274,6 +1435,8 @@ function mapAttachmentRow(row: AttachmentRow): StoredAttachment {
     id: row.id,
     eventSeq: row.event_seq,
     telegramMessageId: row.telegram_message_id ?? undefined,
+    originTelegramMessageId: row.origin_telegram_message_id ?? undefined,
+    sourceRole: row.source_role ?? undefined,
     kind: row.kind,
     fileId: row.file_id,
     fileUniqueId: row.file_unique_id,
@@ -1479,11 +1642,11 @@ function appendTextToParts(
   }
 }
 
+const RESERVED_SECTION_HEADER_RE =
+  /^([\p{Zs}\t\p{Cf}]*)(\[(?:Background group chat|Triggering message|Conversation memory[^\r\n\]]*|End of conversation memory|Earlier background|Recent episodes[^\r\n\]]*|Internal guidance[^\r\n\]]*)\])/gimu;
+
 function sanitizeSectionContent(content: string): string {
-  return content.replace(
-    /^([ \t]*)(\[(?:Background group chat|Triggering message)\][ \t]*)$/gim,
-    "$1\\$2",
-  );
+  return content.replace(RESERVED_SECTION_HEADER_RE, "$1\\$2");
 }
 
 function appendRowGroupToParts(
@@ -1570,13 +1733,18 @@ function coalescePromptMessages(
       return { role, content, parts };
     }
 
-    const content = group.map((row) => row.content).join("\n");
+    const shouldSanitize = role === "user";
+    const content = group
+      .map((row) =>
+        shouldSanitize ? sanitizeSectionContent(row.content) : row.content,
+      )
+      .join("\n");
     if (!hasAnyAttachments) {
       return { role, content };
     }
 
     const parts: PromptMessagePart[] = [];
-    appendRowGroupToParts(parts, group, attachmentsByEventSeq);
+    appendRowGroupToParts(parts, group, attachmentsByEventSeq, shouldSanitize);
     return { role, content, parts };
   });
 }

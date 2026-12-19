@@ -126,11 +126,32 @@ function normalizeReasoningInfo(
   };
 }
 
+function normalizeInputModalities(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const modalities: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      continue;
+    }
+    const normalized = item.trim().toLowerCase();
+    if (!normalized || seen.has(normalized)) {
+      continue;
+    }
+    seen.add(normalized);
+    modalities.push(normalized);
+  }
+  return modalities;
+}
+
 function normalizeModelInfo(raw: {
   id: unknown;
   name?: unknown;
   contextLength?: unknown;
   supportsImages?: unknown;
+  inputModalities?: unknown;
   reasoning?: unknown;
 }): AdminModelInfo | null {
   if (typeof raw.id !== "string") {
@@ -151,13 +172,21 @@ function normalizeModelInfo(raw: {
       ? Math.trunc(raw.contextLength)
       : null;
 
+  const normalizedModalities = normalizeInputModalities(raw.inputModalities);
+  const supportsImages =
+    Boolean(raw.supportsImages) ||
+    (normalizedModalities !== undefined &&
+      normalizedModalities.includes("image"));
   const normalizedReasoning = normalizeReasoningInfo(raw.reasoning);
 
   return {
     id,
     name,
     contextLength,
-    supportsImages: Boolean(raw.supportsImages),
+    supportsImages,
+    ...(normalizedModalities !== undefined
+      ? { inputModalities: normalizedModalities }
+      : {}),
     ...(normalizedReasoning !== undefined
       ? { reasoning: normalizedReasoning }
       : {}),
@@ -232,10 +261,12 @@ export async function fetchOpenRouterModels(
       continue;
     }
     const item = entry as RawOpenRouterModel;
-    const inputModalities =
+    const rawInputModalities =
       typeof item.architecture === "object" && item.architecture !== null
         ? item.architecture.input_modalities
         : undefined;
+    const normalizedInputModalities =
+      normalizeInputModalities(rawInputModalities);
     const supportsReasoningParam =
       Array.isArray(item.supported_parameters) &&
       item.supported_parameters.includes("reasoning");
@@ -254,8 +285,8 @@ export async function fetchOpenRouterModels(
       id: item.id,
       name: item.name,
       contextLength: item.context_length,
-      supportsImages:
-        Array.isArray(inputModalities) && inputModalities.includes("image"),
+      supportsImages: normalizedInputModalities?.includes("image") ?? false,
+      inputModalities: normalizedInputModalities,
       reasoning: rawReasoning,
     });
     if (normalized) {

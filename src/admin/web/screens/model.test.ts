@@ -893,4 +893,137 @@ describe("admin model screen reasoning effort and service tier pickers", () => {
     expect(h.ctx.data.draft.modelReasoningEffort).toBeNull();
     expect(h.toasts).toEqual(["Reasoning effort reset for new model"]);
   });
+
+  test("renders input modality badges in dropdown options and closed summary with supportsImages fallback", () => {
+    const modelCatalog: AdminModelInfo[] = [
+      {
+        id: "google/gemini-2.5-pro",
+        name: "Google: Gemini 2.5 Pro",
+        contextLength: 1_048_576,
+        supportsImages: true,
+        inputModalities: ["text", "file", "video", "image", "audio"],
+      },
+      {
+        id: "anthropic/claude-sonnet-4.6",
+        name: "Anthropic: Claude Sonnet 4.6",
+        contextLength: 1_000_000,
+        supportsImages: true,
+        inputModalities: ["text", "image", "file"],
+      },
+      {
+        id: "vendor/legacy-vision",
+        name: "Legacy Vision Model",
+        contextLength: 128_000,
+        supportsImages: true,
+      },
+      {
+        id: "vendor/text-only",
+        name: "Text Only Model",
+        contextLength: 64_000,
+        supportsImages: false,
+        inputModalities: ["text"],
+      },
+      {
+        id: "vendor/custom-modality",
+        name: "Custom Modality Model",
+        contextLength: 64_000,
+        supportsImages: false,
+        inputModalities: ["text", "sensor"],
+      },
+    ];
+
+    // Closed summary includes all non-text modalities in canonical order
+    const geminiHarness = createHarness({
+      settings: { model: "google/gemini-2.5-pro" },
+      modelCatalog,
+    });
+    const geminiMeta = geminiHarness.getRoot().querySelector(".tg-model-meta")!;
+    expect(geminiMeta.hidden).toBe(false);
+    expect(geminiMeta.textContent).toBe(
+      "Google: Gemini 2.5 Pro · 1.0M ctx · Vision, Audio, Video, Files",
+    );
+
+    // Closed summary falls back to supportsImages when inputModalities is omitted
+    const legacyHarness = createHarness({
+      settings: { model: "vendor/legacy-vision" },
+      modelCatalog,
+    });
+    expect(
+      legacyHarness.getRoot().querySelector(".tg-model-meta")?.textContent,
+    ).toBe("Legacy Vision Model · 128k ctx · Vision");
+
+    // Closed summary omits modalities for text-only models
+    const textOnlyHarness = createHarness({
+      settings: { model: "vendor/text-only" },
+      modelCatalog,
+    });
+    expect(
+      textOnlyHarness.getRoot().querySelector(".tg-model-meta")?.textContent,
+    ).toBe("Text Only Model · 64k ctx");
+
+    // Open dropdown by clearing primary model input so all models render
+    const clearBtn = geminiHarness
+      .getRoot()
+      .querySelector(".tg-model-clear-btn")!;
+    clearBtn.click();
+
+    const options = geminiHarness.getRoot().querySelectorAll('[role="option"]');
+    const findOption = (id: string) =>
+      options.find(
+        (opt) => opt.querySelector(".tg-model-option-id")?.textContent === id,
+      )!;
+
+    // Gemini option: context badge + Vision accent badge + Audio/Video/Files modality badges
+    const geminiOpt = findOption("google/gemini-2.5-pro");
+    expect(
+      geminiOpt
+        .querySelectorAll(".tg-model-badge")
+        .map((badge) => badge.textContent),
+    ).toEqual(["1.0M", "Vision", "Audio", "Video", "Files"]);
+    expect(
+      geminiOpt
+        .querySelectorAll(".tg-model-badge--vision")
+        .map((badge) => badge.textContent),
+    ).toEqual(["Vision"]);
+    expect(
+      geminiOpt
+        .querySelectorAll(".tg-model-badge--modality")
+        .map((badge) => badge.textContent),
+    ).toEqual(["Audio", "Video", "Files"]);
+
+    // Claude option: context + Vision + Files
+    const claudeOpt = findOption("anthropic/claude-sonnet-4.6");
+    expect(
+      claudeOpt
+        .querySelectorAll(".tg-model-badge")
+        .map((badge) => badge.textContent),
+    ).toEqual(["1M", "Vision", "Files"]);
+
+    // Legacy option (omitted inputModalities, supportsImages: true): falls back to Vision
+    const legacyOpt = findOption("vendor/legacy-vision");
+    expect(
+      legacyOpt
+        .querySelectorAll(".tg-model-badge")
+        .map((badge) => badge.textContent),
+    ).toEqual(["128k", "Vision"]);
+    expect(legacyOpt.querySelectorAll(".tg-model-badge--vision")).toHaveLength(
+      1,
+    );
+
+    // Text-only option: context badge only (no "Text" badge)
+    const textOnlyOpt = findOption("vendor/text-only");
+    expect(
+      textOnlyOpt
+        .querySelectorAll(".tg-model-badge")
+        .map((badge) => badge.textContent),
+    ).toEqual(["64k"]);
+
+    // Custom unknown modality is capitalized with modality styling
+    const customOpt = findOption("vendor/custom-modality");
+    expect(
+      customOpt
+        .querySelectorAll(".tg-model-badge--modality")
+        .map((badge) => badge.textContent),
+    ).toEqual(["Sensor"]);
+  });
 });

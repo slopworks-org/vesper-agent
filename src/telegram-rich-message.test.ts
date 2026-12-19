@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { RichMessage } from "grammy/types";
+import type { RichMessage, RichText } from "grammy/types";
 import {
   extractRichMessageText,
+  extractRichTextsText,
   MAX_PLAIN_MESSAGE_CHARS,
   MAX_RICH_MESSAGE_BLOCKS,
   MAX_RICH_MESSAGE_CHARS,
@@ -1344,5 +1345,41 @@ describe("prepareRichMessageChunks - adversarial audit regressions", () => {
         "![now](tg://time?unix=1647531900&format=r&format=wDT)",
       ),
     ).toEqual(["now"]);
+  });
+});
+
+describe("extractRichTextsText", () => {
+  test("returns empty string for undefined, empty, or whitespace-only entries", () => {
+    expect(extractRichTextsText(undefined)).toBe("");
+    expect(extractRichTextsText([])).toBe("");
+    expect(extractRichTextsText(["   ", { type: "anchor", name: "a" }])).toBe(
+      "",
+    );
+  });
+
+  test("extracts and joins formatted RichText nodes from TextQuote.rich_texts", () => {
+    const richTexts: RichText[] = [
+      ["Hello ", { type: "bold", text: { type: "italic", text: "world" } }],
+      "   ",
+      [
+        { type: "mathematical_expression", expression: "E = mc^2" },
+        " ",
+        {
+          type: "custom_emoji",
+          custom_emoji_id: "42",
+          alternative_text: "🔥",
+        },
+      ],
+      {
+        type: "date_time",
+        text: "tomorrow",
+        unix_time: 1_700_000_000,
+        date_time_format: "wDT",
+      },
+    ];
+
+    expect(extractRichTextsText(richTexts)).toBe(
+      "Hello world\nE = mc^2 🔥\ntomorrow",
+    );
   });
 });
