@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { backupSqliteDatabase } from "./db-backup.ts";
+import { backupSqliteDatabase, runDbBackupCli } from "./db-backup.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
 let tempDir: string | undefined;
@@ -72,5 +72,28 @@ describe("backupSqliteDatabase", () => {
     expect(() => backupSqliteDatabase(join(dir, "missing.sqlite"))).toThrow(
       "not found",
     );
+  });
+
+  test("runDbBackupCli returns 0 on success and 1 on failure", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vesper-backup-cli-"));
+    tempDir = dir;
+    const dbPath = join(dir, "vesper.sqlite");
+    const backupPath = join(dir, "cli-backup.sqlite");
+    const store = new ChatThreadStore(dbPath);
+    store.close();
+
+    const prevDbPath = Bun.env.DATABASE_PATH;
+    Bun.env.DATABASE_PATH = dbPath;
+    try {
+      expect(runDbBackupCli([backupPath])).toBe(0);
+      expect(existsSync(backupPath)).toBe(true);
+      expect(runDbBackupCli([backupPath])).toBe(1);
+    } finally {
+      if (prevDbPath === undefined) {
+        delete Bun.env.DATABASE_PATH;
+      } else {
+        Bun.env.DATABASE_PATH = prevDbPath;
+      }
+    }
   });
 });

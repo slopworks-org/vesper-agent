@@ -1,5 +1,4 @@
 import { statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import type { Server } from "bun";
 import pkg from "../../package.json";
 import { isChatAllowed } from "../access-control.ts";
@@ -21,6 +20,9 @@ import { ReminderStore, type StoredReminder } from "../reminder-store.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { discoverMcpTools, isMcpToolAllowed } from "../tools/mcp-client.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
+import adminHtml from "./web/index.html" with { type: "text" };
+import adminCss from "./web/styles.css" with { type: "text" };
+import { loadAdminClientJs } from "./web-bundle.ts";
 import {
   createOpenRouterEndpointsCatalog,
   type OpenRouterModelEndpointsLoader,
@@ -136,27 +138,8 @@ interface CompiledWebAssets {
 let cachedAssetsPromise: Promise<CompiledWebAssets> | undefined;
 
 async function loadWebAssets(): Promise<CompiledWebAssets> {
-  const htmlPath = fileURLToPath(new URL("./web/index.html", import.meta.url));
-  const cssPath = fileURLToPath(new URL("./web/styles.css", import.meta.url));
-  const entryPath = fileURLToPath(new URL("./web/main.ts", import.meta.url));
-
-  const [html, css, buildResult] = await Promise.all([
-    Bun.file(htmlPath).text(),
-    Bun.file(cssPath).text(),
-    Bun.build({
-      entrypoints: [entryPath],
-      target: "browser",
-      minify: true,
-    }),
-  ]);
-
-  if (!buildResult.success || buildResult.outputs.length === 0) {
-    const details = buildResult.logs.map((log) => log.message).join("; ");
-    throw new Error(`Failed to bundle admin Mini App: ${details || "unknown"}`);
-  }
-
-  const js = await buildResult.outputs[0]!.text();
-  return { html, css, js };
+  const js = await loadAdminClientJs();
+  return { html: adminHtml, css: adminCss, js };
 }
 
 function getWebAssets(): Promise<CompiledWebAssets> {

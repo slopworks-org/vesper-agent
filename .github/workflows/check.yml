@@ -38,3 +38,6 @@ jobs:
 
       - name: Run tests
         run: bun run test
+
+      - name: Build AOT executable
+        run: bun run build

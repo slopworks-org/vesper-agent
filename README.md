@@ -101,9 +101,9 @@ Telegram Mini Apps require a public `https://` origin. `docker-compose.yml` bind
 - **Online SQLite backups:** Because the database runs in `WAL` mode, avoid raw file copies while live. Run the built-in backup command, which uses SQLite `VACUUM INTO` and verifies the snapshot with `PRAGMA integrity_check`:
 
   ```bash
-  docker compose exec vesper-agent bun run db:backup
+  docker compose exec vesper-agent vesper-agent db:backup
   # or specify a target path:
-  docker compose exec vesper-agent bun run db:backup /data/backups/vesper-manual.sqlite
+  docker compose exec vesper-agent vesper-agent db:backup /data/backups/vesper-manual.sqlite
   ```
 
   To restore, stop the container, replace `/data/vesper.sqlite` (removing any stale `-wal`/`-shm` sidecars), and start the container again. Schedule periodic backups with host `cron` or a systemd timer and retain backups off-host.
@@ -120,6 +120,7 @@ Production deployments use **long polling** (`drop_pending_updates: false`):
 
 - `bun run start` — run the bot
 - `bun run dev` — run the bot in watch mode
+- `bun run build [--outfile <path>]` — compile the bot (with embedded Admin Mini App assets) into a standalone Bun 1.5 AOT executable (default `dist/vesper-agent`)
 - `bun run admin:demo` — start the admin Mini App locally with seeded demo data (supports `?theme=light|dark` and `?screen=home|model|context|threads|thread-detail|...` for UI previews and screenshots)
 - `bun run db:backup [output-path]` — create and integrity-check an online SQLite backup snapshot via `VACUUM INTO`
 - `bun run check` — run typecheck, lint, format check, unused-code check, and unit tests

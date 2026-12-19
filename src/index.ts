@@ -16,6 +16,7 @@ import {
   ensureOwnerAdminMenu,
 } from "./bot.ts";
 import { loadConfig } from "./config.ts";
+import { runDbBackupCli } from "./db-backup.ts";
 import {
   createHealthServer,
   type HealthServerHandle,
@@ -320,16 +321,20 @@ async function main(): Promise<void> {
 }
 
 if (import.meta.main) {
-  try {
-    await main();
-  } catch (error) {
-    let format: "json" | "pretty" = "pretty";
+  if (Bun.argv[2] === "db:backup") {
+    process.exitCode = runDbBackupCli(Bun.argv.slice(3));
+  } else {
     try {
-      format = resolveLogFormat(Bun.env);
-    } catch {
-      format = Bun.env.NODE_ENV?.trim() === "production" ? "json" : "pretty";
+      await main();
+    } catch (error) {
+      let format: "json" | "pretty" = "pretty";
+      try {
+        format = resolveLogFormat(Bun.env);
+      } catch {
+        format = Bun.env.NODE_ENV?.trim() === "production" ? "json" : "pretty";
+      }
+      createLogger(format).error("fatal", serializeError(error));
+      process.exitCode = 1;
     }
-    createLogger(format).error("fatal", serializeError(error));
-    process.exitCode = 1;
   }
 }

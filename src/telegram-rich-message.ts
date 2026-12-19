@@ -512,15 +512,35 @@ function matchFenceOpen(line: string): FenceOpenMatch | undefined {
   };
 }
 
+function matchesFenceClose(
+  line: string,
+  fenceChar: string,
+  minLen: number,
+): boolean {
+  let index = 0;
+  while (index < line.length && line[index] === " ") {
+    index += 1;
+  }
+  const fenceStart = index;
+  while (index < line.length && line[index] === fenceChar) {
+    index += 1;
+  }
+  if (index - fenceStart < minLen) {
+    return false;
+  }
+  while (index < line.length && (line[index] === " " || line[index] === "\t")) {
+    index += 1;
+  }
+  return index === line.length;
+}
+
 function isFenceClose(line: string, open: FenceOpenMatch): boolean {
-  const escapedChar = open.fenceChar === "`" ? "`" : "~";
-  const closeRe = new RegExp(`^[ ]*${escapedChar}{${open.fenceLen},}[ \\t]*$`);
   if (open.quotePrefix.length > 0) {
     const stripped = stripMatchingQuotePrefix(line, open.quotePrefix);
     if (stripped === undefined) return false;
-    return closeRe.test(stripped);
+    return matchesFenceClose(stripped, open.fenceChar, open.fenceLen);
   }
-  return closeRe.test(line);
+  return matchesFenceClose(line, open.fenceChar, open.fenceLen);
 }
 
 function stripMatchingQuotePrefix(

@@ -13,11 +13,12 @@
   "homepage": "https://github.com/slopworks-org/vesper-agent#readme",
   "type": "module",
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.5.0"
   },
   "scripts": {
     "start": "bun run src/index.ts",
     "dev": "bun --watch run src/index.ts",
+    "build": "bun run src/build.ts",
     "admin:demo": "bun run src/admin/demo.ts",
     "db:backup": "bun run src/db-backup.ts",
     "typecheck": "bun check --no-script",
@@ -34,7 +35,7 @@
   },
   "devDependencies": {
     "@mtcute/bun": "^0.32.9",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "knip": "^6.53.0",
     "lefthook": "^2.3.2",
     "oxlint": "^1.97.0"
