@@ -82,6 +82,7 @@ describe("fetchOpenRouterModels", () => {
         name: "OpenAI: GPT-5.4",
         contextLength: 400_000,
         supportsImages: true,
+        inputModalities: ["text", "image"],
         reasoning: {
           mandatory: false,
           defaultEnabled: false,
@@ -94,6 +95,7 @@ describe("fetchOpenRouterModels", () => {
         name: "deepseek/deepseek-r1",
         contextLength: null,
         supportsImages: false,
+        inputModalities: ["text"],
         reasoning: {
           mandatory: true,
           defaultEnabled: true,
@@ -119,6 +121,110 @@ describe("fetchOpenRouterModels", () => {
         contextLength: 131_072,
         supportsImages: false,
         reasoning: null,
+      },
+    ]);
+  });
+
+  test("normalizes full architecture.input_modalities and preserves supportsImages compatibility", async () => {
+    const mockFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "google/gemini-2.5-pro",
+              name: "Google: Gemini 2.5 Pro",
+              context_length: 1_048_576,
+              architecture: {
+                input_modalities: [
+                  " Text ",
+                  "IMAGE",
+                  "audio",
+                  "Video",
+                  "file",
+                  "image",
+                  "  ",
+                  42,
+                  null,
+                ],
+              },
+            },
+            {
+              id: "vendor/text-and-audio",
+              name: "Text and Audio",
+              context_length: 64_000,
+              architecture: {
+                input_modalities: ["TEXT", "Audio"],
+              },
+            },
+            {
+              id: "vendor/no-architecture",
+              name: "No Architecture",
+              context_length: 32_000,
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )) as unknown as typeof fetch;
+
+    const models = await fetchOpenRouterModels({ fetchFn: mockFetch });
+    expect(models).toEqual([
+      {
+        id: "google/gemini-2.5-pro",
+        name: "Google: Gemini 2.5 Pro",
+        contextLength: 1_048_576,
+        supportsImages: true,
+        inputModalities: ["text", "image", "audio", "video", "file"],
+        reasoning: null,
+      },
+      {
+        id: "vendor/text-and-audio",
+        name: "Text and Audio",
+        contextLength: 64_000,
+        supportsImages: false,
+        inputModalities: ["text", "audio"],
+        reasoning: null,
+      },
+      {
+        id: "vendor/no-architecture",
+        name: "No Architecture",
+        contextLength: 32_000,
+        supportsImages: false,
+        reasoning: null,
+      },
+    ]);
+
+    // Custom catalog loader normalizes inputModalities and syncs supportsImages
+    const catalog = createOpenRouterModelCatalog({
+      loader: async () => [
+        {
+          id: "custom/modalities-sync",
+          name: "Modalities Sync",
+          contextLength: 128_000,
+          supportsImages: false,
+          inputModalities: ["Text", " IMAGE ", "File", "image"],
+        },
+        {
+          id: "custom/legacy-vision",
+          name: "Legacy Vision",
+          contextLength: 128_000,
+          supportsImages: true,
+        },
+      ],
+    });
+    const res = await catalog.getCatalog();
+    expect(res.models).toEqual([
+      {
+        id: "custom/modalities-sync",
+        name: "Modalities Sync",
+        contextLength: 128_000,
+        supportsImages: true,
+        inputModalities: ["text", "image", "file"],
+      },
+      {
+        id: "custom/legacy-vision",
+        name: "Legacy Vision",
+        contextLength: 128_000,
+        supportsImages: true,
       },
     ]);
   });
@@ -401,6 +507,7 @@ describe("fetchOpenRouterDecisionModels", () => {
         name: "Google: Gemini Decision 2",
         contextLength: 128_000,
         supportsImages: false,
+        inputModalities: ["text"],
         reasoning: null,
       },
     ]);

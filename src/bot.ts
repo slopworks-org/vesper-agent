@@ -1,5 +1,12 @@
 import { Bot, type BotConfig, type Context, GrammyError } from "grammy";
-import type { BotFullInfo, Message, MessageEntity } from "grammy/types";
+import type {
+  BotFullInfo,
+  Message,
+  MessageEntity,
+  MessageOrigin,
+  MessageOriginChannel,
+  MessageOriginChat,
+} from "grammy/types";
 import {
   isChatAllowed,
   isReplyAllowed,
@@ -19,6 +26,7 @@ import {
 } from "./karma-store.ts";
 import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
+import { sanitizePromptLabel, sanitizePromptQuote } from "./prompt-sanitize.ts";
 import type { StoredReminder } from "./reminder-store.ts";
 import {
   createTelegramImageDownloader,
@@ -31,10 +39,12 @@ import {
 } from "./telegram-media.ts";
 import {
   extractRichMessageText,
+  extractRichTextsText,
   prepareRichMessageChunks,
   splitPlainTextMessage,
 } from "./telegram-rich-message.ts";
 import {
+  type AttachmentSourceRole,
   type ChatThreadStore,
   getThreadKey,
   parseThreadKey,
@@ -496,25 +506,24 @@ function formatSenderName(
 ): string {
   // Check sender_chat before from because Telegram populates synthetic placeholders
   // (e.g. "Channel", "Group") on `from` for anonymous/channel senders.
-  const chatTitle = senderChat?.title?.trim();
+  const chatTitle = sanitizePromptLabel(senderChat?.title);
   if (chatTitle) {
     return chatTitle;
   }
 
-  const chatUsername = senderChat?.username?.trim();
+  const chatUsername = sanitizePromptLabel(senderChat?.username, 99);
   if (chatUsername) {
     return `@${chatUsername}`;
   }
 
-  const fullName = [from?.first_name, from?.last_name]
-    .map((part) => part?.trim())
-    .filter(Boolean)
-    .join(" ");
+  const fullName = sanitizePromptLabel(
+    [from?.first_name, from?.last_name].filter(Boolean).join(" "),
+  );
   if (fullName) {
     return fullName;
   }
 
-  const username = from?.username?.trim();
+  const username = sanitizePromptLabel(from?.username, 99);
   if (username) {
     return `@${username}`;
   }
@@ -541,26 +550,105 @@ function composeMessageBody(cues: readonly string[], text: string): string {
 
 const MAX_REPLY_EXCERPT_CHARS = 200;
 
+function formatUtcDate(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+}
+
+function formatOriginChatLabel(
+  chat: MessageOriginChat["sender_chat"] | MessageOriginChannel["chat"],
+): string {
+  const title =
+    "title" in chat && typeof chat.title === "string"
+      ? sanitizePromptLabel(chat.title)
+      : "";
+  if (title) {
+    return title;
+  }
+  const username =
+    "username" in chat && typeof chat.username === "string"
+      ? sanitizePromptLabel(chat.username, 99)
+      : "";
+  return username ? `@${username}` : "";
+}
+
+function formatMessageOrigin(origin: MessageOrigin): string {
+  const date = formatUtcDate(origin.date);
+  switch (origin.type) {
+    case "user":
+      return `${formatSenderName(origin.sender_user)}, ${date}`;
+    case "hidden_user": {
+      const name = sanitizePromptLabel(origin.sender_user_name);
+      return name ? `${name} (hidden user), ${date}` : `hidden user, ${date}`;
+    }
+    case "chat": {
+      const label = formatOriginChatLabel(origin.sender_chat);
+      const base = label ? `chat ${label}` : "chat";
+      const sig = sanitizePromptLabel(origin.author_signature);
+      return sig ? `${base}, by ${sig}, ${date}` : `${base}, ${date}`;
+    }
+    case "channel": {
+      const label = formatOriginChatLabel(origin.chat);
+      const base = label ? `channel ${label}` : "channel";
+      const sig = sanitizePromptLabel(origin.author_signature);
+      return sig ? `${base}, by ${sig}, ${date}` : `${base}, ${date}`;
+    }
+  }
+}
+
+function isLinkedChannelAutoForward(
+  message: Pick<
+    Message,
+    "is_automatic_forward" | "forward_origin" | "sender_chat"
+  >,
+): message is Pick<Message, "is_automatic_forward" | "sender_chat"> & {
+  forward_origin: MessageOriginChannel;
+} {
+  return (
+    message.is_automatic_forward === true &&
+    message.forward_origin?.type === "channel" &&
+    message.sender_chat?.id !== undefined &&
+    message.sender_chat.id === message.forward_origin.chat.id
+  );
+}
+
+function formatLinkedChannelAnnotation(origin: MessageOriginChannel): string {
+  const sig = sanitizePromptLabel(origin.author_signature);
+  const date = formatUtcDate(origin.date);
+  return sig
+    ? `linked channel post, by ${sig}, ${date}`
+    : `linked channel post, ${date}`;
+}
+
+function formatViaBot(viaBot: NonNullable<Message["via_bot"]>): string {
+  const username = sanitizePromptLabel(viaBot.username, 99);
+  if (username) {
+    return `via @${username}`;
+  }
+  const displayName = sanitizePromptLabel(
+    [viaBot.first_name, viaBot.last_name].filter(Boolean).join(" "),
+  );
+  return `via ${displayName || "bot"}`;
+}
+
+function getQuoteText(quote: Message["quote"]): string {
+  if (!quote) {
+    return "";
+  }
+  const plain = quote.text?.trim();
+  if (plain) {
+    return plain;
+  }
+  return extractRichTextsText(quote.rich_texts).trim();
+}
+
 function formatReplyExcerpt(
   message: Message,
   replyTo: NonNullable<Message["reply_to_message"]>,
 ): string {
   const rawSource =
-    (!message.external_reply ? message.quote?.text?.trim() : undefined) ||
+    (!message.external_reply ? getQuoteText(message.quote) : "") ||
     getMessageText(replyTo);
-  const normalized = rawSource.replace(/\s+/g, " ").trim();
-  if (!normalized) {
-    return "";
-  }
-  const codePoints = Array.from(normalized);
-  const bounded =
-    codePoints.length <= MAX_REPLY_EXCERPT_CHARS
-      ? normalized
-      : `${codePoints
-          .slice(0, MAX_REPLY_EXCERPT_CHARS - 1)
-          .join("")
-          .trimEnd()}…`;
-  return bounded.replaceAll('"', '\\"');
+  return sanitizePromptQuote(rawSource, MAX_REPLY_EXCERPT_CHARS);
 }
 
 function formatIncomingContent(
@@ -568,23 +656,66 @@ function formatIncomingContent(
   text: string,
   senderName: string,
   botInfo: BotIdentity,
+  options?: { isEdited?: boolean | undefined },
 ): string {
+  const annotations: string[] = [];
+
+  if (options?.isEdited) {
+    annotations.push("edited");
+  }
+
+  if (message.forward_origin) {
+    if (isLinkedChannelAutoForward(message)) {
+      annotations.push(formatLinkedChannelAnnotation(message.forward_origin));
+    } else {
+      annotations.push(
+        `forwarded from ${formatMessageOrigin(message.forward_origin)}`,
+      );
+    }
+  }
+
+  if (message.via_bot) {
+    annotations.push(formatViaBot(message.via_bot));
+  }
+
   const replyTo = getValidReplyTarget(message);
   if (replyTo) {
-    const replyTargetName =
+    const replyBaseName =
       replyTo.from?.id === botInfo.id
         ? botInfo.username
-          ? `@${botInfo.username}`
+          ? `@${sanitizePromptLabel(botInfo.username, 99)}`
           : "you"
         : formatSenderName(replyTo.from, replyTo.sender_chat);
+    let replyTargetName = replyBaseName;
+    if (replyTo.forward_origin) {
+      if (isLinkedChannelAutoForward(replyTo)) {
+        replyTargetName = `${replyBaseName} (${formatLinkedChannelAnnotation(replyTo.forward_origin)})`;
+      } else {
+        replyTargetName = `${replyBaseName} (forwarded from ${formatMessageOrigin(replyTo.forward_origin)})`;
+      }
+    }
     const excerpt = formatReplyExcerpt(message, replyTo);
     const replyLabel = excerpt
       ? `${replyTargetName}: "${excerpt}"`
       : replyTargetName;
-    return `${senderName} (reply to ${replyLabel}): ${text}`;
+    annotations.push(`reply to ${replyLabel}`);
   }
 
-  return `${senderName}: ${text}`;
+  if (message.external_reply) {
+    const extOrigin = formatMessageOrigin(message.external_reply.origin);
+    const extQuote = sanitizePromptQuote(
+      getQuoteText(message.quote),
+      MAX_REPLY_EXCERPT_CHARS,
+    );
+    const extLabel = extQuote ? `${extOrigin}: "${extQuote}"` : extOrigin;
+    annotations.push(`external reply to ${extLabel}`);
+  }
+
+  const prefix =
+    annotations.length > 0
+      ? `${senderName} (${annotations.join("; ")})`
+      : senderName;
+  return text ? `${prefix}: ${text}` : prefix;
 }
 
 function formatMediaCues(
@@ -606,9 +737,10 @@ function formatMediaCues(
       }
       case "document": {
         const prefix = attachment.hasSpoiler ? "spoiler image" : "image";
+        const fileName = sanitizePromptLabel(attachment.fileName);
         cues.push(
-          attachment.fileName
-            ? `[${prefix}${counter}: ${attachment.fileName}]`
+          fileName
+            ? `[${prefix}${counter}: ${fileName}]`
             : `[${prefix}${counter}]`,
         );
         break;
@@ -631,7 +763,6 @@ function formatMediaCues(
 function formatReferencedMediaCues(
   prefix: "replied" | "external replied",
   media: ExtractedMediaResult,
-  quoteText?: string,
 ): { cues: string[]; attachments: ExtractedImageAttachment[] } {
   const cues: string[] = [];
 
@@ -643,20 +774,22 @@ function formatReferencedMediaCues(
       case "sticker":
         cues.push(`[${prefix} sticker]`);
         break;
-      case "document":
+      case "document": {
+        const fileName = sanitizePromptLabel(attachment.fileName);
         cues.push(
-          attachment.fileName
-            ? `[${prefix} image: ${attachment.fileName}]`
-            : `[${prefix} image]`,
+          fileName ? `[${prefix} image: ${fileName}]` : `[${prefix} image]`,
         );
         break;
-      case "document_thumbnail":
+      }
+      case "document_thumbnail": {
+        const fileName = sanitizePromptLabel(attachment.fileName);
         cues.push(
-          attachment.fileName
-            ? `[${prefix} image: ${attachment.fileName} (preview)]`
+          fileName
+            ? `[${prefix} image: ${fileName} (preview)]`
             : `[${prefix} image (preview)]`,
         );
         break;
+      }
     }
   }
 
@@ -664,12 +797,19 @@ function formatReferencedMediaCues(
     cues.push(...media.placeholders);
   }
 
-  const trimmedQuote = quoteText?.trim();
-  if (trimmedQuote) {
-    cues.push(`(quote: "${trimmedQuote}")`);
-  }
-
   return { cues, attachments: media.attachments };
+}
+
+function tagAttachments(
+  attachments: readonly ExtractedImageAttachment[],
+  sourceRole: AttachmentSourceRole,
+  originTelegramMessageId: number | undefined,
+): ExtractedImageAttachment[] {
+  return attachments.map((attachment) => ({
+    ...attachment,
+    sourceRole,
+    originTelegramMessageId,
+  }));
 }
 
 function isBotTriggered(
@@ -678,6 +818,9 @@ function isBotTriggered(
   entities: readonly MessageEntity[],
   botInfo: BotIdentity,
 ): boolean {
+  if (message.forward_origin !== undefined) {
+    return false;
+  }
   const lowerBotHandle = botInfo.username
     ? `@${botInfo.username.toLowerCase()}`
     : null;
@@ -833,7 +976,7 @@ function formatReminderMarkdown(
   reminder: StoredReminder,
   nowMs: number,
 ): string {
-  const trimmedCreator = reminder.createdByName?.trim();
+  const trimmedCreator = sanitizePromptLabel(reminder.createdByName);
   const header = trimmedCreator
     ? `**Reminder** (from ${trimmedCreator})`
     : "**Reminder**";
@@ -988,7 +1131,9 @@ async function generateAndSendReply(
     senderId?: number | undefined;
     senderName?: string | undefined;
     pinnedTelegramMessageId?: number | undefined;
-    deferredReply?: PendingDeferredReply | undefined;
+    pinnedEventSeq?: number | undefined;
+    pinnedEventSeqs?: ReadonlySet<number> | undefined;
+    deferredReplies?: readonly PendingDeferredReply[] | undefined;
     karmaTone?: KarmaToneGuidance | undefined;
   },
 ): Promise<void> {
@@ -999,7 +1144,9 @@ async function generateAndSendReply(
     senderId,
     senderName,
     pinnedTelegramMessageId,
-    deferredReply,
+    pinnedEventSeq,
+    pinnedEventSeqs,
+    deferredReplies,
     karmaTone,
   } = params;
 
@@ -1049,18 +1196,18 @@ async function generateAndSendReply(
       }
     }
 
-    // Re-attach the replied-to image if compaction evicted the referenced event from the active window.
-    if (
-      deferredReply &&
-      !runtime.store.hasActiveEventWithAttachments(
-        threadKey,
-        deferredReply.replyToMessageId,
-      )
-    ) {
-      runtime.store.attachToEvent(
-        deferredReply.eventSeq,
-        deferredReply.attachments,
-      );
+    // Re-attach any replied-to images if compaction evicted the referenced events from the active window.
+    if (deferredReplies && deferredReplies.length > 0) {
+      for (const deferred of deferredReplies) {
+        if (
+          !runtime.store.hasActiveEventWithAttachments(
+            threadKey,
+            deferred.replyToMessageId,
+          )
+        ) {
+          runtime.store.attachToEvent(deferred.eventSeq, deferred.attachments);
+        }
+      }
     }
 
     const mediaSettings = getEffectiveMediaSettings(runtime.options);
@@ -1070,6 +1217,8 @@ async function generateAndSendReply(
       {
         downloader: runtime.downloader,
         pinnedTelegramMessageId,
+        pinnedEventSeq,
+        pinnedEventSeqs,
         maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
         maxTotalImageBytesPerRequest:
           mediaSettings.maxTotalImageBytesPerRequest,
@@ -1210,6 +1359,28 @@ async function generateAndSendReply(
   }
 }
 
+function getExternalReplyDedupKey(
+  ext: NonNullable<Message["external_reply"]>,
+): string {
+  const origin = ext.origin;
+  let originIdentity: string;
+  switch (origin.type) {
+    case "user":
+      originIdentity = `user:${origin.sender_user.id}:${origin.date}`;
+      break;
+    case "hidden_user":
+      originIdentity = `hidden_user:${origin.sender_user_name}:${origin.date}`;
+      break;
+    case "chat":
+      originIdentity = `chat:${origin.sender_chat.id}:${origin.author_signature ?? ""}:${origin.date}`;
+      break;
+    case "channel":
+      originIdentity = `channel:${origin.chat.id}:${origin.message_id}:${origin.author_signature ?? ""}:${origin.date}`;
+      break;
+  }
+  return `external:${originIdentity}:${ext.chat?.id ?? ""}:${ext.message_id ?? ""}`;
+}
+
 function collectReferencedAttachments(
   store: ChatThreadStore,
   mediaOptions: {
@@ -1238,23 +1409,30 @@ function collectReferencedAttachments(
       if (refMedia.attachments.length > 0 || refMedia.placeholders.length > 0) {
         if (store.hasActiveEventWithAttachments(threadKey, replyToMessageId)) {
           if (refMedia.attachments.length > 0) {
+            seenRefKeys?.add(refKey);
             deferredReply = {
               replyToMessageId,
-              attachments: refMedia.attachments,
+              attachments: tagAttachments(
+                refMedia.attachments,
+                "reply",
+                replyToMessageId,
+              ),
             };
           }
         } else {
           seenRefKeys?.add(refKey);
           const formatted = formatReferencedMediaCues("replied", refMedia);
           cues.push(...formatted.cues);
-          attachments.push(...formatted.attachments);
+          attachments.push(
+            ...tagAttachments(formatted.attachments, "reply", replyToMessageId),
+          );
         }
       }
     }
   }
 
   if (message.external_reply) {
-    const extKey = `external:${message.external_reply.message_id ?? "none"}`;
+    const extKey = getExternalReplyDedupKey(message.external_reply);
     const alreadyAttachedInAlbum = seenRefKeys?.has(extKey) ?? false;
     if (!alreadyAttachedInAlbum) {
       const extMedia = extractReferencedImage(
@@ -1266,10 +1444,15 @@ function collectReferencedAttachments(
         const formatted = formatReferencedMediaCues(
           "external replied",
           extMedia,
-          message.quote?.text,
         );
         cues.push(...formatted.cues);
-        attachments.push(...formatted.attachments);
+        attachments.push(
+          ...tagAttachments(
+            formatted.attachments,
+            "external_reply",
+            message.external_reply.message_id,
+          ),
+        );
       }
     }
   }
@@ -1316,11 +1499,11 @@ async function flushMediaGroup(
         triggeringItem !== undefined && karmaGate.allowed;
       const seenRefKeys = new Set<string>();
       const insertedSeqs = new Set<number>();
+      const deferredReplies: PendingDeferredReply[] = [];
       let triggerTarget:
         | {
             item: BufferedMediaGroupItem;
             eventSeq: number;
-            deferredReply?: DeferredReplyAttachment | undefined;
           }
         | undefined;
 
@@ -1348,6 +1531,11 @@ async function flushMediaGroup(
           item.senderName,
           item.ctx.me,
         );
+        const primaryAttachments = tagAttachments(
+          item.media.attachments,
+          "primary",
+          item.message.message_id,
+        );
 
         const { inserted, seq } = runtime.store.appendEvent({
           threadKey,
@@ -1364,11 +1552,14 @@ async function flushMediaGroup(
           triggerGroup: albumTriggersReply
             ? item.message.media_group_id
             : undefined,
-          attachments: [...item.media.attachments, ...ref.attachments],
+          attachments: [...primaryAttachments, ...ref.attachments],
         });
 
         if (inserted && seq !== null) {
           insertedSeqs.add(seq);
+          if (ref.deferredReply) {
+            deferredReplies.push({ eventSeq: seq, ...ref.deferredReply });
+          }
           if (
             albumTriggersReply &&
             item.triggered &&
@@ -1378,7 +1569,6 @@ async function flushMediaGroup(
             triggerTarget = {
               item,
               eventSeq: seq,
-              deferredReply: ref.deferredReply,
             };
           }
         }
@@ -1406,13 +1596,12 @@ async function flushMediaGroup(
         replyTargetMessageId: triggerTarget.item.message.message_id,
         senderId: resolveVerifiedSenderUserId(triggerTarget.item.message),
         senderName: triggerTarget.item.senderName,
-        pinnedTelegramMessageId: triggerTarget.item.replyToMessageId,
-        deferredReply: triggerTarget.deferredReply
-          ? {
-              eventSeq: triggerTarget.eventSeq,
-              ...triggerTarget.deferredReply,
-            }
-          : undefined,
+        pinnedTelegramMessageId:
+          triggerTarget.item.replyToMessageId ??
+          deferredReplies[0]?.replyToMessageId,
+        pinnedEventSeqs: insertedSeqs,
+        deferredReplies:
+          deferredReplies.length > 0 ? deferredReplies : undefined,
         karmaTone: karmaGate.karmaTone,
       });
     }),
@@ -1472,7 +1661,12 @@ async function handleIncomingMessage(
   const entities = message.entities ?? message.caption_entities ?? [];
   const triggered = isBotTriggered(message, text, entities, ctx.me);
 
-  if (message.sticker !== undefined && !trimmedText) {
+  if (
+    message.sticker !== undefined &&
+    !trimmedText &&
+    message.forward_origin === undefined &&
+    message.external_reply === undefined
+  ) {
     if (!triggered || message.sticker.is_animated || message.sticker.is_video) {
       return;
     }
@@ -1498,8 +1692,32 @@ async function handleIncomingMessage(
           if (!isChatIngestAllowed(runtime.options, message)) {
             return;
           }
-          const body = composeMessageBody(formatMediaCues(media), text);
-          if (!body.trim() && media.attachments.length === 0) {
+          const mediaCues = formatMediaCues(media);
+          const ref = collectReferencedAttachments(
+            runtime.store,
+            {
+              maxImageBytes: mediaSettings.maxImageBytes,
+              maxPhotoDimension: mediaSettings.maxPhotoDimension,
+            },
+            threadKey,
+            message,
+            replyToMessageId,
+          );
+          const body = composeMessageBody([...mediaCues, ...ref.cues], text);
+          const primaryAttachments = tagAttachments(
+            media.attachments,
+            "primary",
+            message.message_id,
+          );
+          const hasExternalReplyQuote =
+            message.external_reply !== undefined &&
+            getQuoteText(message.quote).length > 0;
+          if (
+            !body.trim() &&
+            primaryAttachments.length === 0 &&
+            ref.attachments.length === 0 &&
+            !hasExternalReplyQuote
+          ) {
             return;
           }
           const content = formatIncomingContent(
@@ -1519,7 +1737,7 @@ async function handleIncomingMessage(
             senderName,
             chatTitle,
             createdAt: message.date * 1000,
-            attachments: media.attachments,
+            attachments: [...primaryAttachments, ...ref.attachments],
           });
         }),
       );
@@ -1543,13 +1761,21 @@ async function handleIncomingMessage(
   const media = extractMessageMedia(message, {
     maxImageBytes: mediaSettings.maxImageBytes,
     maxPhotoDimension: mediaSettings.maxPhotoDimension,
-    includeNonImagePlaceholder: Boolean(trimmedText),
+    includeNonImagePlaceholder:
+      Boolean(trimmedText) ||
+      message.forward_origin !== undefined ||
+      message.external_reply !== undefined,
   });
+
+  const hasExternalReplyQuote =
+    message.external_reply !== undefined &&
+    getQuoteText(message.quote).length > 0;
 
   if (
     !trimmedText &&
     media.attachments.length === 0 &&
-    media.placeholders.length === 0
+    media.placeholders.length === 0 &&
+    !hasExternalReplyQuote
   ) {
     return;
   }
@@ -1585,6 +1811,11 @@ async function handleIncomingMessage(
           })
         : { allowed: false, karmaTone: undefined };
       const willReply = wouldReply && karmaGate.allowed;
+      const primaryAttachments = tagAttachments(
+        media.attachments,
+        "primary",
+        message.message_id,
+      );
 
       const { inserted, seq } = runtime.store.appendEvent({
         threadKey,
@@ -1598,7 +1829,7 @@ async function handleIncomingMessage(
         chatTitle,
         createdAt: message.date * 1000,
         isTrigger: willReply,
-        attachments: [...media.attachments, ...ref.attachments],
+        attachments: [...primaryAttachments, ...ref.attachments],
       });
 
       if (!inserted || seq === null || !willReply) {
@@ -1621,8 +1852,9 @@ async function handleIncomingMessage(
         senderId,
         senderName,
         pinnedTelegramMessageId: replyToMessageId,
-        deferredReply: ref.deferredReply
-          ? { eventSeq: seq, ...ref.deferredReply }
+        pinnedEventSeq: seq,
+        deferredReplies: ref.deferredReply
+          ? [{ eventSeq: seq, ...ref.deferredReply }]
           : undefined,
         karmaTone: karmaGate.karmaTone,
       });
@@ -1649,7 +1881,10 @@ async function handleEditedMessage(
   const media = extractMessageMedia(message, {
     maxImageBytes: mediaSettings.maxImageBytes,
     maxPhotoDimension: mediaSettings.maxPhotoDimension,
-    includeNonImagePlaceholder: Boolean(trimmedText),
+    includeNonImagePlaceholder:
+      Boolean(trimmedText) ||
+      message.forward_origin !== undefined ||
+      message.external_reply !== undefined,
   });
 
   if (
@@ -1665,24 +1900,45 @@ async function handleEditedMessage(
   const chatTitle = getChatTitle(message.chat);
   const replyToMessageId = getValidReplyTarget(message)?.message_id;
   const body = composeMessageBody(formatMediaCues(media), text);
+  const content = formatIncomingContent(message, body, senderName, ctx.me, {
+    isEdited: true,
+  });
 
   await runtime.trackTask(
     runtime.withThreadLock(threadKey, async () => {
       if (!isChatIngestAllowed(runtime.options, message)) {
         return;
       }
+      const taggedAttachments = tagAttachments(
+        media.attachments,
+        "primary",
+        message.message_id,
+      );
+      const existingAttachments = runtime.store.getActiveAttachmentsForMessage(
+        threadKey,
+        message.message_id,
+      );
+      const incomingIds = taggedAttachments.map((a) => a.fileUniqueId);
+      const existingIds = existingAttachments.map((a) => a.fileUniqueId);
+      const isSameMedia =
+        incomingIds.length > 0 &&
+        incomingIds.length === existingIds.length &&
+        incomingIds.every((id, index) => id === existingIds[index]);
+
       runtime.store.appendEvent({
         threadKey,
         kind: "edit",
         role: "user",
-        content: `${senderName} (edited): ${body}`,
+        content,
         telegramMessageId: message.message_id,
         replyToMessageId,
         senderId: resolveVerifiedSenderUserId(message),
         senderName,
         chatTitle,
         createdAt: (message.edit_date ?? message.date) * 1000,
-        attachments: media.attachments,
+        attachments: isSameMedia ? [] : taggedAttachments,
+        supersedePriorMessageAttachments:
+          !isSameMedia && existingAttachments.length > 0,
       });
     }),
   );
@@ -1771,6 +2027,7 @@ export function createBot(
       "message:video",
       "message:animation",
       "message:sticker",
+      "message:forward_origin",
     ],
     (ctx) => handleIncomingMessage(runtime, ctx, ensureOwnerMenuOnce),
   );

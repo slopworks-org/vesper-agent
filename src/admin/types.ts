@@ -192,6 +192,7 @@ export interface AdminModelInfo {
   name: string;
   contextLength: number | null;
   supportsImages: boolean;
+  inputModalities?: string[] | undefined;
   reasoning?: AdminModelReasoningInfo | null | undefined;
 }
 

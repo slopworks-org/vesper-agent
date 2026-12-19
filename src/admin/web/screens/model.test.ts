@@ -893,4 +893,257 @@ describe("admin model screen reasoning effort and service tier pickers", () => {
     expect(h.ctx.data.draft.modelReasoningEffort).toBeNull();
     expect(h.toasts).toEqual(["Reasoning effort reset for new model"]);
   });
+
+  test("renders trailing modality icons, icon legend, and two-line closed summary with supportsImages fallback", () => {
+    const modelCatalog: AdminModelInfo[] = [
+      {
+        id: "google/gemini-2.5-pro",
+        name: "Google: Gemini 2.5 Pro",
+        contextLength: 1_048_576,
+        supportsImages: true,
+        inputModalities: ["text", "file", "video", "image", "audio"],
+      },
+      {
+        id: "anthropic/claude-sonnet-4.6",
+        name: "Anthropic: Claude Sonnet 4.6",
+        contextLength: 1_000_000,
+        supportsImages: true,
+        inputModalities: ["text", "image", "file"],
+      },
+      {
+        id: "vendor/legacy-vision",
+        name: "Legacy Vision Model",
+        contextLength: 128_000,
+        supportsImages: true,
+      },
+      {
+        id: "vendor/text-only",
+        name: "Text Only Model",
+        contextLength: 64_000,
+        supportsImages: false,
+        inputModalities: ["text"],
+      },
+      {
+        id: "vendor/custom-modality",
+        name: "Custom Modality Model",
+        contextLength: 64_000,
+        supportsImages: false,
+        inputModalities: ["text", "sensor"],
+      },
+    ];
+
+    // Closed summary includes model name, "<ctx> ctx", and non-text modalities in canonical order
+    const geminiHarness = createHarness({
+      settings: { model: "google/gemini-2.5-pro" },
+      modelCatalog,
+    });
+    const geminiMeta = geminiHarness.getRoot().querySelector(".tg-model-meta")!;
+    expect(geminiMeta.hidden).toBe(false);
+    expect(geminiMeta.getAttribute("aria-live")).toBe("polite");
+    expect(geminiMeta.querySelector(".tg-model-meta-name")?.textContent).toBe(
+      "Google: Gemini 2.5 Pro",
+    );
+    expect(geminiMeta.querySelector(".tg-model-meta-ctx")?.textContent).toBe(
+      "1.0M ctx",
+    );
+    expect(
+      geminiMeta.querySelector(".tg-model-meta-details")?.textContent,
+    ).toBe("Vision · Audio · Video · Files");
+
+    // Legend is hidden while dropdown is closed
+    const primaryLegend = geminiHarness
+      .getRoot()
+      .querySelector(".tg-model-legend")!;
+    expect(primaryLegend.hidden).toBe(true);
+
+    // Closed summary falls back to supportsImages when inputModalities is omitted
+    const legacyHarness = createHarness({
+      settings: { model: "vendor/legacy-vision" },
+      modelCatalog,
+    });
+    const legacyMeta = legacyHarness.getRoot().querySelector(".tg-model-meta")!;
+    expect(legacyMeta.querySelector(".tg-model-meta-name")?.textContent).toBe(
+      "Legacy Vision Model",
+    );
+    expect(legacyMeta.querySelector(".tg-model-meta-ctx")?.textContent).toBe(
+      "128k ctx",
+    );
+    expect(
+      legacyMeta.querySelector(".tg-model-meta-details")?.textContent,
+    ).toBe("Vision");
+
+    // Closed summary renders "Text only" for models without non-text modalities
+    const textOnlyHarness = createHarness({
+      settings: { model: "vendor/text-only" },
+      modelCatalog,
+    });
+    const textOnlyMeta = textOnlyHarness
+      .getRoot()
+      .querySelector(".tg-model-meta")!;
+    expect(textOnlyMeta.querySelector(".tg-model-meta-name")?.textContent).toBe(
+      "Text Only Model",
+    );
+    expect(textOnlyMeta.querySelector(".tg-model-meta-ctx")?.textContent).toBe(
+      "64k ctx",
+    );
+    expect(
+      textOnlyMeta.querySelector(".tg-model-meta-details")?.textContent,
+    ).toBe("Text only");
+
+    // Focusing input opens dropdown with selected checkmark in title and visible legend
+    const primaryInput = geminiHarness
+      .getRoot()
+      .querySelector('[role="combobox"]')!;
+    primaryInput.dispatchEvent("focus");
+    expect(primaryLegend.hidden).toBe(false);
+    expect(
+      primaryLegend
+        .querySelectorAll(".tg-model-legend-item")
+        .map((item) => item.textContent),
+    ).toEqual(["Vision", "Audio", "Video", "Files"]);
+    expect(
+      primaryLegend.querySelectorAll(".tg-model-modality-icon"),
+    ).toHaveLength(4);
+
+    const focusedSelectedOpt = geminiHarness
+      .getRoot()
+      .querySelectorAll('[role="option"]')
+      .find(
+        (opt) =>
+          opt.querySelector(".tg-model-option-id")?.textContent ===
+          "google/gemini-2.5-pro",
+      )!;
+    expect(focusedSelectedOpt.getAttribute("aria-selected")).toBe("true");
+    expect(
+      focusedSelectedOpt
+        .querySelector(".tg-model-option-title")
+        ?.querySelector(".tg-model-option-check"),
+    ).not.toBeNull();
+
+    // Clear input so all catalog models render in dropdown
+    const clearBtn = geminiHarness
+      .getRoot()
+      .querySelector(".tg-model-clear-btn")!;
+    clearBtn.click();
+    expect(primaryLegend.hidden).toBe(false);
+
+    const options = geminiHarness.getRoot().querySelectorAll('[role="option"]');
+    const findOption = (id: string) =>
+      options.find(
+        (opt) => opt.querySelector(".tg-model-option-id")?.textContent === id,
+      )!;
+
+    // Gemini option: context length on top right, monospace id, all 4 monochrome icons
+    const geminiOpt = findOption("google/gemini-2.5-pro");
+    expect(geminiOpt.querySelector(".tg-model-option-name")?.textContent).toBe(
+      "Google: Gemini 2.5 Pro",
+    );
+    expect(geminiOpt.querySelector(".tg-model-option-ctx")?.textContent).toBe(
+      "1.0M",
+    );
+    expect(geminiOpt.querySelector(".tg-model-option-id")?.textContent).toBe(
+      "google/gemini-2.5-pro",
+    );
+    const geminiIcons = geminiOpt.querySelector(".tg-model-option-icons")!;
+    expect(geminiIcons.getAttribute("role")).toBe("img");
+    expect(geminiIcons.getAttribute("aria-label")).toBe(
+      "Vision, Audio, Video, Files",
+    );
+    expect(
+      geminiIcons.querySelectorAll(".tg-model-modality-icon"),
+    ).toHaveLength(4);
+    expect(
+      geminiIcons.querySelector(".tg-model-modality-icon--image"),
+    ).not.toBeNull();
+    expect(
+      geminiIcons.querySelector(".tg-model-modality-icon--audio"),
+    ).not.toBeNull();
+    expect(
+      geminiIcons.querySelector(".tg-model-modality-icon--video"),
+    ).not.toBeNull();
+    expect(
+      geminiIcons.querySelector(".tg-model-modality-icon--file"),
+    ).not.toBeNull();
+    expect(geminiOpt.querySelector(".tg-model-option-check")).toBeNull();
+
+    // Claude option: Vision + Files icons
+    const claudeOpt = findOption("anthropic/claude-sonnet-4.6");
+    expect(claudeOpt.querySelector(".tg-model-option-ctx")?.textContent).toBe(
+      "1M",
+    );
+    const claudeIcons = claudeOpt.querySelector(".tg-model-option-icons")!;
+    expect(claudeIcons.getAttribute("aria-label")).toBe("Vision, Files");
+    expect(
+      claudeIcons.querySelectorAll(".tg-model-modality-icon"),
+    ).toHaveLength(2);
+    expect(
+      claudeIcons.querySelector(".tg-model-modality-icon--image"),
+    ).not.toBeNull();
+    expect(
+      claudeIcons.querySelector(".tg-model-modality-icon--file"),
+    ).not.toBeNull();
+
+    // Legacy option (omitted inputModalities, supportsImages: true): falls back to Vision icon
+    const legacyOpt = findOption("vendor/legacy-vision");
+    expect(legacyOpt.querySelector(".tg-model-option-ctx")?.textContent).toBe(
+      "128k",
+    );
+    const legacyIcons = legacyOpt.querySelector(".tg-model-option-icons")!;
+    expect(legacyIcons.getAttribute("aria-label")).toBe("Vision");
+    expect(
+      legacyIcons.querySelectorAll(".tg-model-modality-icon"),
+    ).toHaveLength(1);
+    expect(
+      legacyIcons.querySelector(".tg-model-modality-icon--image"),
+    ).not.toBeNull();
+
+    // Text-only option: empty icon container with aria-label="Text only"
+    const textOnlyOpt = findOption("vendor/text-only");
+    expect(textOnlyOpt.querySelector(".tg-model-option-ctx")?.textContent).toBe(
+      "64k",
+    );
+    const textOnlyIcons = textOnlyOpt.querySelector(".tg-model-option-icons")!;
+    expect(textOnlyIcons.getAttribute("aria-label")).toBe("Text only");
+    expect(
+      textOnlyIcons.querySelectorAll(".tg-model-modality-icon"),
+    ).toHaveLength(0);
+
+    // Unknown future modality renders monochrome text fallback inside icon container
+    const customOpt = findOption("vendor/custom-modality");
+    const customIcons = customOpt.querySelector(".tg-model-option-icons")!;
+    expect(customIcons.getAttribute("aria-label")).toBe("Sensor");
+    expect(
+      customIcons
+        .querySelectorAll(".tg-model-modality-fallback")
+        .map((el) => el.textContent),
+    ).toEqual(["Sensor"]);
+
+    // Legend hides when search returns no matches, and stays hidden after Escape closes dropdown
+    primaryInput.value = "nonexistent/model-xyz";
+    primaryInput.dispatchEvent("input");
+    expect(primaryLegend.hidden).toBe(true);
+
+    primaryInput.dispatchEvent("keydown", { key: "Escape" });
+    expect(primaryLegend.hidden).toBe(true);
+  });
+
+  test("renders catalog warning in closed summary for unknown saved model ID", () => {
+    const modelCatalog: AdminModelInfo[] = [
+      {
+        id: "google/gemini-2.5-pro",
+        name: "Google: Gemini 2.5 Pro",
+        contextLength: 1_048_576,
+        supportsImages: true,
+        inputModalities: ["text", "image", "audio", "video", "file"],
+      },
+    ];
+
+    const h = createHarness({
+      settings: { model: "custom/not-in-catalog" },
+      modelCatalog,
+    });
+    const meta = h.getRoot().querySelector(".tg-model-meta")!;
+    expect(meta.hidden).toBe(false);
+    expect(meta.textContent).toBe("Not in current OpenRouter catalog");
+  });
 });

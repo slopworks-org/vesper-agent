@@ -31,6 +31,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "DeepSeek: DeepSeek V4.1 Flash",
     contextLength: 128_000,
     supportsImages: false,
+    inputModalities: ["text"],
     reasoning: {
       mandatory: false,
       defaultEnabled: true,
@@ -43,6 +44,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Anthropic: Claude Sonnet 4.6",
     contextLength: 1_000_000,
     supportsImages: true,
+    inputModalities: ["text", "image", "file"],
     reasoning: {
       mandatory: false,
       defaultEnabled: null,
@@ -55,6 +57,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Anthropic: Claude Opus 4.6",
     contextLength: 1_000_000,
     supportsImages: true,
+    inputModalities: ["text", "image", "file"],
     reasoning: {
       mandatory: false,
       defaultEnabled: false,
@@ -67,6 +70,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Anthropic: Claude Haiku 4.5",
     contextLength: 200_000,
     supportsImages: true,
+    inputModalities: ["text", "image", "file"],
     reasoning: {
       mandatory: false,
       defaultEnabled: false,
@@ -79,6 +83,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "OpenAI: GPT-5.4",
     contextLength: 400_000,
     supportsImages: true,
+    inputModalities: ["text", "image", "file"],
     reasoning: {
       mandatory: false,
       defaultEnabled: false,
@@ -91,6 +96,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "OpenAI: GPT-5.4 Mini",
     contextLength: 400_000,
     supportsImages: true,
+    inputModalities: ["text", "image", "file"],
     reasoning: {
       mandatory: false,
       defaultEnabled: false,
@@ -103,6 +109,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Google: Gemini 2.5 Pro",
     contextLength: 1_048_576,
     supportsImages: true,
+    inputModalities: ["text", "image", "audio", "video", "file"],
     reasoning: {
       mandatory: true,
       defaultEnabled: true,
@@ -115,6 +122,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Google: Gemini 2.5 Flash",
     contextLength: 1_048_576,
     supportsImages: true,
+    inputModalities: ["text", "image", "audio", "video", "file"],
     reasoning: {
       mandatory: false,
       defaultEnabled: true,
@@ -127,6 +135,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "DeepSeek: DeepSeek R1",
     contextLength: 163_840,
     supportsImages: false,
+    inputModalities: ["text"],
     reasoning: {
       mandatory: true,
       defaultEnabled: true,
@@ -139,6 +148,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "xAI: Grok 4",
     contextLength: 256_000,
     supportsImages: true,
+    inputModalities: ["text", "image"],
     reasoning: {
       mandatory: true,
       defaultEnabled: true,
@@ -151,6 +161,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Meta: Llama 4 Maverick",
     contextLength: 1_048_576,
     supportsImages: true,
+    inputModalities: ["text", "image"],
     reasoning: null,
   },
   {
@@ -158,6 +169,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Qwen: Qwen3 235B A22B",
     contextLength: 131_072,
     supportsImages: false,
+    inputModalities: ["text"],
     reasoning: {
       mandatory: false,
       defaultEnabled: true,
@@ -170,6 +182,7 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
     name: "Mistral: Mistral Medium 3",
     contextLength: 131_072,
     supportsImages: true,
+    inputModalities: ["text", "image"],
     reasoning: null,
   },
 ];

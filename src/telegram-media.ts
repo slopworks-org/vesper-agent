@@ -1,15 +1,19 @@
 import type {
   Animation,
+  Audio,
   Document,
   PhotoSize,
   Sticker,
   Video,
+  VideoNote,
+  Voice,
 } from "grammy/types";
 import type {
   AgentContentPart,
   AgentImageDetail,
   AgentMessage,
 } from "./agent.ts";
+import { sanitizePromptLabel } from "./prompt-sanitize.ts";
 import type {
   AppendChatAttachmentInput,
   ImageAttachmentKind,
@@ -23,7 +27,11 @@ export const DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST = 12 * 1024 * 1024;
 export const DEFAULT_MAX_PHOTO_DIMENSION = 1280;
 export const DEFAULT_IMAGE_CACHE_MAX_ENTRIES = 50;
 export const DEFAULT_IMAGE_CACHE_MAX_BYTES = 30 * 1024 * 1024;
+export const TELEGRAM_STANDARD_API_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const DEFAULT_TELEGRAM_API_ROOT = "https://api.telegram.org";
 const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
+const DEFAULT_DOWNLOADER_MAX_CONCURRENT = 4;
+const DEFAULT_RESOLVE_MAX_CONCURRENT = 3;
 
 export const SUPPORTED_IMAGE_MIME_TYPES = new Set<string>([
   "image/jpeg",
@@ -60,6 +68,9 @@ export interface TelegramMediaSource {
   document?: Document | undefined;
   animation?: Animation | undefined;
   video?: Video | undefined;
+  audio?: Audio | undefined;
+  voice?: Voice | undefined;
+  video_note?: VideoNote | undefined;
   sticker?: Sticker | undefined;
   has_media_spoiler?: boolean | undefined;
   media_group_id?: string | undefined;
@@ -98,6 +109,7 @@ export interface TelegramImageDownloaderOptions {
   timeoutMs?: number | undefined;
   cacheMaxEntries?: number | undefined;
   cacheMaxBytes?: number | undefined;
+  maxConcurrentDownloads?: number | undefined;
 }
 
 type ImageDownloadResult =
@@ -119,8 +131,11 @@ export type ImageDownloader = (
 export interface ResolvePromptMessagesOptions {
   downloader: ImageDownloader;
   pinnedTelegramMessageId?: number | undefined;
+  pinnedEventSeq?: number | undefined;
+  pinnedEventSeqs?: ReadonlySet<number> | undefined;
   maxImagesPerRequest?: number | undefined;
   maxTotalImageBytesPerRequest?: number | undefined;
+  maxConcurrentDownloads?: number | undefined;
   imagesEnabled?: boolean | undefined;
   imageDetail?: AgentImageDetail | undefined;
 }
@@ -129,6 +144,7 @@ interface CachedImageEntry {
   dataUrl: string;
   mimeType: string;
   byteLength: number;
+  heapBytes: number;
 }
 
 function comparePhotoSizes(a: PhotoSize, b: PhotoSize): number {
@@ -222,7 +238,7 @@ function classifyDocument(
 }
 
 function buildThumbnailAttachment(
-  document: Document,
+  fileName: string | undefined,
   thumbnail: PhotoSize,
   hasSpoiler: boolean,
   mediaGroupId: string | undefined,
@@ -231,7 +247,7 @@ function buildThumbnailAttachment(
     kind: "document_thumbnail",
     fileId: thumbnail.file_id,
     fileUniqueId: thumbnail.file_unique_id,
-    fileName: document.file_name,
+    fileName,
     width: thumbnail.width,
     height: thumbnail.height,
     fileSize: thumbnail.file_size,
@@ -283,7 +299,7 @@ export function extractMessageMedia(
   // Telegram populates `document` on `animation` messages for backward compatibility.
   if (source.document && !source.animation) {
     const document = source.document;
-    const fileName = document.file_name?.trim() || undefined;
+    const fileName = sanitizePromptLabel(document.file_name) || undefined;
     const classification = classifyDocument(document);
 
     if (classification.kind === "supported_image") {
@@ -301,7 +317,7 @@ export function extractMessageMedia(
       } else if (document.thumbnail) {
         attachments.push(
           buildThumbnailAttachment(
-            document,
+            fileName,
             document.thumbnail,
             hasSpoiler,
             mediaGroupId,
@@ -319,7 +335,7 @@ export function extractMessageMedia(
       if (document.thumbnail) {
         attachments.push(
           buildThumbnailAttachment(
-            document,
+            fileName,
             document.thumbnail,
             hasSpoiler,
             mediaGroupId,
@@ -374,6 +390,14 @@ export function extractMessageMedia(
       placeholders.push("[video]");
     } else if (source.animation) {
       placeholders.push("[GIF]");
+    } else if (source.audio) {
+      placeholders.push("[audio]");
+    } else if (source.voice) {
+      placeholders.push("[voice message]");
+    } else if (source.video_note) {
+      placeholders.push("[video note]");
+    } else if (source.sticker) {
+      placeholders.push("[sticker]");
     }
   }
 
@@ -544,6 +568,44 @@ async function readStreamWithLimit(
   return { ok: true, bytes: combined };
 }
 
+function createSemaphore(maxConcurrent: number): {
+  run<T>(fn: () => Promise<T>): Promise<T>;
+} {
+  const limit = Math.max(1, Math.floor(maxConcurrent));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+
+  const acquire = (): Promise<void> => {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      waiters.push(resolve);
+    });
+  };
+
+  const release = (): void => {
+    const next = waiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    active -= 1;
+  };
+
+  return {
+    async run<T>(fn: () => Promise<T>): Promise<T> {
+      await acquire();
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    },
+  };
+}
+
 /**
  * Creates a lazy Telegram file downloader with magic-byte verification,
  * streaming size limits, secret redaction, and bounded LRU caching.
@@ -551,19 +613,30 @@ async function readStreamWithLimit(
 export function createTelegramImageDownloader(
   options: TelegramImageDownloaderOptions,
 ): ImageDownloader {
-  const baseApiRoot = (options.apiRoot ?? "https://api.telegram.org").replace(
+  const baseApiRoot = (options.apiRoot ?? DEFAULT_TELEGRAM_API_ROOT).replace(
     /\/+$/,
     "",
   );
+  const isStandardTelegramApi =
+    baseApiRoot.toLowerCase() === DEFAULT_TELEGRAM_API_ROOT;
   const fetchImpl = options.fetchImpl ?? fetch;
   const getMaxImageBytes = (): number =>
     typeof options.maxImageBytes === "function"
       ? options.maxImageBytes()
       : (options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES);
+  const getEffectiveMaxImageBytes = (): number => {
+    const configured = getMaxImageBytes();
+    return isStandardTelegramApi
+      ? Math.min(configured, TELEGRAM_STANDARD_API_MAX_FILE_BYTES)
+      : configured;
+  };
   const timeoutMs = options.timeoutMs ?? DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS;
   const cacheMaxEntries =
     options.cacheMaxEntries ?? DEFAULT_IMAGE_CACHE_MAX_ENTRIES;
   const cacheMaxBytes = options.cacheMaxBytes ?? DEFAULT_IMAGE_CACHE_MAX_BYTES;
+  const semaphore = createSemaphore(
+    options.maxConcurrentDownloads ?? DEFAULT_DOWNLOADER_MAX_CONCURRENT,
+  );
 
   const cache = new Map<string, CachedImageEntry>();
   let cacheBytes = 0;
@@ -580,20 +653,20 @@ export function createTelegramImageDownloader(
   };
 
   const putCached = (fileUniqueId: string, entry: CachedImageEntry): void => {
-    if (cacheMaxEntries <= 0 || entry.byteLength > cacheMaxBytes) {
+    if (cacheMaxEntries <= 0 || entry.heapBytes > cacheMaxBytes) {
       return;
     }
 
     const previous = cache.get(fileUniqueId);
     if (previous) {
-      cacheBytes -= previous.byteLength;
+      cacheBytes -= previous.heapBytes;
       cache.delete(fileUniqueId);
     }
 
     while (
       cache.size > 0 &&
       (cache.size >= cacheMaxEntries ||
-        cacheBytes + entry.byteLength > cacheMaxBytes)
+        cacheBytes + entry.heapBytes > cacheMaxBytes)
     ) {
       const oldestKey = cache.keys().next().value;
       if (oldestKey === undefined) {
@@ -602,12 +675,12 @@ export function createTelegramImageDownloader(
       const oldest = cache.get(oldestKey);
       cache.delete(oldestKey);
       if (oldest) {
-        cacheBytes -= oldest.byteLength;
+        cacheBytes -= oldest.heapBytes;
       }
     }
 
     cache.set(fileUniqueId, entry);
-    cacheBytes += entry.byteLength;
+    cacheBytes += entry.heapBytes;
   };
 
   const downloadUncached = async (
@@ -632,7 +705,7 @@ export function createTelegramImageDownloader(
       return { ok: false, reason: "missing file path" };
     }
 
-    const maxImageBytes = getMaxImageBytes();
+    const maxImageBytes = getEffectiveMaxImageBytes();
 
     if (fileSize !== undefined && fileSize > maxImageBytes) {
       return { ok: false, reason: "file too large" };
@@ -710,20 +783,31 @@ export function createTelegramImageDownloader(
     }
 
     const dataUrl = `data:${mimeType};base64,${Buffer.from(bytes).toString("base64")}`;
-    const result: CachedImageEntry = {
+    const entry: CachedImageEntry = {
       dataUrl,
       mimeType,
       byteLength: bytes.byteLength,
+      heapBytes: dataUrl.length * 2,
     };
-    putCached(attachment.fileUniqueId, result);
-    return { ok: true, ...result };
+    putCached(attachment.fileUniqueId, entry);
+    return {
+      ok: true,
+      dataUrl: entry.dataUrl,
+      mimeType: entry.mimeType,
+      byteLength: entry.byteLength,
+    };
   };
 
   return async (attachment) => {
-    const maxImageBytes = getMaxImageBytes();
+    const maxImageBytes = getEffectiveMaxImageBytes();
     const cached = getCached(attachment.fileUniqueId);
     if (cached && cached.byteLength <= maxImageBytes) {
-      return { ok: true, ...cached };
+      return {
+        ok: true,
+        dataUrl: cached.dataUrl,
+        mimeType: cached.mimeType,
+        byteLength: cached.byteLength,
+      };
     }
 
     if (
@@ -738,9 +822,11 @@ export function createTelegramImageDownloader(
       return pending;
     }
 
-    const promise = downloadUncached(attachment).finally(() => {
-      inFlight.delete(attachment.fileUniqueId);
-    });
+    const promise = semaphore
+      .run(() => downloadUncached(attachment))
+      .finally(() => {
+        inFlight.delete(attachment.fileUniqueId);
+      });
     inFlight.set(attachment.fileUniqueId, promise);
     return promise;
   };
@@ -786,8 +872,16 @@ export async function resolvePromptMessagesForAgent(
         continue;
       }
       const isPinned =
-        options.pinnedTelegramMessageId !== undefined &&
-        part.attachment.telegramMessageId === options.pinnedTelegramMessageId;
+        (options.pinnedTelegramMessageId !== undefined &&
+          (part.attachment.telegramMessageId ===
+            options.pinnedTelegramMessageId ||
+            (part.attachment.sourceRole !== "external_reply" &&
+              part.attachment.originTelegramMessageId ===
+                options.pinnedTelegramMessageId))) ||
+        (options.pinnedEventSeq !== undefined &&
+          part.attachment.eventSeq === options.pinnedEventSeq) ||
+        (options.pinnedEventSeqs !== undefined &&
+          options.pinnedEventSeqs.has(part.attachment.eventSeq));
       allImages.push({
         key: `${msgIndex}:${partIndex}`,
         msgIndex,
@@ -843,36 +937,50 @@ export async function resolvePromptMessagesForAgent(
   >();
   let usedBytes = 0;
 
+  const concurrency = Math.max(
+    1,
+    Math.floor(
+      options.maxConcurrentDownloads ?? DEFAULT_RESOLVE_MAX_CONCURRENT,
+    ),
+  );
+
   if (maxTotalBytes > 0) {
-    const results = await Promise.all(
-      priorityQueue.map(async (ref) => ({
-        ref,
-        result: await getDownload(ref.attachment),
-      })),
-    );
-
-    for (const { ref, result } of results) {
-      if (!result.ok) {
-        resolvedOutcomes.set(ref.key, {
-          included: false,
-          placeholder: `[image unavailable: ${result.reason}]`,
-        });
-        continue;
+    for (let i = 0; i < priorityQueue.length; i += concurrency) {
+      if (usedBytes >= maxTotalBytes) {
+        break;
       }
 
-      if (usedBytes + result.byteLength > maxTotalBytes) {
-        resolvedOutcomes.set(ref.key, {
-          included: false,
-          placeholder: "[image omitted]",
-        });
-        continue;
-      }
+      const batch = priorityQueue.slice(i, i + concurrency);
+      const results = await Promise.all(
+        batch.map(async (ref) => ({
+          ref,
+          result: await getDownload(ref.attachment),
+        })),
+      );
 
-      usedBytes += result.byteLength;
-      resolvedOutcomes.set(ref.key, {
-        included: true,
-        dataUrl: result.dataUrl,
-      });
+      for (const { ref, result } of results) {
+        if (!result.ok) {
+          resolvedOutcomes.set(ref.key, {
+            included: false,
+            placeholder: `[image unavailable: ${result.reason}]`,
+          });
+          continue;
+        }
+
+        if (usedBytes + result.byteLength > maxTotalBytes) {
+          resolvedOutcomes.set(ref.key, {
+            included: false,
+            placeholder: "[image omitted]",
+          });
+          continue;
+        }
+
+        usedBytes += result.byteLength;
+        resolvedOutcomes.set(ref.key, {
+          included: true,
+          dataUrl: result.dataUrl,
+        });
+      }
     }
   }
 

@@ -1247,19 +1247,55 @@ textarea {
 }
 
 .tg-model-meta {
-  padding: 7px 16px 9px;
+  padding: 9px 16px 11px;
   border-top: 0.5px solid var(--separator);
-  font-size: 12.5px;
-  line-height: 1.35;
+  font-size: 13px;
+  line-height: 18px;
   color: var(--subtitle);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
 
 .tg-model-meta[hidden] {
   display: none;
+}
+
+.tg-model-meta-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.tg-model-meta-name {
+  min-width: 0;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-model-meta-ctx {
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--subtitle);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-model-meta-details {
+  margin-top: 2px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--subtitle);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tg-model-listbox {
@@ -1279,14 +1315,16 @@ textarea {
   position: relative;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 2px;
   width: 100%;
-  padding: 9px 16px;
+  padding: 10px 16px;
   border: 0;
   background: transparent;
   text-align: left;
   color: var(--text);
   cursor: pointer;
+  font-variant-numeric: tabular-nums;
 }
 
 .tg-model-option + .tg-model-option::before {
@@ -1327,18 +1365,35 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+  line-height: 20px;
+}
+
+.tg-model-option-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .tg-model-option-name {
-  flex: 1 1 auto;
   min-width: 0;
   font-size: 15px;
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 20px;
+  letter-spacing: -0.01em;
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.tg-model-option-ctx {
+  flex-shrink: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--subtitle);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .tg-model-option-badges {
@@ -1357,28 +1412,88 @@ textarea {
   font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--hint) 16%, transparent);
   color: var(--subtitle);
-}
-
-.tg-model-badge--vision {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent);
+  white-space: nowrap;
 }
 
 .tg-model-option-check {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   color: var(--accent);
   flex-shrink: 0;
+  display: block;
+}
+
+.tg-model-option-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  min-height: 18px;
 }
 
 .tg-model-option-id {
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.3;
+  line-height: 18px;
   color: var(--subtitle);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.tg-model-option-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  color: var(--subtitle);
+}
+
+.tg-model-modality-icon {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.tg-model-modality-fallback {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  color: var(--subtitle);
+  white-space: nowrap;
+}
+
+.tg-model-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 16px;
+  border-top: 0.5px solid var(--separator);
+  background: var(--section-bg);
+  color: var(--hint);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.tg-model-legend[hidden] {
+  display: none;
+}
+
+.tg-model-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.tg-model-legend .tg-model-modality-icon {
+  width: 16px;
+  height: 16px;
 }
 
 .tg-model-empty {

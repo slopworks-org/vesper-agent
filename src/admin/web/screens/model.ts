@@ -30,7 +30,7 @@ import {
 import { haptics } from "../tg.ts";
 import type { DraftSaveMode, ScreenContext } from "./context-types.ts";
 
-const SUGGESTION_CHECKMARK_SVG = `<svg class="tg-model-option-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5l4 4 8-8.5"/></svg>`;
+const SUGGESTION_CHECKMARK_SVG = `<svg class="tg-model-option-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><path d="m4 12.5 5.3 5.3L20 6.5" stroke-width="2.7"/></svg>`;
 
 const DETAIL_OPTIONS: ReadonlyArray<{
   value: AgentImageDetail;
@@ -397,15 +397,116 @@ export function cleanupModelScreen(): void {
   screenAbortController = null;
 }
 
-function formatResolvedModelSummary(model: AdminModelInfo): string {
-  const parts = [model.name];
+interface DisplayInputModality {
+  key: string;
+  label: string;
+}
+
+const INPUT_MODALITY_ORDER = ["image", "audio", "video", "file"] as const;
+
+type KnownInputModality = (typeof INPUT_MODALITY_ORDER)[number];
+
+const INPUT_MODALITY_LABELS: Readonly<Record<KnownInputModality, string>> = {
+  image: "Vision",
+  audio: "Audio",
+  video: "Video",
+  file: "Files",
+};
+
+const INPUT_MODALITY_ICONS: Readonly<Record<KnownInputModality, string>> = {
+  image: `<svg class="tg-model-modality-icon tg-model-modality-icon--image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><circle cx="8" cy="9.3" r="1.85" fill="currentColor" stroke="none"/><path d="m3 17 4-4a1.6 1.6 0 0 1 2.3 0l2.4 2.4 4.1-4.5a1.6 1.6 0 0 1 2.4 0l3.2 3.5"/></svg>`,
+  audio: `<svg class="tg-model-modality-icon tg-model-modality-icon--audio" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><path d="M2.5 10v4m4.75-8v12M12 3v18m4.75-13v8m4.75-6v4" stroke-width="2.2"/></svg>`,
+  video: `<svg class="tg-model-modality-icon tg-model-modality-icon--video" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><rect x="2" y="5.5" width="13.5" height="13" rx="2.8"/><path d="m15.5 10 5.1-3.5q1.4-.8 1.4 1v9q0 1.8-1.4 1L15.5 14"/></svg>`,
+  file: `<svg class="tg-model-modality-icon tg-model-modality-icon--file" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><path d="M5 4.5A2.5 2.5 0 0 1 7.5 2H14l5 5v12.5a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 19.5Z"/><path d="M13 2v5a1 1 0 0 0 1 1h5M8.8 12.5h6.4m-6.4 4h4.5"/></svg>`,
+};
+
+function isKnownInputModality(key: string): key is KnownInputModality {
+  return (INPUT_MODALITY_ORDER as readonly string[]).includes(key);
+}
+
+function formatModalityLabel(modality: string): string {
+  if (isKnownInputModality(modality)) {
+    return INPUT_MODALITY_LABELS[modality];
+  }
+  return modality.charAt(0).toUpperCase() + modality.slice(1);
+}
+
+function getDisplayInputModalities(
+  model: Pick<AdminModelInfo, "inputModalities" | "supportsImages">,
+): DisplayInputModality[] {
+  const rawModalities =
+    model.inputModalities !== undefined
+      ? model.inputModalities
+      : model.supportsImages
+        ? ["image"]
+        : [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const item of rawModalities) {
+    const key = item.trim().toLowerCase();
+    if (!key || key === "text" || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    normalized.push(key);
+  }
+  normalized.sort((a, b) => {
+    const aIdx = INPUT_MODALITY_ORDER.indexOf(a as KnownInputModality);
+    const bIdx = INPUT_MODALITY_ORDER.indexOf(b as KnownInputModality);
+    if (aIdx !== -1 && bIdx !== -1) {
+      return aIdx - bIdx;
+    }
+    if (aIdx !== -1) {
+      return -1;
+    }
+    if (bIdx !== -1) {
+      return 1;
+    }
+    return 0;
+  });
+
+  return normalized.map((key) => ({
+    key,
+    label: formatModalityLabel(key),
+  }));
+}
+
+function renderResolvedModelSummary(
+  container: HTMLElement,
+  model: AdminModelInfo,
+): void {
+  const topLine = el("div", "tg-model-meta-top");
+  topLine.appendChild(el("span", "tg-model-meta-name", model.name));
   if (model.contextLength !== null) {
-    parts.push(`${formatCompactNumber(model.contextLength)} ctx`);
+    topLine.appendChild(
+      el(
+        "span",
+        "tg-model-meta-ctx",
+        `${formatCompactNumber(model.contextLength)} ctx`,
+      ),
+    );
   }
-  if (model.supportsImages) {
-    parts.push("Vision");
+
+  const modalities = getDisplayInputModalities(model);
+  const detailsText =
+    modalities.length > 0
+      ? modalities.map((m) => m.label).join(" · ")
+      : "Text only";
+  const detailsLine = el("div", "tg-model-meta-details", detailsText);
+
+  container.replaceChildren(topLine, detailsLine);
+}
+
+function createModalityLegend(): HTMLElement {
+  const legend = el("div", "tg-model-legend");
+  legend.hidden = true;
+  for (const key of INPUT_MODALITY_ORDER) {
+    const item = el("span", "tg-model-legend-item");
+    item.insertAdjacentHTML("beforeend", INPUT_MODALITY_ICONS[key]);
+    item.appendChild(document.createTextNode(INPUT_MODALITY_LABELS[key]));
+    legend.appendChild(item);
   }
-  return parts.join(" · ");
+  return legend;
 }
 
 function createModelCombobox(options: {
@@ -464,6 +565,7 @@ function createModelCombobox(options: {
   inputRow.appendChild(inputWrap);
 
   const metaRow = el("div", "tg-model-meta");
+  metaRow.setAttribute("aria-live", "polite");
   metaRow.hidden = true;
 
   const listbox = el("div", "tg-model-listbox");
@@ -471,6 +573,11 @@ function createModelCombobox(options: {
   listbox.setAttribute("role", "listbox");
   listbox.setAttribute("aria-label", "OpenRouter models");
   listbox.hidden = true;
+
+  const legend = createModalityLegend();
+  legend.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+  });
 
   const syncClearButton = (): void => {
     clearBtn.hidden = input.value.length === 0;
@@ -484,7 +591,7 @@ function createModelCombobox(options: {
     const trimmed = input.value.trim();
     const matched = options.catalogById.get(trimmed);
     if (matched) {
-      metaRow.textContent = formatResolvedModelSummary(matched);
+      renderResolvedModelSummary(metaRow, matched);
       metaRow.hidden = false;
       return;
     }
@@ -528,6 +635,7 @@ function createModelCombobox(options: {
     isOpen = false;
     activeIndex = -1;
     listbox.hidden = true;
+    legend.hidden = true;
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
     syncMetaRow();
@@ -551,6 +659,7 @@ function createModelCombobox(options: {
     if (options.catalogStatus === "loading" && options.catalog.length === 0) {
       visibleModels = [];
       activeIndex = -1;
+      legend.hidden = true;
       listbox.appendChild(
         el("div", "tg-model-empty", "Loading OpenRouter models…"),
       );
@@ -561,12 +670,15 @@ function createModelCombobox(options: {
     visibleModels = filterModelSuggestions(options.catalog, input.value, 30);
     if (visibleModels.length === 0) {
       activeIndex = -1;
+      legend.hidden = true;
       listbox.appendChild(
         el("div", "tg-model-empty", "No matching OpenRouter models"),
       );
       input.removeAttribute("aria-activedescendant");
       return;
     }
+
+    legend.hidden = false;
 
     if (activeIndex >= visibleModels.length) {
       activeIndex = visibleModels.length - 1;
@@ -584,32 +696,49 @@ function createModelCombobox(options: {
         option.classList.add("tg-model-option--active");
       }
 
-      const top = el("div", "tg-model-option-top");
-      top.appendChild(el("span", "tg-model-option-name", model.name));
-
-      const badges = el("div", "tg-model-option-badges");
+      const top = el("span", "tg-model-option-top");
+      const title = el("span", "tg-model-option-title");
+      title.appendChild(el("span", "tg-model-option-name", model.name));
+      if (isSelected) {
+        title.insertAdjacentHTML("beforeend", SUGGESTION_CHECKMARK_SVG);
+      }
+      top.appendChild(title);
       if (model.contextLength !== null) {
-        badges.appendChild(
+        top.appendChild(
           el(
             "span",
-            "tg-model-badge",
+            "tg-model-option-ctx",
             formatCompactNumber(model.contextLength),
           ),
         );
       }
-      if (model.supportsImages) {
-        badges.appendChild(
-          el("span", "tg-model-badge tg-model-badge--vision", "Vision"),
-        );
-      }
-      if (isSelected) {
-        badges.insertAdjacentHTML("beforeend", SUGGESTION_CHECKMARK_SVG);
-      }
-      if (badges.childNodes.length > 0) {
-        top.appendChild(badges);
+
+      const modalities = getDisplayInputModalities(model);
+      const icons = el("span", "tg-model-option-icons");
+      icons.setAttribute("role", "img");
+      icons.setAttribute(
+        "aria-label",
+        modalities.length > 0
+          ? modalities.map((m) => m.label).join(", ")
+          : "Text only",
+      );
+      for (const modality of modalities) {
+        if (isKnownInputModality(modality.key)) {
+          icons.insertAdjacentHTML(
+            "beforeend",
+            INPUT_MODALITY_ICONS[modality.key],
+          );
+        } else {
+          icons.appendChild(
+            el("span", "tg-model-modality-fallback", modality.label),
+          );
+        }
       }
 
-      option.append(top, el("span", "tg-model-option-id", model.id));
+      const bottom = el("span", "tg-model-option-bottom");
+      bottom.append(el("span", "tg-model-option-id", model.id), icons);
+
+      option.append(top, bottom);
 
       option.addEventListener("mousedown", (event) => {
         // Prevent blur before click so touch & desktop taps always select cleanly.
@@ -640,7 +769,9 @@ function createModelCombobox(options: {
 
   const isInsideCombobox = (target: EventTarget | null): boolean =>
     target instanceof Node &&
-    (inputRow.contains(target) || listbox.contains(target));
+    (inputRow.contains(target) ||
+      listbox.contains(target) ||
+      legend.contains(target));
 
   input.addEventListener("focus", () => {
     openList();
@@ -761,7 +892,7 @@ function createModelCombobox(options: {
   syncMetaRow();
 
   return {
-    elements: [inputRow, metaRow, listbox],
+    elements: [inputRow, metaRow, listbox, legend],
   };
 }
 

@@ -5554,6 +5554,18 @@ function extractRichBlocks(blocks: RichBlock[]): string {
     .join("\n\n");
 }
 
+export function extractRichTextsText(
+  richTexts: readonly RichText[] | undefined,
+): string {
+  if (!Array.isArray(richTexts) || richTexts.length === 0) {
+    return "";
+  }
+  return richTexts
+    .map((node) => extractRichText(node).trim())
+    .filter((text) => text.length > 0)
+    .join("\n");
+}
+
 export function extractRichMessageText(
   richMessage: RichMessage | undefined,
 ): string {
