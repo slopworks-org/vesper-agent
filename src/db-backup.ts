@@ -88,10 +88,12 @@ export function backupSqliteDatabase(
   };
 }
 
-if (import.meta.main) {
+export function runDbBackupCli(
+  args: readonly string[] = Bun.argv.slice(2),
+): number {
   const logger = createLogger(resolveLogFormat(Bun.env));
   const sourcePath = Bun.env.DATABASE_PATH?.trim() || DEFAULT_DATABASE_PATH;
-  const destinationArg = Bun.argv[2];
+  const destinationArg = args[0];
 
   try {
     const result = backupSqliteDatabase(sourcePath, destinationArg);
@@ -100,12 +102,17 @@ if (import.meta.main) {
       destinationPath: result.destinationPath,
       sizeBytes: result.sizeBytes,
     });
+    return 0;
   } catch (error) {
     logger.error("db_backup_failed", {
       sourcePath,
       destinationPath: destinationArg,
       ...serializeError(error),
     });
-    process.exitCode = 1;
+    return 1;
   }
+}
+
+if (import.meta.main) {
+  process.exitCode = runDbBackupCli();
 }
