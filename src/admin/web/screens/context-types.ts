@@ -38,6 +38,7 @@ export interface ScreenContext {
   compactThread: (threadKey: string) => Promise<void>;
   clearThread: (threadKey: string) => Promise<void>;
   loadModelCatalog: (options?: { force?: boolean }) => Promise<void>;
+  loadTranscriptionModels: (options?: { force?: boolean }) => Promise<void>;
   loadModelEndpoints: (
     model: string,
     options?: { force?: boolean },

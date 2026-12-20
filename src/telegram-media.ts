@@ -28,7 +28,15 @@ export const DEFAULT_MAX_PHOTO_DIMENSION = 1280;
 export const DEFAULT_IMAGE_CACHE_MAX_ENTRIES = 50;
 export const DEFAULT_IMAGE_CACHE_MAX_BYTES = 30 * 1024 * 1024;
 export const TELEGRAM_STANDARD_API_MAX_FILE_BYTES = 20 * 1024 * 1024;
-const DEFAULT_TELEGRAM_API_ROOT = "https://api.telegram.org";
+export const DEFAULT_TELEGRAM_API_ROOT = "https://api.telegram.org";
+
+export function isStandardTelegramApiRoot(apiRoot?: string): boolean {
+  const baseApiRoot = (apiRoot ?? DEFAULT_TELEGRAM_API_ROOT).replace(
+    /\/+$/,
+    "",
+  );
+  return baseApiRoot.toLowerCase() === DEFAULT_TELEGRAM_API_ROOT;
+}
 const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
 const DEFAULT_DOWNLOADER_MAX_CONCURRENT = 4;
 const DEFAULT_RESOLVE_MAX_CONCURRENT = 3;
@@ -88,14 +96,14 @@ export interface ExtractedMediaResult {
   hasSupportedImage: boolean;
 }
 
-interface TelegramFileApi {
+export interface TelegramFileApi {
   getFile(fileId: string): Promise<{
     file_path?: string | undefined;
     file_size?: number | undefined;
   }>;
 }
 
-type FetchLike = (
+export type FetchLike = (
   input: string | URL | Request,
   init?: RequestInit,
 ) => Promise<Response>;
@@ -477,7 +485,7 @@ export function detectImageMimeType(bytes: Uint8Array): string | null {
   return null;
 }
 
-function sanitizeSecret(text: string, token: string): string {
+export function sanitizeSecret(text: string, token: string): string {
   if (!token) {
     return text;
   }
@@ -489,7 +497,7 @@ function sanitizeSecret(text: string, token: string): string {
   return sanitized;
 }
 
-function getErrorDetails(error: unknown): {
+export function getErrorDetails(error: unknown): {
   isTimeout: boolean;
   message: string;
 } {
@@ -511,7 +519,7 @@ function getErrorDetails(error: unknown): {
   };
 }
 
-async function cancelResponseBodySafely(
+export async function cancelResponseBodySafely(
   response: Response,
   label: string,
   fileUniqueId: string,
@@ -527,7 +535,7 @@ async function cancelResponseBodySafely(
   }
 }
 
-async function readStreamWithLimit(
+export async function readStreamWithLimit(
   body: ReadableStream<Uint8Array>,
   maxBytes: number,
 ): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; reason: string }> {
@@ -568,7 +576,7 @@ async function readStreamWithLimit(
   return { ok: true, bytes: combined };
 }
 
-function createSemaphore(maxConcurrent: number): {
+export function createSemaphore(maxConcurrent: number): {
   run<T>(fn: () => Promise<T>): Promise<T>;
 } {
   const limit = Math.max(1, Math.floor(maxConcurrent));
@@ -617,8 +625,7 @@ export function createTelegramImageDownloader(
     /\/+$/,
     "",
   );
-  const isStandardTelegramApi =
-    baseApiRoot.toLowerCase() === DEFAULT_TELEGRAM_API_ROOT;
+  const isStandardTelegramApi = isStandardTelegramApiRoot(options.apiRoot);
   const fetchImpl = options.fetchImpl ?? fetch;
   const getMaxImageBytes = (): number =>
     typeof options.maxImageBytes === "function"

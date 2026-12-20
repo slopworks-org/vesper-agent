@@ -98,6 +98,15 @@ export const adminApi = {
     return requestJson<AdminModelsResponse>("./api/models");
   },
 
+  listTranscriptionModels(options?: {
+    refresh?: boolean | undefined;
+  }): Promise<AdminModelsResponse> {
+    const query = options?.refresh ? "?refresh=1" : "";
+    return requestJson<AdminModelsResponse>(
+      `./api/models/transcription${query}`,
+    );
+  },
+
   listModelEndpoints(
     model: string,
     options?: { refresh?: boolean | undefined },

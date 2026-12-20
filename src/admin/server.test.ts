@@ -146,6 +146,7 @@ async function startTestAdminServer(options?: {
   loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader;
   openRouterEndpointsCacheTtlMs?: number;
   decisionModelCatalog?: OpenRouterModelCatalog;
+  transcriptionModelCatalog?: OpenRouterModelCatalog;
   nowMs?: () => number;
   withToolsStores?: boolean;
   testMcpServer?: (serverId: string) => Promise<StoredMcpServer | null>;
@@ -201,6 +202,25 @@ async function startTestAdminServer(options?: {
         return {
           models: [...DEFAULT_TEST_DECISION_MODELS],
           idSet: new Set(DEFAULT_TEST_DECISION_MODELS.map((m) => m.id)),
+          available: true,
+          cachedAt: NOW_SEC * 1000,
+        };
+      },
+    },
+    transcriptionModelCatalog: options?.transcriptionModelCatalog ?? {
+      async getCatalog() {
+        const models: AdminModelInfo[] = [
+          {
+            id: "openai/gpt-4o-mini-transcribe",
+            name: "OpenAI: GPT-4o Mini Transcribe",
+            contextLength: 16_000,
+            supportsImages: false,
+            inputModalities: ["audio"],
+          },
+        ];
+        return {
+          models,
+          idSet: new Set(models.map((m) => m.id)),
           available: true,
           cachedAt: NOW_SEC * 1000,
         };
@@ -1387,5 +1407,136 @@ describe("createAdminServer", () => {
       headers: { Authorization: ownerAuth },
     });
     expect(remCancel.status).toBe(503);
+  });
+
+  test("serves GET /api/models/transcription with refresh flag and validates transcriptionModel on PATCH /api/settings", async () => {
+    const refreshCalls: boolean[] = [];
+    let transcriptionCatalogAvailable = true;
+    const sttModels: AdminModelInfo[] = [
+      {
+        id: "openai/gpt-4o-mini-transcribe",
+        name: "OpenAI: GPT-4o Mini Transcribe",
+        contextLength: 16_000,
+        supportsImages: false,
+        inputModalities: ["audio"],
+      },
+    ];
+    const generalModels: AdminModelInfo[] = [
+      {
+        id: "google/gemini-3.1-flash-lite",
+        name: "Google: Gemini 3.1 Flash Lite",
+        contextLength: 1_048_576,
+        supportsImages: true,
+        inputModalities: ["text", "image", "audio"],
+      },
+    ];
+
+    const { handle, settingsStore, ownerAuth } = await startTestAdminServer({
+      loadOpenRouterModels: async () => generalModels,
+      transcriptionModelCatalog: {
+        async getCatalog(opts) {
+          refreshCalls.push(Boolean(opts?.forceRefresh));
+          if (!transcriptionCatalogAvailable) {
+            return {
+              models: [],
+              idSet: new Set<string>(),
+              available: false,
+              cachedAt: null,
+            };
+          }
+          return {
+            models: sttModels,
+            idSet: new Set(sttModels.map((m) => m.id)),
+            available: true,
+            cachedAt: NOW_SEC * 1000,
+          };
+        },
+      },
+    });
+
+    const res = await fetch(`${handle.url}/api/models/transcription`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as AdminModelsResponse;
+    expect(body.available).toBe(true);
+    expect(body.models).toEqual(sttModels);
+
+    const refreshRes = await fetch(
+      `${handle.url}/api/models/transcription?refresh=1`,
+      { headers: { Authorization: ownerAuth } },
+    );
+    expect(refreshRes.status).toBe(200);
+    expect(refreshCalls).toEqual([false, true]);
+
+    // Rejects unknown transcriptionModel when both catalogs are available
+    const badRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ transcriptionModel: "unknown/audio-model" }),
+    });
+    expect(badRes.status).toBe(400);
+    const badBody = (await badRes.json()) as {
+      fieldErrors?: Record<string, string>;
+    };
+    expect(badBody.fieldErrors?.transcriptionModel).toBe(
+      "Unknown OpenRouter model ID.",
+    );
+
+    // Accepts dedicated STT model + audioEnabled + passiveAudioLookbackCount
+    const sttRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        audioEnabled: false,
+        transcriptionModel: "openai/gpt-4o-mini-transcribe",
+        passiveAudioLookbackCount: 4,
+      }),
+    });
+    expect(sttRes.status).toBe(200);
+    expect(settingsStore.get().audioEnabled).toBe(false);
+    expect(settingsStore.get().transcriptionModel).toBe(
+      "openai/gpt-4o-mini-transcribe",
+    );
+    expect(settingsStore.get().passiveAudioLookbackCount).toBe(4);
+
+    // Accepts audio-capable general catalog model
+    const llmRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        transcriptionModel: "google/gemini-3.1-flash-lite",
+      }),
+    });
+    expect(llmRes.status).toBe(200);
+    expect(settingsStore.get().transcriptionModel).toBe(
+      "google/gemini-3.1-flash-lite",
+    );
+
+    // Falls back to syntax validation when transcription catalog is unavailable
+    transcriptionCatalogAvailable = false;
+    const fallbackRes = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        transcriptionModel: "custom/fallback-stt-model",
+      }),
+    });
+    expect(fallbackRes.status).toBe(200);
+    expect(settingsStore.get().transcriptionModel).toBe(
+      "custom/fallback-stt-model",
+    );
   });
 });

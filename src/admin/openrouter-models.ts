@@ -5,6 +5,8 @@ import type { AdminModelInfo, AdminModelReasoningInfo } from "./types.ts";
 export const OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models";
 export const OPENROUTER_DECISION_MODELS_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=decisions";
+export const OPENROUTER_TRANSCRIPTION_MODELS_URL =
+  "https://openrouter.ai/api/v1/models?output_modalities=transcription";
 const DEFAULT_MODELS_CACHE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_MODELS_FETCH_TIMEOUT_MS = 8_000;
 
@@ -310,6 +312,15 @@ export function fetchOpenRouterDecisionModels(
   });
 }
 
+export function fetchOpenRouterTranscriptionModels(
+  options?: FetchOpenRouterModelsOptions,
+): Promise<AdminModelInfo[]> {
+  return fetchOpenRouterModels({
+    ...options,
+    url: options?.url ?? OPENROUTER_TRANSCRIPTION_MODELS_URL,
+  });
+}
+
 export function createOpenRouterModelCatalog(
   options?: OpenRouterModelCatalogOptions,
 ): {
@@ -401,5 +412,18 @@ export function createOpenRouterDecisionModelCatalog(
   return createOpenRouterModelCatalog({
     ...options,
     loader: options?.loader ?? (() => fetchOpenRouterDecisionModels()),
+  });
+}
+
+export function createOpenRouterTranscriptionModelCatalog(
+  options?: OpenRouterModelCatalogOptions,
+): {
+  getCatalog: (getOptions?: {
+    forceRefresh?: boolean | undefined;
+  }) => Promise<OpenRouterModelCatalogResult>;
+} {
+  return createOpenRouterModelCatalog({
+    ...options,
+    loader: options?.loader ?? (() => fetchOpenRouterTranscriptionModels()),
   });
 }

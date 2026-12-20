@@ -31,6 +31,7 @@ import {
 import {
   createOpenRouterDecisionModelCatalog,
   createOpenRouterModelCatalog,
+  createOpenRouterTranscriptionModelCatalog,
   type OpenRouterModelCatalogResult,
   type OpenRouterModelsLoader,
 } from "./openrouter-models.ts";
@@ -101,6 +102,7 @@ export interface AdminServerOptions {
   testMcpServer?:
     ((serverId: string) => Promise<StoredMcpServer | null>) | undefined;
   decisionModelCatalog?: OpenRouterModelCatalog | undefined;
+  transcriptionModelCatalog?: OpenRouterModelCatalog | undefined;
   agent: Agent;
   withThreadLock: ThreadLockRunner;
   getBotInfo: () => AdminBotInfo;
@@ -476,6 +478,18 @@ export async function createAdminServer(
     forceRefresh = false,
   ): Promise<OpenRouterModelCatalogResult> =>
     decisionModelCatalog.getCatalog({ forceRefresh });
+  const defaultTranscriptionCatalog = createOpenRouterTranscriptionModelCatalog(
+    {
+      nowMs: options.nowMs,
+      logger: options.logger,
+    },
+  );
+  const transcriptionModelCatalog =
+    options.transcriptionModelCatalog ?? defaultTranscriptionCatalog;
+  const getTranscriptionCatalog = (
+    forceRefresh = false,
+  ): Promise<OpenRouterModelCatalogResult> =>
+    transcriptionModelCatalog.getCatalog({ forceRefresh });
   const modelCatalog = createOpenRouterModelCatalog({
     loader: options.loadOpenRouterModels,
     ttlMs: options.openRouterModelsCacheTtlMs,
@@ -621,6 +635,18 @@ export async function createAdminServer(
       return jsonResponse(payload);
     }
 
+    if (method === "GET" && pathname === "/api/models/transcription") {
+      const rawRefresh = searchParams.get("refresh")?.trim().toLowerCase();
+      const forceRefresh = rawRefresh === "1" || rawRefresh === "true";
+      const catalog = await getTranscriptionCatalog(forceRefresh);
+      const payload: AdminModelsResponse = {
+        models: catalog.models,
+        available: catalog.available,
+        cachedAt: catalog.cachedAt,
+      };
+      return jsonResponse(payload);
+    }
+
     if (method === "GET" && pathname === "/api/models/endpoints") {
       const rawModel = searchParams.get("model")?.trim() ?? "";
       if (!parseOpenRouterModelSlug(rawModel)) {
@@ -677,6 +703,33 @@ export async function createAdminServer(
             !decisionCatalog.idSet.has(next.karmaModel)
           ) {
             fieldErrors.karmaModel = "Unknown OpenRouter model ID.";
+          }
+        }
+
+        const validateTranscriptionModel =
+          Object.hasOwn(patchRecord, "transcriptionModel") &&
+          !fieldErrors.transcriptionModel;
+
+        if (validateTranscriptionModel) {
+          const [generalCatalog, transcriptionCatalog] = await Promise.all([
+            modelCatalog.getCatalog(),
+            getTranscriptionCatalog(),
+          ]);
+          const inGeneral =
+            generalCatalog.available &&
+            generalCatalog.idSet.has(next.transcriptionModel);
+          const inTranscription =
+            transcriptionCatalog.available &&
+            transcriptionCatalog.idSet.has(next.transcriptionModel);
+          if (
+            !inGeneral &&
+            !inTranscription &&
+            generalCatalog.available &&
+            transcriptionCatalog.available &&
+            (generalCatalog.idSet.size > 0 ||
+              transcriptionCatalog.idSet.size > 0)
+          ) {
+            fieldErrors.transcriptionModel = "Unknown OpenRouter model ID.";
           }
         }
 

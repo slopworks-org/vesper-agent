@@ -78,6 +78,8 @@ function createTestHarness(options?: {
     threadDetails: new Map(),
     modelCatalog: options?.modelCatalog ?? [],
     modelCatalogStatus: options?.modelCatalogStatus ?? "idle",
+    transcriptionModels: [],
+    transcriptionModelsStatus: "idle",
     modelEndpointsByModel: new Map(),
     karmaSummary: {
       trackedCount: 0,

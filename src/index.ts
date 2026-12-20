@@ -1,6 +1,9 @@
 import type { BotFullInfo } from "grammy/types";
 import { isChatAllowed } from "./access-control.ts";
-import { createOpenRouterDecisionModelCatalog } from "./admin/openrouter-models.ts";
+import {
+  createOpenRouterDecisionModelCatalog,
+  createOpenRouterTranscriptionModelCatalog,
+} from "./admin/openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./admin/server.ts";
 import {
   resolveThreadStoreBudgets,
@@ -9,6 +12,10 @@ import {
 } from "./admin/settings-store.ts";
 import type { AdminBotInfo } from "./admin/types.ts";
 import { createAgent } from "./agent.ts";
+import {
+  createOpenRouterAudioTranscriber,
+  isLikelySttModelId,
+} from "./audio-transcriber.ts";
 import {
   createBot,
   createThreadLockRunner,
@@ -145,9 +152,24 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const transcriptionModelCatalog = createOpenRouterTranscriptionModelCatalog({
+    logger,
+  });
+  const audioTranscriber = createOpenRouterAudioTranscriber({
+    apiKey: config.openRouterApiKey,
+    isSttModel: async (modelId) => {
+      const catalog = await transcriptionModelCatalog.getCatalog();
+      if (catalog.available && catalog.idSet.size > 0) {
+        return catalog.idSet.has(modelId);
+      }
+      return isLikelySttModelId(modelId);
+    },
+  });
+
   const withThreadLock = createThreadLockRunner();
   const bot = createBot(config.telegramBotToken, agent, store, undefined, {
     settingsStore,
+    audioTranscriber,
     ownerId: config.admin?.ownerId,
     admin: config.admin
       ? {
@@ -249,6 +271,7 @@ async function main(): Promise<void> {
         reminderStore,
         testMcpServer: (serverId) => toolRegistry.testMcpServer(serverId),
         decisionModelCatalog: createOpenRouterDecisionModelCatalog({ logger }),
+        transcriptionModelCatalog,
         agent,
         withThreadLock,
         checkHealth,
