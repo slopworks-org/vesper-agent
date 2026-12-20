@@ -3,6 +3,7 @@ import {
   DEMO_OPENROUTER_DECISION_MODELS,
   DEMO_OPENROUTER_ENDPOINTS,
   DEMO_OPENROUTER_MODELS,
+  DEMO_OPENROUTER_TRANSCRIPTION_MODELS,
   DEMO_PRIMARY_THREAD_KEY,
   type DemoAdminServerHandle,
   startDemoAdminServer,
@@ -129,6 +130,18 @@ describe("startDemoAdminServer", () => {
       ...DEMO_OPENROUTER_DECISION_MODELS,
     ]);
 
+    const transcriptionModelsRes = await fetch(
+      `${baseUrl}/api/models/transcription`,
+      { headers: { Authorization: `tma ${demoInitData}` } },
+    );
+    expect(transcriptionModelsRes.status).toBe(200);
+    const transcriptionModelsBody =
+      (await transcriptionModelsRes.json()) as AdminModelsResponse;
+    expect(transcriptionModelsBody.available).toBe(true);
+    expect(transcriptionModelsBody.models).toEqual([
+      ...DEMO_OPENROUTER_TRANSCRIPTION_MODELS,
+    ]);
+
     const detailRes = await fetch(
       `${baseUrl}/api/threads/${encodeURIComponent(DEMO_PRIMARY_THREAD_KEY)}`,
       { headers: { Authorization: `tma ${demoInitData}` } },
@@ -138,10 +151,16 @@ describe("startDemoAdminServer", () => {
       thread: {
         activeArchive: { content: string } | null;
         activeEpisodes: unknown[];
+        recentEvents: Array<{ content: string }>;
       };
     };
     expect(detail.thread.activeArchive).not.toBeNull();
     expect(detail.thread.activeEpisodes.length).toBeGreaterThan(0);
+    expect(
+      detail.thread.recentEvents.some((e) =>
+        e.content.includes("[voice 0:24]:"),
+      ),
+    ).toBe(true);
 
     const modelsRes = await fetch(`${baseUrl}/api/models`, {
       headers: { Authorization: `tma ${demoInitData}` },

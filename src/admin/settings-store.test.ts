@@ -916,6 +916,80 @@ describe("RuntimeSettingsStore", () => {
 
     db.close();
   });
+
+  test("provides voice message defaults, validates bounds, persists overrides, and resets cleanly", () => {
+    const db = new Database(":memory:");
+    const store = new RuntimeSettingsStore(db);
+
+    expect(store.get().audioEnabled).toBe(true);
+    expect(store.get().transcriptionModel).toBe("google/gemini-3.1-flash-lite");
+    expect(store.get().passiveAudioLookbackCount).toBe(2);
+
+    const invalidCases: Array<{
+      patch: Record<string, unknown>;
+      errorKey: string;
+    }> = [
+      { patch: { audioEnabled: "yes" }, errorKey: "audioEnabled" },
+      { patch: { transcriptionModel: "" }, errorKey: "transcriptionModel" },
+      {
+        patch: { transcriptionModel: "bad model" },
+        errorKey: "transcriptionModel",
+      },
+      {
+        patch: { passiveAudioLookbackCount: -1 },
+        errorKey: "passiveAudioLookbackCount",
+      },
+      {
+        patch: { passiveAudioLookbackCount: 6 },
+        errorKey: "passiveAudioLookbackCount",
+      },
+      {
+        patch: { passiveAudioLookbackCount: 1.5 },
+        errorKey: "passiveAudioLookbackCount",
+      },
+    ];
+    for (const tc of invalidCases) {
+      const result = store.validatePatch(tc.patch);
+      expect(result.fieldErrors[tc.errorKey]).toBeDefined();
+    }
+
+    const updated = store.update({
+      audioEnabled: false,
+      transcriptionModel: "  openai/gpt-4o-mini-transcribe  ",
+      passiveAudioLookbackCount: 0,
+    });
+    expect(updated.settings.audioEnabled).toBe(false);
+    expect(updated.settings.transcriptionModel).toBe(
+      "openai/gpt-4o-mini-transcribe",
+    );
+    expect(updated.settings.passiveAudioLookbackCount).toBe(0);
+    expect(updated.overriddenKeys).toEqual(
+      expect.arrayContaining([
+        "audioEnabled",
+        "transcriptionModel",
+        "passiveAudioLookbackCount",
+      ]),
+    );
+
+    const reloaded = new RuntimeSettingsStore(db);
+    expect(reloaded.get().audioEnabled).toBe(false);
+    expect(reloaded.get().transcriptionModel).toBe(
+      "openai/gpt-4o-mini-transcribe",
+    );
+    expect(reloaded.get().passiveAudioLookbackCount).toBe(0);
+
+    const reset = reloaded.reset([
+      "audioEnabled",
+      "transcriptionModel",
+      "passiveAudioLookbackCount",
+    ]);
+    expect(reset.settings.audioEnabled).toBe(true);
+    expect(reset.settings.transcriptionModel).toBe(
+      "google/gemini-3.1-flash-lite",
+    );
+    expect(reset.settings.passiveAudioLookbackCount).toBe(2);
+    db.close();
+  });
 });
 
 describe("admin web state helpers", () => {

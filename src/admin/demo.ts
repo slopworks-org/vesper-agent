@@ -8,6 +8,7 @@ import { ChatThreadStore } from "../thread-store.ts";
 import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
 import {
   createOpenRouterDecisionModelCatalog,
+  createOpenRouterTranscriptionModelCatalog,
   type OpenRouterModelsLoader,
 } from "./openrouter-models.ts";
 import { type AdminServerHandle, createAdminServer } from "./server.ts";
@@ -102,6 +103,19 @@ export const DEMO_OPENROUTER_MODELS: readonly AdminModelInfo[] = [
       defaultEnabled: false,
       defaultEffort: "medium",
       supportedEfforts: ["none", "low", "medium", "high", "xhigh"],
+    },
+  },
+  {
+    id: "google/gemini-3.1-flash-lite",
+    name: "Google: Gemini 3.1 Flash Lite",
+    contextLength: 1_048_576,
+    supportsImages: true,
+    inputModalities: ["text", "image", "audio", "video", "file"],
+    reasoning: {
+      mandatory: false,
+      defaultEnabled: false,
+      defaultEffort: "low",
+      supportedEfforts: ["none", "minimal", "low", "medium", "high"],
     },
   },
   {
@@ -217,6 +231,30 @@ export const DEMO_OPENROUTER_DECISION_MODELS: readonly AdminModelInfo[] = [
     name: "Liquid: D1.3",
     contextLength: 32_768,
     supportsImages: false,
+  },
+];
+
+export const DEMO_OPENROUTER_TRANSCRIPTION_MODELS: readonly AdminModelInfo[] = [
+  {
+    id: "openai/gpt-4o-mini-transcribe",
+    name: "OpenAI: GPT-4o Mini Transcribe",
+    contextLength: 16_000,
+    supportsImages: false,
+    inputModalities: ["audio"],
+  },
+  {
+    id: "mistralai/voxtral-mini-transcribe-3-0",
+    name: "Mistral: Voxtral Mini Transcribe 3.0",
+    contextLength: 32_000,
+    supportsImages: false,
+    inputModalities: ["audio"],
+  },
+  {
+    id: "google/gemini-3.5-transcribe",
+    name: "Google: Gemini 3.5 Transcribe",
+    contextLength: 128_000,
+    supportsImages: false,
+    inputModalities: ["audio"],
   },
 ];
 
@@ -569,6 +607,15 @@ function seedDemoData(
     content: string;
     minutesAgo: number;
     hasPhoto?: boolean;
+    voice?: {
+      fileId: string;
+      fileUniqueId: string;
+      duration: number;
+      fileSize?: number;
+      mimeType?: string;
+      transcriptStatus: "done";
+      transcriptText: string;
+    };
   }> = [
     {
       kind: "message",
@@ -610,9 +657,18 @@ function seedDemoData(
       role: "user",
       senderId: demoUserIds.Maya,
       senderName: "Maya",
-      content:
-        "Maya: Looks super clean. Can we also add a one-tap toggle for group allowlists?",
+      content: "Maya:",
       minutesAgo: 18,
+      voice: {
+        fileId: "demo-voice-eng-1",
+        fileUniqueId: "u-demo-voice-eng-1",
+        duration: 24,
+        fileSize: 38_400,
+        mimeType: "audio/ogg",
+        transcriptStatus: "done",
+        transcriptText:
+          "Looks super clean! Can we also add a one-tap toggle for group allowlists before we tag the release?",
+      },
     },
     {
       kind: "message",
@@ -654,6 +710,21 @@ function seedDemoData(
               width: 1170,
               height: 2532,
               fileSize: 214_800,
+            },
+          ]
+        : undefined,
+      voices: item.voice
+        ? [
+            {
+              fileId: item.voice.fileId,
+              fileUniqueId: item.voice.fileUniqueId,
+              duration: item.voice.duration,
+              fileSize: item.voice.fileSize,
+              mimeType: item.voice.mimeType,
+              sourceRole: "primary",
+              originTelegramMessageId: 100 + idx,
+              transcriptStatus: item.voice.transcriptStatus,
+              transcriptText: item.voice.transcriptText,
             },
           ]
         : undefined,
@@ -979,6 +1050,7 @@ export async function startDemoAdminServer(options?: {
   empty?: boolean | undefined;
   loadOpenRouterModels?: OpenRouterModelsLoader | undefined;
   loadOpenRouterDecisionModels?: OpenRouterModelsLoader | undefined;
+  loadOpenRouterTranscriptionModels?: OpenRouterModelsLoader | undefined;
   loadOpenRouterModelEndpoints?: OpenRouterModelEndpointsLoader | undefined;
 }): Promise<DemoAdminServerHandle> {
   const host = options?.host ?? DEFAULT_DEMO_HOST;
@@ -1025,6 +1097,11 @@ export async function startDemoAdminServer(options?: {
     loader:
       options?.loadOpenRouterDecisionModels ??
       (async () => [...DEMO_OPENROUTER_DECISION_MODELS]),
+  });
+  const transcriptionModelCatalog = createOpenRouterTranscriptionModelCatalog({
+    loader:
+      options?.loadOpenRouterTranscriptionModels ??
+      (async () => [...DEMO_OPENROUTER_TRANSCRIPTION_MODELS]),
   });
 
   const server = await createAdminServer({
@@ -1074,6 +1151,7 @@ export async function startDemoAdminServer(options?: {
       });
     },
     decisionModelCatalog,
+    transcriptionModelCatalog,
     agent: demoAgent,
     withThreadLock: createThreadLockRunner(),
     getBotInfo: () => botInfo,

@@ -43,7 +43,7 @@ import {
   renderMcpServerScreen,
   resetMcpServerScreenState,
 } from "./screens/mcp-server.ts";
-import { renderMediaScreen } from "./screens/media.ts";
+import { cleanupMediaScreen, renderMediaScreen } from "./screens/media.ts";
 import { cleanupModelScreen, renderModelScreen } from "./screens/model.ts";
 import { renderPromptScreen } from "./screens/prompt.ts";
 import {
@@ -62,6 +62,7 @@ import {
   cloneRuntimeSettings,
   computeToolsSummary,
   createDefaultToolsSummary,
+  getValidTranscriptionModelIds as resolveValidTranscriptionModelIds,
   type Route,
   validateDraftSettings,
 } from "./state.ts";
@@ -91,6 +92,7 @@ let serverErrors: Record<string, string> = {};
 let validModelIds: ReadonlySet<string> | null = null;
 let validDecisionModelIds: ReadonlySet<string> | null = null;
 let modelCatalogPromise: Promise<void> | null = null;
+let transcriptionModelsPromise: Promise<void> | null = null;
 let karmaUsersPromise: Promise<void> | null = null;
 let decisionModelsPromise: Promise<void> | null = null;
 let mcpServersPromise: Promise<void> | null = null;
@@ -293,6 +295,10 @@ function showToast(message: string): void {
   }, 1_900);
 }
 
+function getValidTranscriptionModelIds(): ReadonlySet<string> | null {
+  return data ? resolveValidTranscriptionModelIds(data) : null;
+}
+
 function getDraftValidationErrors(): Record<string, string> {
   if (!data) {
     return {};
@@ -300,6 +306,7 @@ function getDraftValidationErrors(): Record<string, string> {
   return validateDraftSettings(data.draft, {
     validModelIds,
     validDecisionModelIds,
+    validTranscriptionModelIds: getValidTranscriptionModelIds(),
     saved: data.saved,
   });
 }
@@ -518,6 +525,8 @@ function handleAutosaveStateChange(snapshot: AutosaveSnapshot): void {
 const autosave = createAutosaveController({
   getData: () => data,
   getValidModelIds: () => validModelIds,
+  getValidDecisionModelIds: () => validDecisionModelIds,
+  getValidTranscriptionModelIds,
   savePatch: (patch) => adminApi.updateSettings(patch),
   getServerErrors: () => serverErrors,
   setServerErrors: (errors) => {
@@ -563,6 +572,7 @@ function makeSkeletonRows(count: number): HTMLElement[] {
 
 function renderSkeleton(): void {
   cleanupModelScreen();
+  cleanupMediaScreen();
   cleanupKarmaScreen();
   appEl.replaceChildren();
   const screen = el("div", "screen");
@@ -597,6 +607,7 @@ function renderStateView(params: {
   onRetry?: (() => void) | undefined;
 }): void {
   cleanupModelScreen();
+  cleanupMediaScreen();
   cleanupKarmaScreen();
   appEl.replaceChildren();
   const view = el("div", "tg-state-view screen--enter-fade");
@@ -836,21 +847,23 @@ function rerenderModelPreservingFocus(): void {
     return;
   }
   const active = document.activeElement;
-  let focusedField: string | null = null;
+  let focusedFieldKey: string | null = null;
   let selectionStart: number | null = null;
   let selectionEnd: number | null = null;
 
-  if (active instanceof HTMLInputElement && active.dataset.modelField) {
-    focusedField = active.dataset.modelField;
+  if (active instanceof HTMLInputElement && active.dataset.fieldKey) {
+    focusedFieldKey = active.dataset.fieldKey;
     selectionStart = active.selectionStart;
     selectionEnd = active.selectionEnd;
   }
 
+  const scrollY = getScrollY();
   renderCurrentScreen("none");
+  applyScrollTop(scrollY);
 
-  if (focusedField) {
+  if (focusedFieldKey) {
     const nextInput = appEl.querySelector<HTMLInputElement>(
-      `input[data-model-field="${focusedField}"]`,
+      `input[data-field-key="${focusedFieldKey}"]`,
     );
     if (nextInput) {
       nextInput.focus({ preventScroll: true });
@@ -880,8 +893,9 @@ async function handleLoadModelCatalog(options?: {
 
   const currentData = data;
   currentData.modelCatalogStatus = "loading";
+  const activeRouteName = currentRoute().name;
   const modelScreenMounted =
-    currentRoute().name === "model" &&
+    (activeRouteName === "model" || activeRouteName === "media") &&
     appEl.querySelector("[data-model-field]") !== null;
   if (modelScreenMounted) {
     rerenderModelPreservingFocus();
@@ -915,7 +929,8 @@ async function handleLoadModelCatalog(options?: {
         modelCatalogPromise = null;
       }
       if (data === currentData) {
-        if (currentRoute().name === "model") {
+        const routeName = currentRoute().name;
+        if (routeName === "model" || routeName === "media") {
           rerenderModelPreservingFocus();
         }
         syncInlineErrors();
@@ -925,6 +940,68 @@ async function handleLoadModelCatalog(options?: {
   })();
 
   modelCatalogPromise = request;
+  return request;
+}
+
+async function handleLoadTranscriptionModels(options?: {
+  force?: boolean;
+}): Promise<void> {
+  if (!data) {
+    return;
+  }
+  if (transcriptionModelsPromise) {
+    return transcriptionModelsPromise;
+  }
+  if (!options?.force && data.transcriptionModelsStatus === "ready") {
+    return;
+  }
+
+  const currentData = data;
+  currentData.transcriptionModelsStatus = "loading";
+  const mediaScreenMounted =
+    currentRoute().name === "media" &&
+    appEl.querySelector("[data-model-field]") !== null;
+  if (mediaScreenMounted) {
+    rerenderModelPreservingFocus();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.listTranscriptionModels(
+        options?.force ? { refresh: true } : undefined,
+      );
+      if (data !== currentData) {
+        return;
+      }
+      if (res.available) {
+        currentData.transcriptionModels = res.models;
+        currentData.transcriptionModelsStatus = "ready";
+      } else {
+        currentData.transcriptionModels = [];
+        currentData.transcriptionModelsStatus = "unavailable";
+      }
+    } catch {
+      if (data !== currentData) {
+        return;
+      }
+      currentData.transcriptionModels = [];
+      currentData.transcriptionModelsStatus = "unavailable";
+    } finally {
+      if (transcriptionModelsPromise === request) {
+        transcriptionModelsPromise = null;
+      }
+      if (data === currentData) {
+        if (currentRoute().name === "media") {
+          rerenderModelPreservingFocus();
+        }
+        syncInlineErrors();
+        syncChrome();
+      }
+    }
+  })();
+
+  transcriptionModelsPromise = request;
   return request;
 }
 
@@ -1775,6 +1852,9 @@ function prefetchEndpointsForRoute(route: Route): void {
         ? (data.draft.compactionModel ?? data.draft.model)
         : data.draft.model;
     void handleLoadModelEndpoints(targetModel);
+  } else if (route.name === "media") {
+    void handleLoadModelCatalog();
+    void handleLoadTranscriptionModels();
   } else if (route.name === "karma") {
     void handleLoadKarmaUsers();
     void handleLoadDecisionModels();
@@ -2038,6 +2118,7 @@ function createScreenContext(): ScreenContext {
     compactThread: handleCompactThread,
     clearThread: handleClearThread,
     loadModelCatalog: handleLoadModelCatalog,
+    loadTranscriptionModels: handleLoadTranscriptionModels,
     loadModelEndpoints: handleLoadModelEndpoints,
     loadKarmaUsers: handleLoadKarmaUsers,
     loadDecisionModels: handleLoadDecisionModels,
@@ -2065,6 +2146,9 @@ function renderCurrentScreen(
   const route = currentRoute();
   if (route.name !== "model") {
     cleanupModelScreen();
+  }
+  if (route.name !== "media") {
+    cleanupMediaScreen();
   }
   if (route.name !== "karma") {
     cleanupKarmaScreen();
@@ -2160,6 +2244,8 @@ async function boot(): Promise<void> {
       threadDetails: new Map(),
       modelCatalog: [],
       modelCatalogStatus: "idle",
+      transcriptionModels: [],
+      transcriptionModelsStatus: "idle",
       modelEndpointsByModel: new Map(),
       karmaSummary: res.karmaSummary,
       karmaUsers: [],
@@ -2189,6 +2275,7 @@ async function boot(): Promise<void> {
     validModelIds = null;
     validDecisionModelIds = null;
     modelCatalogPromise = null;
+    transcriptionModelsPromise = null;
     karmaUsersPromise = null;
     decisionModelsPromise = null;
     mcpServersPromise = null;

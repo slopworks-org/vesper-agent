@@ -3,10 +3,13 @@ import { createLogger } from "../log.ts";
 import {
   createOpenRouterDecisionModelCatalog,
   createOpenRouterModelCatalog,
+  createOpenRouterTranscriptionModelCatalog,
   fetchOpenRouterDecisionModels,
   fetchOpenRouterModels,
+  fetchOpenRouterTranscriptionModels,
   OPENROUTER_DECISION_MODELS_URL,
   OPENROUTER_MODELS_URL,
+  OPENROUTER_TRANSCRIPTION_MODELS_URL,
 } from "./openrouter-models.ts";
 import type { AdminModelInfo } from "./types.ts";
 
@@ -610,5 +613,41 @@ describe("createOpenRouterDecisionModelCatalog", () => {
     expect(stale.cachedAt).toBe(6_800);
     expect(loadCalls).toBe(3);
     expect(logs).toHaveLength(2);
+  });
+});
+
+describe("fetchOpenRouterTranscriptionModels and createOpenRouterTranscriptionModelCatalog", () => {
+  test("queries OpenRouter transcription models URL and caches results", async () => {
+    let requestedUrl = "";
+    const mockFetch = (async (input: string | URL | Request) => {
+      requestedUrl = String(input);
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "openai/gpt-4o-mini-transcribe",
+              name: "OpenAI: GPT-4o Mini Transcribe",
+              context_length: 16_000,
+              architecture: { input_modalities: ["audio"] },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const models = await fetchOpenRouterTranscriptionModels({
+      fetchFn: mockFetch,
+    });
+    expect(requestedUrl).toBe(OPENROUTER_TRANSCRIPTION_MODELS_URL);
+    expect(models).toHaveLength(1);
+    expect(models[0]?.id).toBe("openai/gpt-4o-mini-transcribe");
+
+    const catalog = createOpenRouterTranscriptionModelCatalog({
+      loader: async () => models,
+    });
+    const res = await catalog.getCatalog();
+    expect(res.available).toBe(true);
+    expect(res.idSet.has("openai/gpt-4o-mini-transcribe")).toBe(true);
   });
 });

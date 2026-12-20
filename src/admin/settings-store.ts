@@ -5,6 +5,7 @@ import {
   type AgentServiceTier,
   DEFAULT_MODEL,
 } from "../agent.ts";
+import { DEFAULT_TRANSCRIPTION_MODEL } from "../audio-transcriber.ts";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_IMAGES_PER_REQUEST,
@@ -23,6 +24,7 @@ const DEFAULT_MAX_ACTIVE_IMAGES = 10;
 const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
 const DEFAULT_MEDIA_GROUP_DEBOUNCE_MS = 600;
 const DEFAULT_MEDIA_GROUP_MAX_WAIT_MS = 2_500;
+export const DEFAULT_PASSIVE_AUDIO_LOOKBACK_COUNT = 2;
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 4_000;
 const DEFAULT_KARMA_MODEL = "google/gemini-decision-2";
 const DEFAULT_KARMA_WARNING_THRESHOLD = 35;
@@ -82,6 +84,11 @@ export interface RuntimeSettings {
   maxPhotoDimension: number;
   mediaGroupDebounceMs: number;
   mediaGroupMaxWaitMs: number;
+
+  // Voice Messages
+  audioEnabled: boolean;
+  transcriptionModel: string;
+  passiveAudioLookbackCount: number;
 
   // Karma & Abuse Protection
   karmaEnabled: boolean;
@@ -195,6 +202,9 @@ const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "maxPhotoDimension",
   "mediaGroupDebounceMs",
   "mediaGroupMaxWaitMs",
+  "audioEnabled",
+  "transcriptionModel",
+  "passiveAudioLookbackCount",
   "karmaEnabled",
   "karmaModel",
   "karmaWarningThreshold",
@@ -395,6 +405,9 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
     maxPhotoDimension: DEFAULT_MAX_PHOTO_DIMENSION,
     mediaGroupDebounceMs: DEFAULT_MEDIA_GROUP_DEBOUNCE_MS,
     mediaGroupMaxWaitMs: DEFAULT_MEDIA_GROUP_MAX_WAIT_MS,
+    audioEnabled: true,
+    transcriptionModel: DEFAULT_TRANSCRIPTION_MODEL,
+    passiveAudioLookbackCount: DEFAULT_PASSIVE_AUDIO_LOOKBACK_COUNT,
     karmaEnabled: true,
     karmaModel: input.karmaModel?.trim() || DEFAULT_KARMA_MODEL,
     karmaWarningThreshold: DEFAULT_KARMA_WARNING_THRESHOLD,
@@ -992,6 +1005,40 @@ function validateRuntimeSettingsPatch(
           fieldErrors.mediaGroupMaxWaitMs = error;
         } else {
           next.mediaGroupMaxWaitMs = rawValue as number;
+        }
+        break;
+      }
+
+      case "audioEnabled": {
+        if (typeof rawValue !== "boolean") {
+          fieldErrors.audioEnabled = "Must be true or false.";
+        } else {
+          next.audioEnabled = rawValue;
+        }
+        break;
+      }
+
+      case "transcriptionModel": {
+        const error = validateModelSlug(rawValue, "transcriptionModel");
+        if (error) {
+          fieldErrors.transcriptionModel = error;
+        } else {
+          next.transcriptionModel = (rawValue as string).trim();
+        }
+        break;
+      }
+
+      case "passiveAudioLookbackCount": {
+        const error = validateIntegerRange(
+          rawValue,
+          0,
+          5,
+          "Passive voice lookback",
+        );
+        if (error) {
+          fieldErrors.passiveAudioLookbackCount = error;
+        } else {
+          next.passiveAudioLookbackCount = rawValue as number;
         }
         break;
       }

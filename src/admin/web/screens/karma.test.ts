@@ -306,6 +306,9 @@ function makeDefaultSettings(
     maxPhotoDimension: 1_536,
     mediaGroupDebounceMs: 650,
     mediaGroupMaxWaitMs: 2_500,
+    audioEnabled: true,
+    transcriptionModel: "google/gemini-3.1-flash-lite",
+    passiveAudioLookbackCount: 2,
     karmaEnabled: true,
     karmaModel: "google/gemini-decision-2",
     karmaWarningThreshold: 35,
@@ -432,6 +435,8 @@ function createHarness(options?: {
       threadDetails: new Map(),
       modelCatalog: [],
       modelCatalogStatus: "idle",
+      transcriptionModels: [],
+      transcriptionModelsStatus: "idle",
       modelEndpointsByModel: new Map(),
       karmaSummary: {
         trackedCount: 0,
@@ -496,6 +501,7 @@ function createHarness(options?: {
     compactThread: async () => {},
     clearThread: async () => {},
     loadModelCatalog: async () => {},
+    loadTranscriptionModels: async () => {},
     loadModelEndpoints: async () => {},
     loadKarmaUsers: async (force) => {
       loadUsersCalls.push(force);

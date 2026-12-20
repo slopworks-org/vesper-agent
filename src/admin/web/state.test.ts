@@ -17,6 +17,7 @@ import {
   formatShortModelName,
   formatUptimePercent,
   getEndpointMetrics,
+  getValidTranscriptionModelIds,
   isReasoningEffortCompatible,
   isServiceTierCompatible,
   isValidDomainHostname,
@@ -553,6 +554,88 @@ describe("karma settings validation and diff", () => {
     expect(validateDraftSettings(cross4).karmaSecondBlockDays).toBe(
       "Second block duration must be greater than or equal to first block duration.",
     );
+  });
+});
+
+describe("voice settings diff and validation", () => {
+  test("tracks voice settings in computeSettingsDiff and validates bounds and model catalog", () => {
+    const saved = makeDraft();
+    const draft = makeDraft();
+    draft.audioEnabled = false;
+    draft.transcriptionModel = "openai/gpt-4o-mini-transcribe";
+    draft.passiveAudioLookbackCount = 0;
+
+    expect(computeSettingsDiff(saved, draft)).toEqual({
+      audioEnabled: false,
+      transcriptionModel: "openai/gpt-4o-mini-transcribe",
+      passiveAudioLookbackCount: 0,
+    });
+
+    const validTranscriptionModelIds = new Set([
+      "google/gemini-3.1-flash-lite",
+      "openai/gpt-4o-mini-transcribe",
+    ]);
+    expect(
+      validateDraftSettings(draft, { validTranscriptionModelIds, saved }),
+    ).toEqual({});
+
+    draft.passiveAudioLookbackCount = 6;
+    draft.transcriptionModel = "unknown/voice-model";
+    const errors = validateDraftSettings(draft, {
+      validTranscriptionModelIds,
+      saved,
+    });
+    expect(errors.passiveAudioLookbackCount).toBe("Must be between 0 and 5.");
+    expect(errors.transcriptionModel).toBe("Unknown OpenRouter model ID.");
+
+    // Unchanged legacy transcription model is preserved
+    const legacySaved = makeDraft();
+    legacySaved.transcriptionModel = "legacy/custom-stt";
+    const legacyDraft = makeDraft();
+    legacyDraft.transcriptionModel = "legacy/custom-stt";
+    expect(
+      validateDraftSettings(legacyDraft, {
+        validTranscriptionModelIds,
+        saved: legacySaved,
+      }),
+    ).toEqual({});
+  });
+
+  test("getValidTranscriptionModelIds requires both catalogs ready and non-empty union", () => {
+    expect(
+      getValidTranscriptionModelIds({
+        modelCatalog: TEST_MODELS,
+        modelCatalogStatus: "ready",
+        transcriptionModels: [],
+        transcriptionModelsStatus: "loading",
+      }),
+    ).toBeNull();
+
+    expect(
+      getValidTranscriptionModelIds({
+        modelCatalog: [],
+        modelCatalogStatus: "ready",
+        transcriptionModels: [],
+        transcriptionModelsStatus: "ready",
+      }),
+    ).toBeNull();
+
+    const valid = getValidTranscriptionModelIds({
+      modelCatalog: [TEST_MODELS[0]!],
+      modelCatalogStatus: "ready",
+      transcriptionModels: [
+        {
+          id: "openai/gpt-4o-mini-transcribe",
+          name: "OpenAI: GPT-4o Mini Transcribe",
+          contextLength: 16_000,
+          supportsImages: false,
+          inputModalities: ["audio"],
+        },
+      ],
+      transcriptionModelsStatus: "ready",
+    });
+    expect(valid?.has("deepseek/deepseek-v4.1-flash")).toBe(true);
+    expect(valid?.has("openai/gpt-4o-mini-transcribe")).toBe(true);
   });
 });
 

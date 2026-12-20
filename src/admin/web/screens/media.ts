@@ -1,3 +1,4 @@
+import type { AdminModelInfo } from "../../types.ts";
 import {
   createInputRow,
   createSection,
@@ -5,9 +6,18 @@ import {
   createToggleRow,
   el,
 } from "../components.ts";
+import { createModelCombobox } from "../model-combobox.ts";
+import type { AppData } from "../state.ts";
 import type { ScreenContext } from "./context-types.ts";
 
 const BYTES_PER_MIB = 1024 * 1024;
+
+let screenAbortController: AbortController | null = null;
+
+export function cleanupMediaScreen(): void {
+  screenAbortController?.abort();
+  screenAbortController = null;
+}
 
 function bytesToMbText(bytes: number): string {
   if (!Number.isFinite(bytes)) {
@@ -35,9 +45,84 @@ function parseIntOrNaN(raw: string): number {
   return Number(cleaned);
 }
 
+function buildMergedTranscriptionCatalog(
+  modelCatalog: readonly AdminModelInfo[],
+  transcriptionModels: readonly AdminModelInfo[],
+): {
+  models: AdminModelInfo[];
+  byId: Map<string, AdminModelInfo>;
+  sttModelIds: Set<string>;
+} {
+  const models: AdminModelInfo[] = [];
+  const byId = new Map<string, AdminModelInfo>();
+  const sttModelIds = new Set<string>();
+
+  for (const model of transcriptionModels) {
+    if (byId.has(model.id)) {
+      continue;
+    }
+    const modalities = model.inputModalities?.includes("audio")
+      ? model.inputModalities
+      : [...(model.inputModalities ?? []), "audio"];
+    const enriched: AdminModelInfo = {
+      ...model,
+      inputModalities: modalities,
+    };
+    sttModelIds.add(enriched.id);
+    byId.set(enriched.id, enriched);
+    models.push(enriched);
+  }
+
+  for (const model of modelCatalog) {
+    if (byId.has(model.id)) {
+      continue;
+    }
+    if (!model.inputModalities?.includes("audio")) {
+      continue;
+    }
+    byId.set(model.id, model);
+    models.push(model);
+  }
+
+  return { models, byId, sttModelIds };
+}
+
+function resolveCombinedCatalogStatus(
+  generalStatus: AppData["modelCatalogStatus"],
+  transcriptionStatus: AppData["transcriptionModelsStatus"],
+  mergedCount: number,
+): AppData["modelCatalogStatus"] {
+  if (mergedCount > 0) {
+    return "ready";
+  }
+  if (generalStatus === "loading" || transcriptionStatus === "loading") {
+    return "loading";
+  }
+  if (generalStatus === "ready" || transcriptionStatus === "ready") {
+    return "ready";
+  }
+  if (
+    generalStatus === "unavailable" &&
+    transcriptionStatus === "unavailable"
+  ) {
+    return "unavailable";
+  }
+  return "idle";
+}
+
 export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
+  screenAbortController?.abort();
+  screenAbortController = new AbortController();
+  const signal = screenAbortController.signal;
+
   const container = el("div", "screen-inner");
-  const { draft } = ctx.data;
+  const {
+    draft,
+    modelCatalog,
+    modelCatalogStatus,
+    transcriptionModels,
+    transcriptionModelsStatus,
+  } = ctx.data;
 
   container.appendChild(el("div", "tg-subscreen-heading", "Media & Vision"));
 
@@ -58,6 +143,111 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
       footer: "When off, only captions and [photo] tags stay in context.",
     }),
   );
+
+  // Voice Messages
+  const mergedVoiceCatalog = buildMergedTranscriptionCatalog(
+    modelCatalog,
+    transcriptionModels,
+  );
+  const voiceCatalogStatus = resolveCombinedCatalogStatus(
+    modelCatalogStatus,
+    transcriptionModelsStatus,
+    mergedVoiceCatalog.models.length,
+  );
+  const voiceError =
+    ctx.errors.audioEnabled ??
+    ctx.errors.transcriptionModel ??
+    ctx.errors.passiveAudioLookbackCount;
+
+  const voiceSection = createSection({
+    header: "Voice Messages",
+    rows: [
+      createToggleRow({
+        label: "Transcribe Voice Messages",
+        subtitle: "Transcribe voice notes on demand when replying",
+        checked: draft.audioEnabled,
+        onChange: (checked) => {
+          ctx.updateDraft("audioEnabled", checked, { rerender: true });
+        },
+      }),
+    ],
+    errorKeys: [
+      "audioEnabled",
+      "transcriptionModel",
+      "passiveAudioLookbackCount",
+    ],
+    errorFooter: voiceError,
+    footer:
+      "0 transcribes only the triggering or replied-to voice note; higher values also transcribe up to N recent voice notes from the last 10 minutes.",
+  });
+  const voiceCard = voiceSection.querySelector(".tg-section") as HTMLElement;
+
+  const transcriptionCombobox = createModelCombobox({
+    field: "transcriptionModel",
+    value: draft.transcriptionModel,
+    getSavedValue: () => ctx.data.saved.transcriptionModel,
+    placeholder: "google/gemini-3.1-flash-lite",
+    catalog: mergedVoiceCatalog.models,
+    catalogById: mergedVoiceCatalog.byId,
+    catalogStatus: voiceCatalogStatus,
+    catalogComplete:
+      modelCatalogStatus === "ready" && transcriptionModelsStatus === "ready",
+    initialError: ctx.errors.transcriptionModel,
+    signal,
+    ariaLabel: "Transcription models",
+    loadingText: "Loading transcription models…",
+    emptyText: "No matching audio or STT models",
+    legendModalities: ["audio"],
+    sttModelIds: mergedVoiceCatalog.sttModelIds,
+    onValueChange: (val, save) => {
+      ctx.updateDraft("transcriptionModel", val, {
+        rerender: save === "immediate",
+        save,
+      });
+    },
+    onBlur: ctx.flushSave,
+  });
+
+  voiceCard.append(...transcriptionCombobox.elements);
+  const lookbackRow = createStepperRow({
+    label: "Passive Voice Lookback",
+    value: draft.passiveAudioLookbackCount,
+    min: 0,
+    max: 5,
+    onChange: (value) => {
+      ctx.updateDraft("passiveAudioLookbackCount", value, { rerender: true });
+    },
+  });
+  lookbackRow.classList.add("tg-model-provider-row");
+  voiceCard.appendChild(lookbackRow);
+
+  const generalCatalogUnavailable = modelCatalogStatus === "unavailable";
+  const transcriptionCatalogUnavailable =
+    transcriptionModelsStatus === "unavailable";
+  if (generalCatalogUnavailable || transcriptionCatalogUnavailable) {
+    const row = el("div", "tg-section-footer-row");
+    const unavailableMessage =
+      generalCatalogUnavailable && transcriptionCatalogUnavailable
+        ? "OpenRouter transcription model catalog is unavailable. Basic model ID validation is active."
+        : generalCatalogUnavailable
+          ? "OpenRouter general model catalog is unavailable. Showing dedicated STT models only; basic model ID validation is active."
+          : "OpenRouter dedicated STT model catalog is unavailable. Showing audio-capable models only; basic model ID validation is active.";
+    row.appendChild(el("span", undefined, unavailableMessage));
+    const retryBtn = el("button", "tg-model-retry-btn", "Retry");
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", () => {
+      if (generalCatalogUnavailable) {
+        void ctx.loadModelCatalog({ force: true });
+      }
+      if (transcriptionCatalogUnavailable) {
+        void ctx.loadTranscriptionModels({ force: true });
+      }
+    });
+    row.appendChild(retryBtn);
+    voiceSection.appendChild(row);
+  }
+
+  container.appendChild(voiceSection);
 
   // Per-request limits
   const limitError =

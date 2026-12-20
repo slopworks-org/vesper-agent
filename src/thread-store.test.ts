@@ -6,7 +6,9 @@ import { join } from "node:path";
 import {
   ChatThreadStore,
   DEFAULT_MAX_RECENT_SUMMARIES,
+  formatVoiceDuration,
   getThreadKey,
+  renderEventContentWithVoices,
 } from "./thread-store.ts";
 
 describe("getThreadKey", () => {
@@ -2106,6 +2108,155 @@ describe("ChatThreadStore", () => {
       store2.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("persists chat_event_voices independently of chat_event_attachments, renders consistently, and survives compaction", () => {
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 180,
+      retainContextChars: 60,
+      maxSummaryChars: 50,
+      maxActiveImages: 2,
+    });
+
+    try {
+      expect(formatVoiceDuration(0)).toBe("0:00");
+      expect(formatVoiceDuration(42)).toBe("0:42");
+      expect(formatVoiceDuration(125)).toBe("2:05");
+
+      expect(
+        renderEventContentWithVoices("Alice:", [
+          {
+            duration: 42,
+            sourceRole: "primary",
+            transcriptStatus: "pending",
+            transcriptText: null,
+            transcriptError: null,
+          },
+        ]),
+      ).toBe("Alice: [voice 0:42]");
+
+      expect(
+        renderEventContentWithVoices("Alice: check this", [
+          {
+            duration: 12,
+            sourceRole: "primary",
+            transcriptStatus: "done",
+            transcriptText: "Deploy at 5pm",
+            transcriptError: null,
+          },
+          {
+            duration: 65,
+            sourceRole: "reply",
+            transcriptStatus: "skipped",
+            transcriptText: null,
+            transcriptError: "too_long",
+          },
+          {
+            duration: 5,
+            sourceRole: "external_reply",
+            transcriptStatus: "failed_permanent",
+            transcriptText: null,
+            transcriptError: "invalid audio format",
+          },
+        ]),
+      ).toBe(
+        [
+          "Alice: check this",
+          "[voice 0:12]: Deploy at 5pm",
+          "[replied voice 1:05 (too long to transcribe)]",
+          "[quoted voice 0:05 (transcription unavailable)]",
+        ].join("\n"),
+      );
+
+      expect(
+        renderEventContentWithVoices("Bob:", [
+          {
+            duration: 3,
+            sourceRole: "primary",
+            transcriptStatus: "done",
+            transcriptText: "   ",
+            transcriptError: null,
+          },
+        ]),
+      ).toBe("Bob: [voice 0:03 (no speech)]");
+
+      const e1 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice:",
+        telegramMessageId: 10,
+        senderName: "Alice",
+        voices: [
+          {
+            fileId: "vf1",
+            fileUniqueId: "vu1",
+            duration: 42,
+            fileSize: 12_000,
+            mimeType: "audio/ogg",
+            originTelegramMessageId: 10,
+            sourceRole: "primary",
+          },
+        ],
+      });
+      expect(e1.inserted).toBe(true);
+      expect(store.hasActiveEventWithVoice("-1001", 10)).toBe(true);
+      expect(store.hasActiveEventWithAttachments("-1001", 10)).toBe(false);
+      expect(store.getStats().attachmentCount).toBe(0);
+
+      const voiceRow = store.getActivePrimaryVoiceForMessage("-1001", 10);
+      expect(voiceRow).not.toBeNull();
+      expect(voiceRow?.transcriptStatus).toBe("pending");
+
+      const transcript =
+        "We agreed to ship release v2.0 on Friday morning after running all integration checks.";
+      store.updateVoiceTranscription(voiceRow!.id, {
+        transcriptStatus: "done",
+        transcriptText: transcript,
+        incrementAttempts: true,
+      });
+
+      expect(store.findCachedTranscriptInThread("-1001", "vu1")).toBe(
+        transcript,
+      );
+
+      const snapshot = store.getPromptSnapshot("-1001");
+      expect(snapshot.messages[0]?.content).toBe(
+        `Alice: [voice 0:42]: ${transcript}`,
+      );
+
+      const detail = store.getThreadDetail("-1001");
+      expect(detail?.activeImages).toBe(0);
+      expect(detail?.recentEvents[0]?.content).toBe(
+        `Alice: [voice 0:42]: ${transcript}`,
+      );
+      expect(detail?.recentEvents[0]?.attachmentCount).toBe(0);
+
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content:
+          "Bob: Sounds great, let's verify the staging cluster right before we cut the release tag!",
+        telegramMessageId: 11,
+        senderName: "Bob",
+      });
+
+      const plan = store.planCompaction("-1001");
+      expect(plan).not.toBeNull();
+      expect(plan?.evictedEvents[0]?.content).toBe(
+        `Alice: [voice 0:42]: ${transcript}`,
+      );
+
+      const epochBeforeClear = store.getThreadEpoch("-1001");
+      const cleared = store.clearThread("-1001");
+      expect(cleared.cleared).toBe(true);
+      expect(cleared.epoch).toBe(epochBeforeClear + 1);
+      expect(store.getActiveVoicesForThread("-1001")).toEqual([]);
+      expect(store.findCachedTranscriptInThread("-1001", "vu1")).toBeNull();
+    } finally {
+      store.close();
     }
   });
 });

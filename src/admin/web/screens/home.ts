@@ -132,6 +132,17 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
   );
 
   // Section 2: Context & Media
+  const mediaValue =
+    draft.imagesEnabled && draft.audioEnabled
+      ? "Img · Voice"
+      : draft.imagesEnabled
+        ? "Images"
+        : draft.audioEnabled
+          ? "Voice"
+          : "Off";
+  const mediaTone: ValueTone =
+    !draft.imagesEnabled && !draft.audioEnabled ? "warn" : "default";
+
   container.appendChild(
     createSection({
       header: "Context & Media",
@@ -145,10 +156,8 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         createNavRow({
           icon: { name: "image", tone: "green" },
           label: "Media & Vision",
-          value: draft.imagesEnabled
-            ? `${draft.maxImagesPerRequest} imgs`
-            : "Off",
-          valueTone: draft.imagesEnabled ? "default" : "warn",
+          value: mediaValue,
+          valueTone: mediaTone,
           onClick: () => ctx.navigate({ name: "media" }),
         }),
       ],

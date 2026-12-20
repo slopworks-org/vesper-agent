@@ -53,6 +53,8 @@ export interface AppData {
   threadDetails: Map<string, AdminThreadDetail>;
   modelCatalog: AdminModelInfo[];
   modelCatalogStatus: "idle" | "loading" | "ready" | "unavailable";
+  transcriptionModels: AdminModelInfo[];
+  transcriptionModelsStatus: "idle" | "loading" | "ready" | "unavailable";
   modelEndpointsByModel: Map<string, ModelEndpointsEntry>;
   karmaSummary: KarmaSummary;
   karmaUsers: KarmaUserState[];
@@ -111,6 +113,9 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "maxPhotoDimension",
   "mediaGroupDebounceMs",
   "mediaGroupMaxWaitMs",
+  "audioEnabled",
+  "transcriptionModel",
+  "passiveAudioLookbackCount",
   "karmaEnabled",
   "karmaModel",
   "karmaWarningThreshold",
@@ -343,6 +348,31 @@ export function computeToolsSummary(
   };
 }
 
+export function getValidTranscriptionModelIds(
+  data: Pick<
+    AppData,
+    | "modelCatalog"
+    | "modelCatalogStatus"
+    | "transcriptionModels"
+    | "transcriptionModelsStatus"
+  >,
+): ReadonlySet<string> | null {
+  if (
+    data.modelCatalogStatus !== "ready" ||
+    data.transcriptionModelsStatus !== "ready"
+  ) {
+    return null;
+  }
+  const union = new Set<string>();
+  for (const model of data.modelCatalog) {
+    union.add(model.id);
+  }
+  for (const model of data.transcriptionModels) {
+    union.add(model.id);
+  }
+  return union.size > 0 ? union : null;
+}
+
 /**
  * Client-side validation mirroring server rules in `src/admin/settings-store.ts`.
  */
@@ -351,6 +381,7 @@ export function validateDraftSettings(
   options?: {
     validModelIds?: ReadonlySet<string> | null | undefined;
     validDecisionModelIds?: ReadonlySet<string> | null | undefined;
+    validTranscriptionModelIds?: ReadonlySet<string> | null | undefined;
     saved?: RuntimeSettings | null | undefined;
   },
 ): Record<string, string> {
@@ -561,6 +592,38 @@ export function validateDraftSettings(
   ) {
     errors.mediaGroupMaxWaitMs =
       "Max wait time must be at least the debounce delay.";
+  }
+
+  if (typeof draft.audioEnabled !== "boolean") {
+    errors.audioEnabled = "Must be true or false.";
+  }
+
+  const validTranscriptionModelIds =
+    options?.validTranscriptionModelIds ?? null;
+  const transcriptionModel = draft.transcriptionModel.trim();
+  const transcriptionModelChangedFromSaved =
+    !saved || transcriptionModel !== saved.transcriptionModel.trim();
+  if (
+    transcriptionModel.length === 0 ||
+    transcriptionModel.length > 200 ||
+    /\s/.test(transcriptionModel)
+  ) {
+    errors.transcriptionModel =
+      "Enter a valid OpenRouter model ID without spaces.";
+  } else if (
+    validTranscriptionModelIds !== null &&
+    transcriptionModelChangedFromSaved &&
+    !validTranscriptionModelIds.has(transcriptionModel)
+  ) {
+    errors.transcriptionModel = "Unknown OpenRouter model ID.";
+  }
+
+  if (
+    !Number.isInteger(draft.passiveAudioLookbackCount) ||
+    draft.passiveAudioLookbackCount < 0 ||
+    draft.passiveAudioLookbackCount > 5
+  ) {
+    errors.passiveAudioLookbackCount = "Must be between 0 and 5.";
   }
 
   if (typeof draft.karmaEnabled !== "boolean") {
