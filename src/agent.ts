@@ -9,6 +9,10 @@ import {
   type Tool,
 } from "@openrouter/agent";
 import {
+  type AgentReplyTelemetry,
+  extractOpenRouterUsageTelemetry,
+} from "./reply-telemetry.ts";
+import {
   buildToolsSystemPromptSection,
   type ResolvedToolSet,
   type ToolExecutionContext,
@@ -44,6 +48,7 @@ export interface AgentReplyRequest {
   botUsername?: string | undefined;
   toolContext?: ToolExecutionContext | undefined;
   consumeSteeringMessages?: (() => Promise<AgentMessage[]>) | undefined;
+  onTelemetry?: ((telemetry: AgentReplyTelemetry) => void) | undefined;
 }
 
 export interface AgentSummarizeRequest {
@@ -131,6 +136,8 @@ export interface ModelCallResult {
   getFullResponsesStream?: (() => AsyncIterable<unknown>) | undefined;
   getTextStream?: (() => AsyncIterable<string>) | undefined;
   getText?: (() => Promise<string>) | undefined;
+  getUsage?: (() => Promise<unknown>) | undefined;
+  getResponse?: (() => Promise<unknown>) | undefined;
 }
 
 export interface ModelClient {
@@ -495,10 +502,20 @@ function extractStreamFailureMessage(event: Record<string, unknown>): string {
   return formatErrorFields(event) ?? "Unknown error";
 }
 
+interface ModelConsumeTelemetry {
+  onModelStart?: () => void;
+  onResult?: (result: ModelCallResult) => void;
+  onFirstTextDelta?: () => void;
+  onCompletedEvent?: (event: unknown) => void;
+  onTurnStart?: (turnNumber: number | undefined) => void;
+  onToolResult?: () => void;
+}
+
 async function consumeModelResponse(
   client: ModelClient,
   request: Omit<ModelCallRequest, "signal">,
   streamIdleTimeoutMs: number,
+  telemetry?: ModelConsumeTelemetry,
 ): Promise<string> {
   const controller = new AbortController();
   const hasTimeout =
@@ -580,10 +597,12 @@ async function consumeModelResponse(
 
   try {
     resetIdleTimer();
+    telemetry?.onModelStart?.();
     const result = client.callModel({
       ...request,
       signal: controller.signal,
     });
+    telemetry?.onResult?.(result);
 
     if (typeof result.getFullResponsesStream === "function") {
       let bufferedText = "";
@@ -593,6 +612,17 @@ async function consumeModelResponse(
         }
         if (event.type === "turn.start") {
           bufferedText = "";
+          telemetry?.onTurnStart?.(
+            typeof event.turnNumber === "number" ? event.turnNumber : undefined,
+          );
+          return;
+        }
+        if (event.type === "tool.result") {
+          telemetry?.onToolResult?.();
+          return;
+        }
+        if (event.type === "response.completed") {
+          telemetry?.onCompletedEvent?.(event);
           return;
         }
         if (event.type === "response.failed" || event.type === "error") {
@@ -609,6 +639,9 @@ async function consumeModelResponse(
           event.type === "response.output_text.delta" &&
           typeof event.delta === "string"
         ) {
+          if (event.delta.length > 0) {
+            telemetry?.onFirstTextDelta?.();
+          }
           bufferedText += event.delta;
         }
       });
@@ -625,6 +658,9 @@ async function consumeModelResponse(
       let bufferedText = "";
       await iterateWithIdleTimeout(result.getTextStream(), (delta) => {
         if (typeof delta === "string") {
+          if (delta.length > 0) {
+            telemetry?.onFirstTextDelta?.();
+          }
           bufferedText += delta;
         }
       });
@@ -725,6 +761,7 @@ async function consumeModelResponseWithRateLimitRetry(
   streamIdleTimeoutMs: number,
   retryOptions: RateLimitRetryOptions,
   canRetry?: () => boolean,
+  telemetry?: ModelConsumeTelemetry,
 ): Promise<string> {
   for (let attempt = 0; ; attempt += 1) {
     const request =
@@ -732,7 +769,12 @@ async function consumeModelResponseWithRateLimitRetry(
         ? requestOrFactory()
         : requestOrFactory;
     try {
-      return await consumeModelResponse(client, request, streamIdleTimeoutMs);
+      return await consumeModelResponse(
+        client,
+        request,
+        streamIdleTimeoutMs,
+        telemetry,
+      );
     } catch (error) {
       if (
         getStatusCode(error) !== 429 ||
@@ -896,215 +938,328 @@ export function createAgent(
       let sideEffectExecuted = false;
       const canRetry = (): boolean => !sideEffectExecuted;
 
+      let toolResolveMs = 0;
       let resolvedTools: ResolvedToolSet | undefined;
-      if (config.toolRegistry && request.toolContext) {
-        resolvedTools = await config.toolRegistry.resolveForReply(
-          request.toolContext,
-          {
-            onSideEffect: () => {
-              sideEffectExecuted = true;
-            },
-          },
+      let llmStartedAt: number | undefined;
+      let attemptStartedAt: number | undefined;
+      let llmTtftMs: number | undefined;
+      let attemptToolResultCount = 0;
+      let attemptTurnStartCount = 0;
+      let attemptMaxTurnNumber = 0;
+      let completedEvents: unknown[] = [];
+      let lastModelResult: ModelCallResult | undefined;
+      let failedStage: "tool_resolve" | "llm" | undefined;
+
+      const emitTelemetry = async (): Promise<void> => {
+        if (!request.onTelemetry) {
+          return;
+        }
+        const llmTotalMs =
+          llmStartedAt !== undefined
+            ? Math.max(0, performance.now() - llmStartedAt)
+            : 0;
+        const turnTransitions = Math.max(
+          attemptMaxTurnNumber,
+          attemptTurnStartCount > 1 ? attemptTurnStartCount - 1 : 0,
         );
-      }
-
-      const activeTools =
-        resolvedTools !== undefined && resolvedTools.tools.length > 0
-          ? resolvedTools
-          : undefined;
-      const hasTools = activeTools !== undefined;
-      const toolsSection = activeTools
-        ? buildToolsSystemPromptSection(activeTools)
-        : null;
-      const instructionsWithoutTools = buildInstructions(
-        request.botUsername,
-        customInstructions,
-      );
-      const instructionsWithTools = toolsSection
-        ? buildInstructions(
-            request.botUsername,
-            customInstructions,
-            toolsSection,
-          )
-        : instructionsWithoutTools;
-
-      const effectiveToolTimeoutMs = activeTools
-        ? Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0
-          ? Math.min(
-              activeTools.timeoutMs,
-              Math.max(1_000, streamIdleTimeoutMs - 1_000),
-            )
-          : activeTools.timeoutMs
-        : undefined;
-
-      const toolRequestOptions:
-        | Pick<
-            ModelCallRequest,
-            | "tools"
-            | "stopWhen"
-            | "allowFinalResponse"
-            | "toolTimeoutMs"
-            | "toolConcurrency"
-            | "doomLoop"
-          >
-        | undefined =
-        activeTools !== undefined && effectiveToolTimeoutMs !== undefined
-          ? {
-              tools: activeTools.tools,
-              stopWhen: stepCountIs(activeTools.maxSteps),
-              allowFinalResponse: true,
-              toolTimeoutMs: effectiveToolTimeoutMs,
-              toolConcurrency: DEFAULT_TOOL_CONCURRENCY,
-              doomLoop: true,
-            }
-          : undefined;
-
-      const input: AgentInputMessage[] = request.messages.map((message) => ({
-        type: "message",
-        role: message.role,
-        content: toInputContent(message.content),
-      }));
-      const hasImages = hasImageParts(input);
-      const appliedSteerMessages: AgentInputMessage[] = [];
-
-      const baseRequest: Omit<
-        ModelCallRequest,
-        | "instructions"
-        | "input"
-        | "reasoning"
-        | "tools"
-        | "stopWhen"
-        | "allowFinalResponse"
-        | "toolTimeoutMs"
-        | "toolConcurrency"
-        | "doomLoop"
-        | "signal"
-      > = {
-        model,
-        sessionId: request.sessionId,
-        promptCacheKey: request.cacheKey,
-        cacheControl: { type: "ephemeral" },
-        ...(modelProvider ? { provider: modelProvider } : {}),
-        ...(modelServiceTier ? { serviceTier: modelServiceTier } : {}),
+        const toolSteps = Math.max(attemptToolResultCount, turnTransitions);
+        const modelResult = lastModelResult;
+        const shouldQueryModelResult = failedStage === undefined;
+        const usage = await extractOpenRouterUsageTelemetry({
+          getUsage:
+            shouldQueryModelResult &&
+            typeof modelResult?.getUsage === "function"
+              ? () => modelResult.getUsage!()
+              : undefined,
+          getResponse:
+            shouldQueryModelResult &&
+            typeof modelResult?.getResponse === "function"
+              ? () => modelResult.getResponse!()
+              : undefined,
+          completedEvents,
+          fallbackModel: model,
+        });
+        request.onTelemetry({
+          toolResolveMs,
+          toolCount: resolvedTools?.tools.length ?? 0,
+          mcpToolCount: resolvedTools?.mcpToolCount ?? 0,
+          mcpLazyDiscoveryTriggered:
+            resolvedTools?.mcpLazyDiscoveryTriggered ?? false,
+          mcpLazyDiscoveryCount: resolvedTools?.mcpLazyDiscoveryCount ?? 0,
+          mcpLazyDiscoveryMs: resolvedTools?.mcpLazyDiscoveryMs ?? 0,
+          ...(llmTtftMs !== undefined ? { llmTtftMs } : {}),
+          llmTotalMs,
+          toolSteps,
+          ...(failedStage !== undefined ? { failedStage } : {}),
+          usage,
+        });
       };
 
-      const executeReply = async (opts: {
-        includeReasoning: boolean;
-        includeTools: boolean;
-        allowImages: boolean;
-      }): Promise<string> => {
-        const effectiveInstructions = opts.includeTools
-          ? instructionsWithTools
+      const consumeTelemetry: ModelConsumeTelemetry = {
+        onModelStart: () => {
+          const now = performance.now();
+          llmStartedAt ??= now;
+          attemptStartedAt = now;
+          llmTtftMs = undefined;
+          attemptToolResultCount = 0;
+          attemptTurnStartCount = 0;
+          attemptMaxTurnNumber = 0;
+          completedEvents = [];
+          lastModelResult = undefined;
+        },
+        onResult: (result) => {
+          lastModelResult = result;
+        },
+        onFirstTextDelta: () => {
+          if (llmTtftMs === undefined && attemptStartedAt !== undefined) {
+            llmTtftMs = Math.max(0, performance.now() - attemptStartedAt);
+          }
+        },
+        onCompletedEvent: (event) => {
+          completedEvents.push(event);
+        },
+        onTurnStart: (turnNumber) => {
+          attemptTurnStartCount += 1;
+          if (turnNumber !== undefined && turnNumber > attemptMaxTurnNumber) {
+            attemptMaxTurnNumber = turnNumber;
+          }
+        },
+        onToolResult: () => {
+          attemptToolResultCount += 1;
+        },
+      };
+
+      try {
+        if (config.toolRegistry && request.toolContext) {
+          const toolResolveStart = performance.now();
+          try {
+            resolvedTools = await config.toolRegistry.resolveForReply(
+              request.toolContext,
+              {
+                onSideEffect: () => {
+                  sideEffectExecuted = true;
+                },
+              },
+            );
+          } catch (error) {
+            failedStage = "tool_resolve";
+            throw error;
+          } finally {
+            toolResolveMs = Math.max(0, performance.now() - toolResolveStart);
+          }
+        }
+
+        const activeTools =
+          resolvedTools !== undefined && resolvedTools.tools.length > 0
+            ? resolvedTools
+            : undefined;
+        const hasTools = activeTools !== undefined;
+        const toolsSection = activeTools
+          ? buildToolsSystemPromptSection(activeTools)
+          : null;
+        const instructionsWithoutTools = buildInstructions(
+          request.botUsername,
+          customInstructions,
+        );
+        const instructionsWithTools = toolsSection
+          ? buildInstructions(
+              request.botUsername,
+              customInstructions,
+              toolsSection,
+            )
           : instructionsWithoutTools;
-        const toolsForAttempt =
-          opts.includeTools && activeTools !== undefined
-            ? request.consumeSteeringMessages
-              ? wrapToolsWithSteering(activeTools.tools, async () => {
-                  const steered = await request.consumeSteeringMessages!();
-                  if (steered.length === 0) {
-                    return [];
-                  }
-                  const rawSteered: AgentInputMessage[] = steered.map(
-                    (message) => ({
-                      type: "message",
-                      role: message.role,
-                      content: toInputContent(message.content),
-                    }),
-                  );
-                  appliedSteerMessages.push(...rawSteered);
-                  return opts.allowImages
-                    ? rawSteered
-                    : stripImageParts(rawSteered);
-                })
-              : activeTools.tools
+
+        const effectiveToolTimeoutMs = activeTools
+          ? Number.isFinite(streamIdleTimeoutMs) && streamIdleTimeoutMs > 0
+            ? Math.min(
+                activeTools.timeoutMs,
+                Math.max(1_000, streamIdleTimeoutMs - 1_000),
+              )
+            : activeTools.timeoutMs
+          : undefined;
+
+        const toolRequestOptions:
+          | Pick<
+              ModelCallRequest,
+              | "tools"
+              | "stopWhen"
+              | "allowFinalResponse"
+              | "toolTimeoutMs"
+              | "toolConcurrency"
+              | "doomLoop"
+            >
+          | undefined =
+          activeTools !== undefined && effectiveToolTimeoutMs !== undefined
+            ? {
+                tools: activeTools.tools,
+                stopWhen: stepCountIs(activeTools.maxSteps),
+                allowFinalResponse: true,
+                toolTimeoutMs: effectiveToolTimeoutMs,
+                toolConcurrency: DEFAULT_TOOL_CONCURRENCY,
+                doomLoop: true,
+              }
             : undefined;
 
-        const buildCallRequest = (): Omit<ModelCallRequest, "signal"> => {
-          const combinedInput =
-            appliedSteerMessages.length > 0
-              ? [...input, ...appliedSteerMessages]
-              : input;
-          const effectiveInput = opts.allowImages
-            ? combinedInput
-            : stripImageParts(combinedInput);
-          return {
-            ...baseRequest,
-            instructions: effectiveInstructions,
-            input: effectiveInput,
-            ...(opts.includeReasoning && modelReasoning
-              ? { reasoning: modelReasoning }
-              : {}),
-            ...(opts.includeTools && toolRequestOptions && toolsForAttempt
-              ? { ...toolRequestOptions, tools: toolsForAttempt }
-              : {}),
+        const input: AgentInputMessage[] = request.messages.map((message) => ({
+          type: "message",
+          role: message.role,
+          content: toInputContent(message.content),
+        }));
+        const hasImages = hasImageParts(input);
+        const appliedSteerMessages: AgentInputMessage[] = [];
+
+        const baseRequest: Omit<
+          ModelCallRequest,
+          | "instructions"
+          | "input"
+          | "reasoning"
+          | "tools"
+          | "stopWhen"
+          | "allowFinalResponse"
+          | "toolTimeoutMs"
+          | "toolConcurrency"
+          | "doomLoop"
+          | "signal"
+        > = {
+          model,
+          sessionId: request.sessionId,
+          promptCacheKey: request.cacheKey,
+          cacheControl: { type: "ephemeral" },
+          ...(modelProvider ? { provider: modelProvider } : {}),
+          ...(modelServiceTier ? { serviceTier: modelServiceTier } : {}),
+        };
+
+        const executeReply = async (opts: {
+          includeReasoning: boolean;
+          includeTools: boolean;
+          allowImages: boolean;
+        }): Promise<string> => {
+          const effectiveInstructions = opts.includeTools
+            ? instructionsWithTools
+            : instructionsWithoutTools;
+          const toolsForAttempt =
+            opts.includeTools && activeTools !== undefined
+              ? request.consumeSteeringMessages
+                ? wrapToolsWithSteering(activeTools.tools, async () => {
+                    const steered = await request.consumeSteeringMessages!();
+                    if (steered.length === 0) {
+                      return [];
+                    }
+                    const rawSteered: AgentInputMessage[] = steered.map(
+                      (message) => ({
+                        type: "message",
+                        role: message.role,
+                        content: toInputContent(message.content),
+                      }),
+                    );
+                    appliedSteerMessages.push(...rawSteered);
+                    return opts.allowImages
+                      ? rawSteered
+                      : stripImageParts(rawSteered);
+                  })
+                : activeTools.tools
+              : undefined;
+
+          const buildCallRequest = (): Omit<ModelCallRequest, "signal"> => {
+            const combinedInput =
+              appliedSteerMessages.length > 0
+                ? [...input, ...appliedSteerMessages]
+                : input;
+            const effectiveInput = opts.allowImages
+              ? combinedInput
+              : stripImageParts(combinedInput);
+            return {
+              ...baseRequest,
+              instructions: effectiveInstructions,
+              input: effectiveInput,
+              ...(opts.includeReasoning && modelReasoning
+                ? { reasoning: modelReasoning }
+                : {}),
+              ...(opts.includeTools && toolRequestOptions && toolsForAttempt
+                ? { ...toolRequestOptions, tools: toolsForAttempt }
+                : {}),
+            };
           };
+
+          try {
+            return await consumeModelResponseWithRateLimitRetry(
+              client,
+              buildCallRequest,
+              streamIdleTimeoutMs,
+              rateLimitRetryOptions,
+              canRetry,
+              consumeTelemetry,
+            );
+          } catch (error) {
+            if (sideEffectExecuted) {
+              throw error;
+            }
+            const statusCode = getStatusCode(error);
+            if (statusCode === undefined) {
+              throw error;
+            }
+            const hasAnyImages =
+              hasImages || hasImageParts(appliedSteerMessages);
+            if (
+              opts.allowImages &&
+              hasAnyImages &&
+              VISION_REJECTION_STATUS_CODES.has(statusCode)
+            ) {
+              console.warn(
+                `Model rejected image payload (status ${statusCode}); retrying without images.`,
+              );
+              return await executeReply({
+                ...opts,
+                allowImages: false,
+              });
+            }
+            if (
+              opts.includeReasoning &&
+              modelReasoning !== undefined &&
+              REASONING_REJECTION_STATUS_CODES.has(statusCode)
+            ) {
+              console.warn(
+                `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
+              );
+              return await executeReply({
+                ...opts,
+                includeReasoning: false,
+              });
+            }
+            if (
+              opts.includeTools &&
+              hasTools &&
+              TOOLS_REJECTION_STATUS_CODES.has(statusCode)
+            ) {
+              console.warn(
+                `Model rejected tool configuration (status ${statusCode}); retrying without tools.`,
+              );
+              return await executeReply({
+                ...opts,
+                includeTools: false,
+              });
+            }
+            throw error;
+          }
         };
 
         try {
-          return await consumeModelResponseWithRateLimitRetry(
-            client,
-            buildCallRequest,
-            streamIdleTimeoutMs,
-            rateLimitRetryOptions,
-            canRetry,
-          );
+          return await executeReply({
+            includeReasoning: modelReasoning !== undefined,
+            includeTools: hasTools,
+            allowImages: true,
+          });
         } catch (error) {
-          if (sideEffectExecuted) {
-            throw error;
-          }
-          const statusCode = getStatusCode(error);
-          if (statusCode === undefined) {
-            throw error;
-          }
-          const hasAnyImages = hasImages || hasImageParts(appliedSteerMessages);
-          if (
-            opts.allowImages &&
-            hasAnyImages &&
-            VISION_REJECTION_STATUS_CODES.has(statusCode)
-          ) {
-            console.warn(
-              `Model rejected image payload (status ${statusCode}); retrying without images.`,
-            );
-            return await executeReply({
-              ...opts,
-              allowImages: false,
-            });
-          }
-          if (
-            opts.includeReasoning &&
-            modelReasoning !== undefined &&
-            REASONING_REJECTION_STATUS_CODES.has(statusCode)
-          ) {
-            console.warn(
-              `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
-            );
-            return await executeReply({
-              ...opts,
-              includeReasoning: false,
-            });
-          }
-          if (
-            opts.includeTools &&
-            hasTools &&
-            TOOLS_REJECTION_STATUS_CODES.has(statusCode)
-          ) {
-            console.warn(
-              `Model rejected tool configuration (status ${statusCode}); retrying without tools.`,
-            );
-            return await executeReply({
-              ...opts,
-              includeTools: false,
-            });
-          }
+          failedStage = "llm";
           throw error;
         }
-      };
-
-      return await executeReply({
-        includeReasoning: modelReasoning !== undefined,
-        includeTools: hasTools,
-        allowImages: true,
-      });
+      } finally {
+        try {
+          await emitTelemetry();
+        } catch {
+          // Never mask the reply result or original error with telemetry errors.
+        }
+      }
     },
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {

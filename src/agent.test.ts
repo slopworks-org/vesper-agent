@@ -3466,4 +3466,327 @@ describe("createAgent tool integration", () => {
       warnSpy.mockRestore();
     }
   });
+
+  test("emits per-stage telemetry including toolSteps, TTFT, and OpenRouter usage metadata", async () => {
+    const client: ModelClient = {
+      callModel() {
+        return {
+          async *getFullResponsesStream() {
+            yield { type: "turn.start", turnNumber: 0 };
+            yield {
+              type: "tool.result",
+              toolCallId: "call_1",
+              source: "client",
+              result: { ok: true },
+            };
+            yield {
+              type: "tool.result",
+              toolCallId: "call_2",
+              source: "mcp",
+              result: { ok: true },
+            };
+            yield { type: "turn.start", turnNumber: 1 };
+            yield { type: "response.output_text.delta", delta: "Done " };
+            yield { type: "response.output_text.delta", delta: "now." };
+          },
+          async getText() {
+            return "Done now.";
+          },
+          async getUsage() {
+            return {
+              inputTokens: 420,
+              cachedTokens: 300,
+              reasoningTokens: 45,
+              outputTokens: 60,
+              cost: 0.0031,
+            };
+          },
+          async getResponse() {
+            return {
+              model: "deepseek/deepseek-v4.1-flash",
+              serviceTier: "priority",
+              openrouterMetadata: {
+                endpoints: {
+                  available: [
+                    { model: "m", provider: "Fireworks", selected: true },
+                  ],
+                },
+              },
+            };
+          },
+        };
+      },
+    };
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply() {
+        return {
+          tools: [],
+          maxSteps: 4,
+          timeoutMs: 10_000,
+          builtinCount: 0,
+          mcpToolCount: 1,
+          mcpLazyDiscoveryTriggered: true,
+          mcpLazyDiscoveryCount: 1,
+          mcpLazyDiscoveryMs: 12,
+          capabilities: {
+            webSearch: false,
+            urlFetch: false,
+            reminders: false,
+            mcp: true,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    const agent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL, toolRegistry },
+      client,
+    );
+
+    let captured:
+      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    const answer = await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      messages: [{ role: "user", content: "Alice: run tools" }],
+      toolContext: {
+        threadKey: "-1001",
+        chatId: -1001,
+        topicId: null,
+        messageId: 1,
+        senderId: 10,
+        senderName: "Alice",
+        isOwner: false,
+      },
+      onTelemetry: (telemetry) => {
+        captured = telemetry;
+      },
+    });
+
+    expect(answer).toBe("Done now.");
+    expect(captured).toBeDefined();
+    expect(captured!.toolResolveMs).toBeGreaterThanOrEqual(0);
+    expect(captured!.mcpToolCount).toBe(1);
+    expect(captured!.mcpLazyDiscoveryTriggered).toBe(true);
+    expect(captured!.mcpLazyDiscoveryMs).toBe(12);
+    expect(captured!.llmTtftMs).toBeGreaterThanOrEqual(0);
+    expect(captured!.llmTotalMs).toBeGreaterThanOrEqual(captured!.llmTtftMs!);
+    expect(captured!.toolSteps).toBe(2);
+    expect(captured!.usage).toEqual({
+      model: "deepseek/deepseek-v4.1-flash",
+      inputTokens: 420,
+      cachedTokens: 300,
+      reasoningTokens: 45,
+      outputTokens: 60,
+      cost: 0.0031,
+      serviceTier: "priority",
+      provider: "Fireworks",
+    });
+  });
+
+  test("emits partial telemetry when model call throws", async () => {
+    const client: ModelClient = {
+      callModel() {
+        return {
+          async *getFullResponsesStream() {
+            yield { type: "turn.start", turnNumber: 0 };
+            throw new Error("boom");
+          },
+        };
+      },
+    };
+    const agent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL },
+      client,
+    );
+
+    let captured:
+      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    await expect(
+      agent.reply({
+        sessionId: "tg:-1001",
+        cacheKey: "tg:-1001:e1",
+        messages: [{ role: "user", content: "hi" }],
+        onTelemetry: (telemetry) => {
+          captured = telemetry;
+        },
+      }),
+    ).rejects.toThrow("boom");
+
+    expect(captured).toBeDefined();
+    expect(captured!.failedStage).toBe("llm");
+    expect(captured!.llmTtftMs).toBeUndefined();
+    expect(captured!.llmTotalMs).toBeGreaterThanOrEqual(0);
+    expect(captured!.usage.model).toBe(DEFAULT_MODEL);
+  });
+
+  test("preserves this-binding on class-instance ModelResult getUsage/getResponse methods", async () => {
+    class FakeModelResult {
+      private readonly usageData = {
+        inputTokens: 120,
+        cachedTokens: 80,
+        reasoningTokens: 10,
+        outputTokens: 30,
+        cost: 0.0012,
+      };
+      private readonly responseData = {
+        model: "anthropic/claude-sonnet-4.5",
+        serviceTier: "priority",
+        openrouterMetadata: {
+          endpoints: {
+            available: [{ model: "m", provider: "Anthropic", selected: true }],
+          },
+        },
+      };
+
+      async getText(): Promise<string> {
+        return "Bound result";
+      }
+
+      async getUsage() {
+        return this.usageData;
+      }
+
+      async getResponse() {
+        return this.responseData;
+      }
+    }
+
+    const client: ModelClient = {
+      callModel() {
+        return new FakeModelResult();
+      },
+    };
+    const agent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL },
+      client,
+    );
+
+    let captured:
+      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    const answer = await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      messages: [{ role: "user", content: "hi" }],
+      onTelemetry: (telemetry) => {
+        captured = telemetry;
+      },
+    });
+
+    expect(answer).toBe("Bound result");
+    expect(captured?.usage).toEqual({
+      model: "anthropic/claude-sonnet-4.5",
+      inputTokens: 120,
+      cachedTokens: 80,
+      reasoningTokens: 10,
+      outputTokens: 30,
+      cost: 0.0012,
+      serviceTier: "priority",
+      provider: "Anthropic",
+    });
+  });
+
+  test("skips getUsage/getResponse on stream idle timeout so stalled runs reject promptly", async () => {
+    let usageCalled = false;
+    let responseCalled = false;
+    const client: ModelClient = {
+      callModel() {
+        return {
+          getFullResponsesStream() {
+            return {
+              [Symbol.asyncIterator]() {
+                return {
+                  next: () => new Promise<IteratorResult<unknown>>(() => {}),
+                };
+              },
+            };
+          },
+          async getUsage() {
+            usageCalled = true;
+            return new Promise<never>(() => {});
+          },
+          async getResponse() {
+            responseCalled = true;
+            return new Promise<never>(() => {});
+          },
+        };
+      },
+    };
+    const agent = createAgent(
+      {
+        apiKey: "test-key",
+        model: DEFAULT_MODEL,
+        streamIdleTimeoutMs: 25,
+      },
+      client,
+    );
+
+    let captured:
+      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    await expect(
+      agent.reply({
+        sessionId: "tg:-1001",
+        cacheKey: "tg:-1001:e1",
+        messages: [{ role: "user", content: "hi" }],
+        onTelemetry: (telemetry) => {
+          captured = telemetry;
+        },
+      }),
+    ).rejects.toThrow("stalled");
+
+    expect(usageCalled).toBe(false);
+    expect(responseCalled).toBe(false);
+    expect(captured?.failedStage).toBe("llm");
+    expect(captured?.usage.model).toBe(DEFAULT_MODEL);
+  });
+
+  test("reports failedStage tool_resolve when toolRegistry.resolveForReply throws", async () => {
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply() {
+        throw new Error("registry boom");
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+    const client: ModelClient = {
+      callModel() {
+        throw new Error("should not call model");
+      },
+    };
+    const agent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL, toolRegistry },
+      client,
+    );
+
+    let captured:
+      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    await expect(
+      agent.reply({
+        sessionId: "tg:-1001",
+        cacheKey: "tg:-1001:e1",
+        messages: [{ role: "user", content: "hi" }],
+        toolContext: {
+          threadKey: "-1001",
+          chatId: -1001,
+          topicId: null,
+          messageId: 1,
+          senderId: 10,
+          senderName: "Alice",
+          isOwner: false,
+        },
+        onTelemetry: (telemetry) => {
+          captured = telemetry;
+        },
+      }),
+    ).rejects.toThrow("registry boom");
+
+    expect(captured?.failedStage).toBe("tool_resolve");
+    expect(captured?.toolResolveMs).toBeGreaterThanOrEqual(0);
+    expect(captured?.llmTotalMs).toBe(0);
+  });
 });

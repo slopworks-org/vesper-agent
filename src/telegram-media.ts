@@ -14,6 +14,7 @@ import type {
   AgentMessage,
 } from "./agent.ts";
 import { sanitizePromptLabel } from "./prompt-sanitize.ts";
+import type { MediaResolutionStats } from "./reply-telemetry.ts";
 import type {
   AppendChatAttachmentInput,
   ImageAttachmentKind,
@@ -145,17 +146,21 @@ export interface TelegramImageDownloaderOptions {
   maxConcurrentDownloads?: number | undefined;
 }
 
+type ImageDownloadCacheStatus = "hit" | "miss" | "negative_hit" | "inflight";
+
 type ImageDownloadResult =
   | {
       ok: true;
       dataUrl: string;
       mimeType: string;
       byteLength: number;
+      cacheStatus?: ImageDownloadCacheStatus | undefined;
     }
   | {
       ok: false;
       reason: string;
       kind?: ImageDownloadErrorKind | undefined;
+      cacheStatus?: ImageDownloadCacheStatus | undefined;
     };
 
 export type ImageDownloader = (
@@ -177,6 +182,7 @@ export interface ResolvePromptMessagesOptions {
   prefixScopeKey?: string | undefined;
   isIncrementalTail?: boolean | undefined;
   onPrefixCommit?: ((commit: () => void) => void) | undefined;
+  onStats?: ((stats: MediaResolutionStats) => void) | undefined;
 }
 
 interface CachedImageEntry {
@@ -821,7 +827,12 @@ export function createTelegramImageDownloader(
     }
     negativeCache.delete(fileUniqueId);
     negativeCache.set(fileUniqueId, existing);
-    return { ok: false, reason: existing.reason, kind: existing.kind };
+    return {
+      ok: false,
+      reason: existing.reason,
+      kind: existing.kind,
+      cacheStatus: "negative_hit",
+    };
   };
 
   const putNegativeCached = (
@@ -848,7 +859,12 @@ export function createTelegramImageDownloader(
         });
       }
     }
-    return { ok: false, reason: entry.reason, kind: entry.kind };
+    return {
+      ok: false,
+      reason: entry.reason,
+      kind: entry.kind,
+      cacheStatus: "miss",
+    };
   };
 
   const getObservedMaxForTooLarge = (
@@ -1034,6 +1050,7 @@ export function createTelegramImageDownloader(
       dataUrl: entry.dataUrl,
       mimeType: entry.mimeType,
       byteLength: entry.byteLength,
+      cacheStatus: "miss",
     };
   };
 
@@ -1042,13 +1059,19 @@ export function createTelegramImageDownloader(
     const cached = getCached(attachment.fileUniqueId);
     if (cached) {
       if (cached.byteLength > maxImageBytes) {
-        return { ok: false, reason: "file too large", kind: "too_large" };
+        return {
+          ok: false,
+          reason: "file too large",
+          kind: "too_large",
+          cacheStatus: "hit",
+        };
       }
       return {
         ok: true,
         dataUrl: cached.dataUrl,
         mimeType: cached.mimeType,
         byteLength: cached.byteLength,
+        cacheStatus: "hit",
       };
     }
 
@@ -1076,9 +1099,14 @@ export function createTelegramImageDownloader(
     if (pending) {
       const res = await pending;
       if (res.ok && res.byteLength > getEffectiveMaxImageBytes()) {
-        return { ok: false, reason: "file too large", kind: "too_large" };
+        return {
+          ok: false,
+          reason: "file too large",
+          kind: "too_large",
+          cacheStatus: "inflight",
+        };
       }
-      return res;
+      return { ...res, cacheStatus: "inflight" };
     }
 
     const promise = semaphore
@@ -1245,6 +1273,28 @@ export async function resolvePromptMessagesForAgent(
   options: ResolvePromptMessagesOptions,
 ): Promise<AgentMessage[]> {
   if (options.imagesEnabled === false) {
+    if (options.onStats) {
+      let omittedCount = 0;
+      for (const message of messages) {
+        if (!message.parts) {
+          continue;
+        }
+        for (const part of message.parts) {
+          if (part.type === "image") {
+            omittedCount += 1;
+          }
+        }
+      }
+      options.onStats({
+        activeImageCount: 0,
+        cacheHits: 0,
+        cacheMisses: 0,
+        negativeCacheHits: 0,
+        failedCount: 0,
+        omittedCount,
+        serializedImageBytes: 0,
+      });
+    }
     return messages.map((message) => ({
       role: message.role,
       content: message.content,
@@ -1363,11 +1413,45 @@ export async function resolvePromptMessagesForAgent(
     if (pruned) {
       commitScope();
     }
+    options.onStats?.({
+      activeImageCount: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      negativeCacheHits: 0,
+      failedCount: 0,
+      omittedCount: 0,
+      serializedImageBytes: 0,
+    });
     return messages.map((message) => ({
       role: message.role,
       content: message.content,
     }));
   }
+
+  let cacheHits = 0;
+  let cacheMisses = 0;
+  let negativeCacheHits = 0;
+  let failedCount = 0;
+
+  const recordDownloadResult = (result: ImageDownloadResult): void => {
+    if (result.ok) {
+      if (result.cacheStatus === "hit" || result.cacheStatus === "inflight") {
+        cacheHits += 1;
+      } else {
+        cacheMisses += 1;
+      }
+      return;
+    }
+    failedCount += 1;
+    if (result.cacheStatus === "negative_hit") {
+      negativeCacheHits += 1;
+    } else if (
+      result.cacheStatus === "miss" ||
+      result.cacheStatus === undefined
+    ) {
+      cacheMisses += 1;
+    }
+  };
 
   const downloadCache = new Map<string, Promise<ImageDownloadResult>>();
   const getDownload = (attachment: StoredAttachment) => {
@@ -1375,7 +1459,10 @@ export async function resolvePromptMessagesForAgent(
     if (existing) {
       return existing;
     }
-    const promise = options.downloader(attachment);
+    const promise = options.downloader(attachment).then((result) => {
+      recordDownloadResult(result);
+      return result;
+    });
     downloadCache.set(attachment.fileUniqueId, promise);
     return promise;
   };
@@ -1748,7 +1835,7 @@ export async function resolvePromptMessagesForAgent(
   commitScope();
 
   // Phase 4: Assemble final AgentMessage[].
-  return messages.map((message, msgIndex) => {
+  const assembled = messages.map((message, msgIndex) => {
     const tailEntries = tailReattachments.get(msgIndex);
     const hasBaseParts =
       message.parts !== undefined && message.parts.length > 0;
@@ -1822,6 +1909,39 @@ export async function resolvePromptMessagesForAgent(
       content: parts,
     };
   });
+
+  if (options.onStats) {
+    let activeImageCount = 0;
+    let serializedImageBytes = 0;
+    for (const message of assembled) {
+      if (!Array.isArray(message.content)) {
+        continue;
+      }
+      for (const part of message.content) {
+        if (part.type === "image") {
+          activeImageCount += 1;
+          serializedImageBytes += Buffer.byteLength(part.imageUrl, "utf8");
+        }
+      }
+    }
+    let omittedCount = 0;
+    for (const outcome of resolvedOutcomes.values()) {
+      if (!outcome.included && outcome.placeholder === "[image omitted]") {
+        omittedCount += 1;
+      }
+    }
+    options.onStats({
+      activeImageCount,
+      cacheHits,
+      cacheMisses,
+      negativeCacheHits,
+      failedCount,
+      omittedCount,
+      serializedImageBytes,
+    });
+  }
+
+  return assembled;
 }
 
 function appendMergedTextPart(parts: AgentContentPart[], text: string): void {

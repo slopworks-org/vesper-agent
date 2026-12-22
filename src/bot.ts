@@ -41,6 +41,17 @@ import {
 } from "./prompt-sanitize.ts";
 import type { StoredReminder } from "./reminder-store.ts";
 import {
+  type CompactionOutcome,
+  createReplyTelemetryCollector,
+  formatReplyLogFields,
+  type MediaResolutionStats,
+  type ReplyFailedStage,
+  type ReplyMetricsSink,
+  type ReplyOutcome,
+  sanitizeReplyErrorMessage,
+  type VoiceResolutionStats,
+} from "./reply-telemetry.ts";
+import {
   type AudioDownloader,
   createTelegramAudioDownloader,
   DEFAULT_AUDIO_DOWNLOAD_CONCURRENCY,
@@ -130,6 +141,7 @@ export interface CreateBotOptions {
   karmaStore?: KarmaStore | undefined;
   karmaEvaluator?: KarmaEvaluator | undefined;
   karmaNowMs?: (() => number) | undefined;
+  replyMetrics?: ReplyMetricsSink | undefined;
 }
 
 export type VesperBot = Bot & {
@@ -506,6 +518,7 @@ interface BotRuntime {
   voiceTranscriptCache: VoiceTranscriptLruCache;
   imagePrefixCache: ImagePromptPrefixCache;
   isStandardTelegramApi: boolean;
+  botToken: string;
   options: CreateBotOptions;
   withThreadLock: ThreadLockRunner;
   trackTask: (promise: Promise<void>) => Promise<void>;
@@ -1344,8 +1357,23 @@ async function resolveVoicesForTrigger(
     deferredVoiceReplies?: readonly PendingDeferredVoiceReply[] | undefined;
     resolvedDeferredVoices?: ReadonlyMap<number, StoredVoice> | undefined;
     includePassiveLookback?: boolean | undefined;
+    now?: (() => number) | undefined;
   },
-): Promise<void> {
+): Promise<VoiceResolutionStats> {
+  const nowFn = params.now ?? (() => performance.now());
+  const startedAt = nowFn();
+  let candidateCount = 0;
+  let transcribedCount = 0;
+  let cacheHitCount = 0;
+  let failedCount = 0;
+  const makeStats = (): VoiceResolutionStats => ({
+    durationMs: Math.max(0, nowFn() - startedAt),
+    candidateCount,
+    transcribedCount,
+    cacheHitCount,
+    failedCount,
+  });
+
   const {
     threadKey,
     triggerEventSeq,
@@ -1373,7 +1401,7 @@ async function resolveVoicesForTrigger(
   const audioSettings = getEffectiveAudioSettings(runtime.options);
   const transcriber = runtime.audioTranscriber;
   if (!audioSettings.audioEnabled || !transcriber) {
-    return;
+    return makeStats();
   }
 
   const prioritized: StoredVoice[] = [];
@@ -1467,8 +1495,9 @@ async function resolveVoicesForTrigger(
     }
   }
 
+  candidateCount = prioritized.length;
   if (prioritized.length === 0) {
-    return;
+    return makeStats();
   }
 
   const effectiveMaxBytes = runtime.isStandardTelegramApi
@@ -1515,6 +1544,7 @@ async function resolveVoicesForTrigger(
       voice.fileUniqueId,
     );
     if (cached !== null) {
+      cacheHitCount += 1;
       runtime.store.updateVoiceTranscription(voice.id, {
         transcriptStatus: "done",
         transcriptText: cached,
@@ -1550,7 +1580,7 @@ async function resolveVoicesForTrigger(
   }
 
   if (jobs.length === 0) {
-    return;
+    return makeStats();
   }
 
   const semaphore = createSemaphore(DEFAULT_AUDIO_DOWNLOAD_CONCURRENCY);
@@ -1559,6 +1589,9 @@ async function resolveVoicesForTrigger(
       semaphore.run(async () => {
         const download = await runtime.audioDownloader(job.primary);
         if (!download.ok) {
+          if (download.kind !== "too_large") {
+            failedCount += job.voices.length;
+          }
           const status =
             download.kind === "too_large"
               ? "skipped"
@@ -1599,6 +1632,7 @@ async function resolveVoicesForTrigger(
               });
             }
           } else {
+            transcribedCount += job.voices.length;
             runtime.voiceTranscriptCache.set(
               threadKey,
               epoch,
@@ -1615,6 +1649,7 @@ async function resolveVoicesForTrigger(
             }
           }
         } catch (error) {
+          failedCount += job.voices.length;
           const kind =
             error instanceof AudioTranscriptionError ? error.kind : "transient";
           const safeError =
@@ -1646,6 +1681,8 @@ async function resolveVoicesForTrigger(
       }),
     ),
   );
+
+  return makeStats();
 }
 
 const MAX_PRE_LLM_DRAIN_ROUNDS = 16;
@@ -2556,6 +2593,7 @@ async function runThreadTurn(
     | "voiceTranscriptCache"
     | "imagePrefixCache"
     | "isStandardTelegramApi"
+    | "botToken"
     | "options"
     | "trackTask"
     | "backgroundCompaction"
@@ -2644,6 +2682,20 @@ async function runThreadTurn(
     return;
   }
 
+  const collector = createReplyTelemetryCollector({ threadKey });
+  let currentStage: ReplyFailedStage = "unknown";
+  let turnOutcome: ReplyOutcome = "ok";
+  let turnFailure: { stage: ReplyFailedStage; error: unknown } | undefined;
+
+  const measureTelegramSend = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const sendStart = collector.now();
+    try {
+      return await fn();
+    } finally {
+      collector.addTelegramSendMs(collector.now() - sendStart);
+    }
+  };
+
   type ChatActionAbortSignal = Parameters<Context["replyWithChatAction"]>[2];
 
   let answer: string | undefined;
@@ -2713,16 +2765,27 @@ async function runThreadTurn(
             resolvedDeferredVoices,
           );
 
+          currentStage = "voice";
+          const voiceStart = collector.now();
           try {
-            await resolveVoicesForTrigger(runtime, {
+            const voiceStats = await resolveVoicesForTrigger(runtime, {
               threadKey,
               triggerEventSeqs: pendingPrep.triggerEventSeqs,
               triggerReplyToMessageIds: pendingPrep.replyToMessageIds,
               triggerCreatedAtMs: pendingPrep.createdAtMs || Date.now(),
               deferredVoiceReplies: pendingPrep.deferredVoiceReplies,
               resolvedDeferredVoices,
+              now: () => collector.now(),
             });
+            collector.recordVoice(voiceStats);
           } catch (error) {
+            collector.recordVoice({
+              durationMs: Math.max(0, collector.now() - voiceStart),
+              candidateCount: 0,
+              transcribedCount: 0,
+              cacheHitCount: 0,
+              failedCount: 0,
+            });
             if (runtime.options.logger) {
               runtime.options.logger.warn("voice_resolution_failed", {
                 threadKey,
@@ -2747,18 +2810,31 @@ async function runThreadTurn(
 
           // Hard-overflow safety net (100% threshold): returns immediately when
           // background compaction has kept the thread below the hard limit.
+          currentStage = "compaction";
+          const compactionStart = collector.now();
           try {
             const compactionResult = await compactThreadIfNeeded(
               runtime.store,
               runtime.agent,
               threadKey,
             );
+            const outcome: CompactionOutcome = compactionResult.reason;
+            collector.recordCompaction({
+              durationMs: Math.max(0, collector.now() - compactionStart),
+              ran: outcome !== "within-budget",
+              outcome,
+            });
             if (compactionResult.reason === "compacted") {
               runtime.backgroundCompaction.recordSuccess(threadKey);
             } else if (compactionResult.reason === "empty-summary") {
               runtime.backgroundCompaction.recordFailure(threadKey);
             }
           } catch (error) {
+            collector.recordCompaction({
+              durationMs: Math.max(0, collector.now() - compactionStart),
+              ran: true,
+              outcome: "failed",
+            });
             runtime.backgroundCompaction.recordFailure(threadKey);
             if (runtime.options.logger) {
               runtime.options.logger.warn("compaction_failed", {
@@ -2793,31 +2869,53 @@ async function runThreadTurn(
           reattachedDeferredReplies,
         );
 
+        currentStage = "media";
         const mediaSettings = getEffectiveMediaSettings(runtime.options);
         const snapshot = runtime.store.getPromptSnapshot(threadKey);
         snapshotEpoch = snapshot.epoch;
         pendingPrefixCommit = undefined;
-        const resolvedMessages = await resolvePromptMessagesForAgent(
-          snapshot.messages,
-          {
-            downloader: runtime.downloader,
-            pinnedTelegramMessageIds:
-              allPinnedReplyToMessageIds.size > 0
-                ? allPinnedReplyToMessageIds
-                : undefined,
-            pinnedEventSeqs: allPinnedEventSeqs,
-            maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
-            maxTotalImageBytesPerRequest:
-              mediaSettings.maxTotalImageBytesPerRequest,
-            imagesEnabled: mediaSettings.imagesEnabled,
-            imageDetail: mediaSettings.imageDetail,
-            prefixCache: runtime.imagePrefixCache,
-            prefixScopeKey: `${threadKey}:${snapshot.epoch}`,
-            onPrefixCommit: (commit) => {
-              pendingPrefixCommit = commit;
+        let mediaStats: MediaResolutionStats | undefined;
+        const mediaStart = collector.now();
+        let resolvedMessages: AgentMessage[];
+        try {
+          resolvedMessages = await resolvePromptMessagesForAgent(
+            snapshot.messages,
+            {
+              downloader: runtime.downloader,
+              pinnedTelegramMessageIds:
+                allPinnedReplyToMessageIds.size > 0
+                  ? allPinnedReplyToMessageIds
+                  : undefined,
+              pinnedEventSeqs: allPinnedEventSeqs,
+              maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+              maxTotalImageBytesPerRequest:
+                mediaSettings.maxTotalImageBytesPerRequest,
+              imagesEnabled: mediaSettings.imagesEnabled,
+              imageDetail: mediaSettings.imageDetail,
+              prefixCache: runtime.imagePrefixCache,
+              prefixScopeKey: `${threadKey}:${snapshot.epoch}`,
+              onPrefixCommit: (commit) => {
+                pendingPrefixCommit = commit;
+              },
+              onStats: (stats) => {
+                mediaStats = stats;
+              },
             },
-          },
-        );
+          );
+        } finally {
+          collector.recordMedia(
+            Math.max(0, collector.now() - mediaStart),
+            mediaStats ?? {
+              activeImageCount: 0,
+              cacheHits: 0,
+              cacheMisses: 0,
+              negativeCacheHits: 0,
+              failedCount: 0,
+              omittedCount: 0,
+              serializedImageBytes: 0,
+            },
+          );
+        }
         messages = applyKarmaToneGuidance(resolvedMessages, activeKarmaTone);
 
         if (round < MAX_PRE_LLM_DRAIN_ROUNDS) {
@@ -2898,17 +2996,30 @@ async function runThreadTurn(
                 }
               }
 
+              const steeredVoiceStart = collector.now();
               try {
-                await resolveVoicesForTrigger(runtime, {
-                  threadKey,
-                  triggerEventSeqs: steeredPrep.triggerEventSeqs,
-                  triggerReplyToMessageIds: steeredPrep.replyToMessageIds,
-                  triggerCreatedAtMs: steeredPrep.createdAtMs || Date.now(),
-                  deferredVoiceReplies: steeredPrep.deferredVoiceReplies,
-                  resolvedDeferredVoices: steeredResolvedDeferredVoices,
-                  includePassiveLookback: false,
-                });
+                const steeredVoiceStats = await resolveVoicesForTrigger(
+                  runtime,
+                  {
+                    threadKey,
+                    triggerEventSeqs: steeredPrep.triggerEventSeqs,
+                    triggerReplyToMessageIds: steeredPrep.replyToMessageIds,
+                    triggerCreatedAtMs: steeredPrep.createdAtMs || Date.now(),
+                    deferredVoiceReplies: steeredPrep.deferredVoiceReplies,
+                    resolvedDeferredVoices: steeredResolvedDeferredVoices,
+                    includePassiveLookback: false,
+                    now: () => collector.now(),
+                  },
+                );
+                collector.recordVoice(steeredVoiceStats);
               } catch (error) {
+                collector.recordVoice({
+                  durationMs: Math.max(0, collector.now() - steeredVoiceStart),
+                  candidateCount: 0,
+                  transcribedCount: 0,
+                  cacheHitCount: 0,
+                  failedCount: 0,
+                });
                 if (runtime.options.logger) {
                   runtime.options.logger.warn("voice_resolution_failed", {
                     threadKey,
@@ -2974,6 +3085,8 @@ async function runThreadTurn(
 
               const mediaSettings = getEffectiveMediaSettings(runtime.options);
               let steeredMessages: AgentMessage[];
+              let steeredMediaStats: MediaResolutionStats | undefined;
+              const steeredMediaStart = collector.now();
               try {
                 steeredMessages = await resolvePromptMessagesForAgent(
                   [promptMessage],
@@ -2996,6 +3109,9 @@ async function runThreadTurn(
                       commit();
                       prefixCommitted = true;
                     },
+                    onStats: (stats) => {
+                      steeredMediaStats = stats;
+                    },
                   },
                 );
               } catch (error) {
@@ -3013,6 +3129,20 @@ async function runThreadTurn(
                 steeredMessages = [
                   { role: "user", content: promptMessage.content },
                 ];
+              } finally {
+                collector.recordMedia(
+                  Math.max(0, collector.now() - steeredMediaStart),
+                  steeredMediaStats ?? {
+                    activeImageCount: 0,
+                    cacheHits: 0,
+                    cacheMisses: 0,
+                    negativeCacheHits: 0,
+                    failedCount: 0,
+                    omittedCount: 0,
+                    serializedImageBytes: 0,
+                  },
+                  { isIncremental: true },
+                );
               }
 
               if (
@@ -3063,6 +3193,8 @@ async function runThreadTurn(
         prefixCommitted = true;
       }
 
+      currentStage = "llm";
+      let agentFailedStage: "tool_resolve" | "llm" | undefined;
       try {
         answer = await runtime.agent.reply({
           sessionId: `tg:${threadKey}`,
@@ -3071,17 +3203,18 @@ async function runThreadTurn(
           botUsername: latestCtx.me.username,
           toolContext,
           ...(consumeSteeringMessages ? { consumeSteeringMessages } : {}),
+          onTelemetry: (telemetry) => {
+            agentFailedStage = telemetry.failedStage;
+            collector.recordAgentTelemetry(telemetry);
+          },
         });
       } catch (error) {
         replyFailed = true;
-        if (runtime.options.logger) {
-          runtime.options.logger.error("agent_reply_failed", {
-            threadKey,
-            ...serializeError(error),
-          });
-        } else {
-          console.error("Failed to generate agent response:", error);
-        }
+        turnOutcome = "failed";
+        turnFailure = {
+          stage: agentFailedStage ?? "llm",
+          error,
+        };
       }
     } finally {
       typing.stop();
@@ -3094,13 +3227,19 @@ async function runThreadTurn(
       },
     };
 
+    currentStage = "telegram_send";
     if (replyFailed) {
-      await latestCtx.reply(ERROR_MESSAGE, replyOptions);
+      await measureTelegramSend(() =>
+        latestCtx!.reply(ERROR_MESSAGE, replyOptions),
+      );
       return;
     }
 
     if (!answer) {
-      await latestCtx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
+      turnOutcome = "empty";
+      await measureTelegramSend(() =>
+        latestCtx!.reply(EMPTY_RESPONSE_MESSAGE, replyOptions),
+      );
       return;
     }
 
@@ -3109,21 +3248,28 @@ async function runThreadTurn(
     if (richChunks.length === 0) {
       const plainChunks = splitPlainTextMessage(answer);
       if (plainChunks.length === 0) {
-        await latestCtx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
+        turnOutcome = "empty";
+        await measureTelegramSend(() =>
+          latestCtx!.reply(EMPTY_RESPONSE_MESSAGE, replyOptions),
+        );
         return;
       }
-      firstSentMessage = await sendPlainTextChunks(
-        latestCtx,
-        plainChunks,
-        replyOptions,
-        firstSentMessage,
+      firstSentMessage = await measureTelegramSend(() =>
+        sendPlainTextChunks(
+          latestCtx!,
+          plainChunks,
+          replyOptions,
+          firstSentMessage,
+        ),
       );
     } else {
       for (const [index, chunk] of richChunks.entries()) {
         try {
-          const sent = await latestCtx.replyWithRichMessage(
-            { markdown: chunk },
-            firstSentMessage === undefined ? replyOptions : undefined,
+          const sent = await measureTelegramSend(() =>
+            latestCtx!.replyWithRichMessage(
+              { markdown: chunk },
+              firstSentMessage === undefined ? replyOptions : undefined,
+            ),
           );
           firstSentMessage ??= sent;
         } catch (error) {
@@ -3146,13 +3292,15 @@ async function runThreadTurn(
             });
           }
           const fallbackChunks = splitPlainTextMessage(chunk);
-          firstSentMessage = await sendPlainTextChunks(
-            latestCtx,
-            fallbackChunks.length > 0
-              ? fallbackChunks
-              : splitPlainTextMessage(answer),
-            replyOptions,
-            firstSentMessage,
+          firstSentMessage = await measureTelegramSend(() =>
+            sendPlainTextChunks(
+              latestCtx!,
+              fallbackChunks.length > 0
+                ? fallbackChunks
+                : splitPlainTextMessage(answer!),
+              replyOptions,
+              firstSentMessage,
+            ),
           );
         }
       }
@@ -3170,31 +3318,71 @@ async function runThreadTurn(
       replyToMessageId: replyTargetMessageId,
     });
     assistantPersisted = true;
+
+    if (
+      runtime.options.karmaStore &&
+      activeKarmaTone &&
+      firstSentMessage !== undefined
+    ) {
+      runtime.options.karmaStore.markReplySent(
+        activeKarmaTone.senderId,
+        toKarmaPolicy(runtime.options.settingsStore?.get()),
+        {
+          warned: appliedWarnGuidance,
+          inCooldown: activeKarmaTone.inCooldown,
+          senderName: activeKarmaTone.senderName,
+        },
+        runtime.options.karmaNowMs?.(),
+      );
+    }
+
+    // Schedule non-blocking background compaction bounded to this completed reply
+    // so an in-progress subsequent turn's unanswered triggers are never evicted.
+    if (assistantEvent?.inserted && assistantEvent.seq !== null) {
+      const scheduled = runtime.backgroundCompaction.schedule(
+        threadKey,
+        assistantEvent.seq,
+      );
+      collector.recordBackgroundCompactionScheduled(scheduled);
+    }
+  } catch (error) {
+    if (turnFailure === undefined) {
+      turnOutcome = "failed";
+      turnFailure = { stage: currentStage, error };
+    }
+    throw error;
   } finally {
     rollbackPrefixIfNeeded();
-  }
-
-  if (
-    runtime.options.karmaStore &&
-    activeKarmaTone &&
-    firstSentMessage !== undefined
-  ) {
-    runtime.options.karmaStore.markReplySent(
-      activeKarmaTone.senderId,
-      toKarmaPolicy(runtime.options.settingsStore?.get()),
-      {
-        warned: appliedWarnGuidance,
-        inCooldown: activeKarmaTone.inCooldown,
-        senderName: activeKarmaTone.senderName,
-      },
-      runtime.options.karmaNowMs?.(),
-    );
-  }
-
-  // Schedule non-blocking background compaction bounded to this completed reply
-  // so an in-progress subsequent turn's unanswered triggers are never evicted.
-  if (assistantEvent?.inserted && assistantEvent.seq !== null) {
-    runtime.backgroundCompaction.schedule(threadKey, assistantEvent.seq);
+    const snapshot = collector.finalize({
+      outcome: turnOutcome,
+      ...(turnFailure !== undefined ? { failedStage: turnFailure.stage } : {}),
+    });
+    try {
+      runtime.options.replyMetrics?.record(snapshot);
+    } catch {
+      // Never let a metrics sink failure skip telemetry logging or mask the turn outcome.
+    }
+    if (turnOutcome === "failed") {
+      if (runtime.options.logger) {
+        runtime.options.logger.error(
+          "reply_failed",
+          formatReplyLogFields(snapshot, {
+            error: turnFailure?.error,
+            secrets: [runtime.botToken],
+          }),
+        );
+      } else {
+        console.error(
+          "Failed to generate agent response:",
+          sanitizeReplyErrorMessage(turnFailure?.error, [runtime.botToken]),
+        );
+      }
+    } else {
+      runtime.options.logger?.info(
+        "reply_completed",
+        formatReplyLogFields(snapshot),
+      );
+    }
   }
 }
 
@@ -3553,6 +3741,7 @@ export function createBot(
     voiceTranscriptCache,
     imagePrefixCache,
     isStandardTelegramApi: isStandardTelegramApiRoot(config?.client?.apiRoot),
+    botToken: token,
     options,
     withThreadLock,
     trackTask,

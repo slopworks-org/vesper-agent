@@ -38,6 +38,9 @@ export interface ResolvedToolSet {
   timeoutMs: number;
   builtinCount: number;
   mcpToolCount: number;
+  mcpLazyDiscoveryTriggered?: boolean | undefined;
+  mcpLazyDiscoveryCount?: number | undefined;
+  mcpLazyDiscoveryMs?: number | undefined;
   capabilities: {
     webSearch: boolean;
     urlFetch: boolean;
@@ -129,6 +132,9 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
         timeoutMs: policy.toolsTimeoutMs,
         builtinCount: 0,
         mcpToolCount: 0,
+        mcpLazyDiscoveryTriggered: false,
+        mcpLazyDiscoveryCount: 0,
+        mcpLazyDiscoveryMs: 0,
         capabilities: {
           webSearch: false,
           urlFetch: false,
@@ -190,6 +196,9 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
     }
 
     let mcpToolCount = 0;
+    let mcpLazyDiscoveryTriggered = false;
+    let mcpLazyDiscoveryCount = 0;
+    let mcpLazyDiscoveryMs = 0;
     if (mcpStore !== undefined) {
       const enabledServers = mcpStore
         .list()
@@ -199,10 +208,13 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       for (const server of enabledServers) {
         let discovered = server.cachedTools;
         if (server.lastStatus === "unknown" && discovered.length === 0) {
+          mcpLazyDiscoveryTriggered = true;
+          mcpLazyDiscoveryCount += 1;
           const discoveryTimeoutMs = Math.min(
             server.timeoutMs,
             LAZY_MCP_DISCOVERY_TIMEOUT_MS,
           );
+          const discoveryStartMs = performance.now();
           try {
             const liveTools = await discoverMcpTools(server, {
               timeoutMs: discoveryTimeoutMs,
@@ -228,6 +240,11 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
               ...serializeError(error),
             });
             continue;
+          } finally {
+            mcpLazyDiscoveryMs += Math.max(
+              0,
+              performance.now() - discoveryStartMs,
+            );
           }
         }
 
@@ -257,6 +274,9 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       timeoutMs: policy.toolsTimeoutMs,
       builtinCount,
       mcpToolCount,
+      mcpLazyDiscoveryTriggered,
+      mcpLazyDiscoveryCount,
+      mcpLazyDiscoveryMs: Math.round(mcpLazyDiscoveryMs),
       capabilities,
     };
   }

@@ -20,6 +20,7 @@ import {
   ensureGroupBotSettings,
   ERROR_MESSAGE,
 } from "./bot.ts";
+import { createReplyMetricsTracker } from "./reply-telemetry.ts";
 import type {
   KarmaEvaluationRequest,
   KarmaEvaluationResult,
@@ -327,6 +328,7 @@ describe("createBot", () => {
           cacheKey: "tg:-1001:e1",
           botUsername: "vesper_agent_bot",
           consumeSteeringMessages: expect.any(Function),
+          onTelemetry: expect.any(Function),
           messages: [
             {
               role: "user",
@@ -539,6 +541,7 @@ describe("createBot", () => {
           cacheKey: "tg:-1001:77:e1",
           botUsername: "vesper_agent_bot",
           consumeSteeringMessages: expect.any(Function),
+          onTelemetry: expect.any(Function),
           messages: [
             {
               role: "user",
@@ -10924,6 +10927,480 @@ describe("background context compaction", () => {
       expect(imageParts.length).toBeGreaterThanOrEqual(1);
     } finally {
       releaseTool.resolve();
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("emits a single sanitized reply_completed telemetry log with stage timings and usage metadata", async () => {
+    const infoLogs: Array<{ msg: string; fields?: LogFields | undefined }> = [];
+    const errorLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: (msg, fields) => infoLogs.push({ msg, fields }),
+      warn: () => {},
+      error: (msg, fields) => errorLogs.push({ msg, fields }),
+    };
+    const replyMetrics = createReplyMetricsTracker();
+    const secretTranscript = "private spoken transcript alpha";
+    const secretCaption = "top secret caption beta";
+    const photoDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          req.onTelemetry?.({
+            toolResolveMs: 4,
+            toolCount: 2,
+            mcpToolCount: 1,
+            mcpLazyDiscoveryTriggered: true,
+            mcpLazyDiscoveryCount: 1,
+            mcpLazyDiscoveryMs: 3,
+            llmTtftMs: 25,
+            llmTotalMs: 90,
+            toolSteps: 1,
+            usage: {
+              model: "deepseek/deepseek-v4.1-flash",
+              inputTokens: 500,
+              cachedTokens: 320,
+              reasoningTokens: 40,
+              outputTokens: 70,
+              cost: 0.0021,
+              serviceTier: "priority",
+              provider: "DeepInfra",
+            },
+          });
+          return "All done!";
+        },
+        async summarize() {
+          return "- Compacted summary";
+        },
+      },
+      {
+        storeOptions: { maxContextChars: 600 },
+        botOptions: {
+          logger,
+          replyMetrics,
+          downloadAudio: async () => ({
+            ok: true,
+            bytes: new Uint8Array([1, 2, 3]),
+            byteLength: 3,
+            format: "ogg",
+            mimeType: "audio/ogg",
+            fileName: "voice.ogg",
+          }),
+          audioTranscriber: {
+            async transcribe() {
+              return { text: secretTranscript };
+            },
+          },
+          downloadImage: async (att) => {
+            if (att.fileUniqueId === "uniq-img-fail") {
+              return {
+                ok: false,
+                reason: "download failed",
+                kind: "permanent",
+                cacheStatus: "negative_hit",
+              };
+            }
+            return {
+              ok: true,
+              dataUrl: photoDataUrl,
+              mimeType: "image/png",
+              byteLength: 100,
+              cacheStatus: "hit",
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Seed enough passive context so post-reply background compaction schedules.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          text: `History ${"x".repeat(520)}`,
+        }),
+      );
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 999, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "img-fail",
+              file_unique_id: "uniq-img-fail",
+              width: 100,
+              height: 100,
+              file_size: 100,
+            },
+          ],
+          caption: "passive broken photo",
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 12,
+          date: 1_700_000_002,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 999, is_bot: false, first_name: "Alice" },
+          voice: {
+            file_id: "voice-12",
+            file_unique_id: "uniq-voice-12",
+            duration: 3,
+            file_size: 128,
+            mime_type: "audio/ogg",
+          },
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 13,
+          date: 1_700_000_003,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 999, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "img-ok",
+              file_unique_id: "uniq-img-ok",
+              width: 100,
+              height: 100,
+              file_size: 100,
+            },
+          ],
+          caption: `@vesper_agent_bot ${secretCaption}`,
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+          reply_to_message: {
+            message_id: 12,
+            date: 1_700_000_002,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 999, is_bot: false, first_name: "Alice" },
+            voice: {
+              file_id: "voice-12",
+              file_unique_id: "uniq-voice-12",
+              duration: 3,
+              file_size: 128,
+              mime_type: "audio/ogg",
+            },
+          } as NonNullable<NonNullable<Update["message"]>["reply_to_message"]>,
+        },
+      });
+      await bot.stop();
+
+      expect(errorLogs).toHaveLength(0);
+      const completedLogs = infoLogs.filter((l) => l.msg === "reply_completed");
+      expect(completedLogs).toHaveLength(1);
+      const fields = completedLogs[0]!.fields!;
+      expect(fields.threadKey).toBe("-1001");
+      expect(fields.outcome).toBe("ok");
+      expect(typeof fields.voiceMs).toBe("number");
+      expect(fields.voiceCandidates).toBe(1);
+      expect(fields.voiceTranscribed).toBe(1);
+      expect(typeof fields.compactionMs).toBe("number");
+      expect(fields.compactionOutcome).toBe("compacted");
+      expect(fields.compactionRan).toBe(true);
+      expect(fields.backgroundCompactionScheduled).toBe(true);
+      expect(typeof fields.mediaResolveMs).toBe("number");
+      expect(fields.mediaActiveImages).toBe(1);
+      expect(fields.mediaCacheHits).toBe(1);
+      expect(fields.mediaNegativeCacheHits).toBe(1);
+      expect(fields.mediaFailedCount).toBe(1);
+      expect(fields.mediaPayloadBytes).toBe(
+        Buffer.byteLength(photoDataUrl, "utf8"),
+      );
+      expect(fields.toolResolveMs).toBe(4);
+      expect(fields.mcpLazyDiscoveryTriggered).toBe(true);
+      expect(fields.llmTtftMs).toBe(25);
+      expect(fields.llmTotalMs).toBe(90);
+      expect(fields.toolSteps).toBe(1);
+      expect(typeof fields.telegramSendMs).toBe("number");
+      expect(typeof fields.totalMs).toBe("number");
+      expect(fields.model).toBe("deepseek/deepseek-v4.1-flash");
+      expect(fields.inputTokens).toBe(500);
+      expect(fields.cachedTokens).toBe(320);
+      expect(fields.reasoningTokens).toBe(40);
+      expect(fields.outputTokens).toBe(70);
+      expect(fields.cost).toBe(0.0021);
+      expect(fields.serviceTier).toBe("priority");
+      expect(fields.provider).toBe("DeepInfra");
+
+      // Strict no-content / no-secret check.
+      const serialized = JSON.stringify(fields);
+      expect(serialized).not.toContain(secretTranscript);
+      expect(serialized).not.toContain(secretCaption);
+      expect(serialized).not.toContain(photoDataUrl);
+      expect(serialized).not.toContain("test-token");
+
+      const summary = replyMetrics.getSummary();
+      expect(summary.completedCount).toBe(1);
+      expect(summary.totalInputTokens).toBe(500);
+      expect(summary.totalCachedTokens).toBe(320);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("emits a single reply_failed log with partial timings and redacted secrets on failure", async () => {
+    const infoLogs: Array<{ msg: string; fields?: LogFields | undefined }> = [];
+    const errorLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: (msg, fields) => infoLogs.push({ msg, fields }),
+      warn: () => {},
+      error: (msg, fields) => errorLogs.push({ msg, fields }),
+    };
+    const replyMetrics = createReplyMetricsTracker();
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          req.onTelemetry?.({
+            toolResolveMs: 6,
+            toolCount: 1,
+            mcpToolCount: 0,
+            mcpLazyDiscoveryTriggered: false,
+            mcpLazyDiscoveryCount: 0,
+            mcpLazyDiscoveryMs: 0,
+            llmTotalMs: 55,
+            toolSteps: 0,
+            failedStage: "llm",
+            usage: { model: "deepseek/deepseek-v4.1-flash" },
+          });
+          throw new Error(
+            "Upstream error https://api.telegram.org/bot123456:SECRET_BOT_TOKEN_99/sendMessage Bearer my-bearer-xyz key=sk-or-v1-secretkey999",
+          );
+        },
+      },
+      {
+        botOptions: { logger, replyMetrics },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: "@vesper_agent_bot trigger secret phrase",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(infoLogs.filter((l) => l.msg === "reply_completed")).toHaveLength(
+        0,
+      );
+      const failedLogs = errorLogs.filter((l) => l.msg === "reply_failed");
+      expect(failedLogs).toHaveLength(1);
+      const fields = failedLogs[0]!.fields!;
+      expect(fields.outcome).toBe("failed");
+      expect(fields.failedStage).toBe("llm");
+      expect(fields.toolResolveMs).toBe(6);
+      expect(fields.llmTotalMs).toBe(55);
+      expect(typeof fields.telegramSendMs).toBe("number");
+      expect(typeof fields.totalMs).toBe("number");
+      expect(fields.model).toBe("deepseek/deepseek-v4.1-flash");
+
+      const errMsg = String(fields.error);
+      expect(errMsg).not.toContain("SECRET_BOT_TOKEN_99");
+      expect(errMsg).not.toContain("my-bearer-xyz");
+      expect(errMsg).not.toContain("sk-or-v1-secretkey999");
+      expect(errMsg).toContain("[REDACTED]");
+      expect(JSON.stringify(fields)).not.toContain("trigger secret phrase");
+
+      expect(replyMetrics.getSummary().failedCount).toBe(1);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("emits reply_completed with outcome empty when agent returns empty text, even if replyMetrics throws", async () => {
+    const infoLogs: Array<{ msg: string; fields?: LogFields | undefined }> = [];
+    const errorLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: (msg, fields) => infoLogs.push({ msg, fields }),
+      warn: () => {},
+      error: (msg, fields) => errorLogs.push({ msg, fields }),
+    };
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply() {
+          return "   ";
+        },
+      },
+      {
+        botOptions: {
+          logger,
+          replyMetrics: {
+            record() {
+              throw new Error("metrics sink exploded");
+            },
+          },
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: "@vesper_agent_bot hello",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      expect(errorLogs).toHaveLength(0);
+      const completedLogs = infoLogs.filter((l) => l.msg === "reply_completed");
+      expect(completedLogs).toHaveLength(1);
+      expect(completedLogs[0]!.fields!.outcome).toBe("empty");
+      expect(typeof completedLogs[0]!.fields!.telegramSendMs).toBe("number");
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("preserves root error and emits a single reply_failed when fallback ERROR_MESSAGE send also throws", async () => {
+    const errorLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (msg, fields) => errorLogs.push({ msg, fields }),
+    };
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          req.onTelemetry?.({
+            toolResolveMs: 2,
+            toolCount: 0,
+            mcpToolCount: 0,
+            mcpLazyDiscoveryTriggered: false,
+            mcpLazyDiscoveryCount: 0,
+            mcpLazyDiscoveryMs: 0,
+            llmTotalMs: 15,
+            toolSteps: 0,
+            failedStage: "llm",
+            usage: { model: "deepseek/deepseek-v4.1-flash" },
+          });
+          throw new Error("root llm failure");
+        },
+      },
+      {
+        botOptions: { logger },
+        onApiCall: (method) => {
+          if (method === "sendMessage") {
+            throw new Error("telegram send exploded");
+          }
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      await expect(
+        bot.handleUpdate(
+          createGroupTextUpdate({
+            updateId: 1,
+            messageId: 1,
+            text: "@vesper_agent_bot hello",
+            entities: [{ type: "mention", offset: 0, length: 17 }],
+          }),
+        ),
+      ).rejects.toThrow("telegram send exploded");
+
+      const failedLogs = errorLogs.filter((l) => l.msg === "reply_failed");
+      expect(failedLogs).toHaveLength(1);
+      expect(failedLogs[0]!.fields!.failedStage).toBe("llm");
+      expect(String(failedLogs[0]!.fields!.error)).toContain(
+        "root llm failure",
+      );
+      expect(typeof failedLogs[0]!.fields!.telegramSendMs).toBe("number");
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("records mediaResolveMs and failedStage media when media resolution throws", async () => {
+    const errorLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (msg, fields) => errorLogs.push({ msg, fields }),
+    };
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply() {
+          throw new Error("should not reach agent");
+        },
+      },
+      {
+        botOptions: {
+          logger,
+          downloadImage: async () => {
+            throw new Error("media downloader crash");
+          },
+        },
+      },
+    );
+
+    try {
+      await expect(
+        bot.handleUpdate({
+          update_id: 1,
+          message: {
+            message_id: 1,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 999, is_bot: false, first_name: "Alice" },
+            photo: [
+              {
+                file_id: "img-crash",
+                file_unique_id: "uniq-img-crash",
+                width: 100,
+                height: 100,
+                file_size: 100,
+              },
+            ],
+            caption: "@vesper_agent_bot look",
+            caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+          },
+        }),
+      ).rejects.toThrow("media downloader crash");
+
+      const failedLogs = errorLogs.filter((l) => l.msg === "reply_failed");
+      expect(failedLogs).toHaveLength(1);
+      expect(failedLogs[0]!.fields!.failedStage).toBe("media");
+      expect(typeof failedLogs[0]!.fields!.mediaResolveMs).toBe("number");
+      expect(
+        Number(failedLogs[0]!.fields!.mediaResolveMs),
+      ).toBeGreaterThanOrEqual(0);
+      expect(String(failedLogs[0]!.fields!.error)).toContain(
+        "media downloader crash",
+      );
+    } finally {
       await bot.stop();
       store.close();
     }
