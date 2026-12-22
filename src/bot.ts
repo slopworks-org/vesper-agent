@@ -62,6 +62,7 @@ import {
   extractMessageMedia,
   extractReferencedImage,
   type ImageDownloader,
+  ImagePromptPrefixCache,
   isStandardTelegramApiRoot,
   resolvePromptMessagesForAgent,
   TELEGRAM_STANDARD_API_MAX_FILE_BYTES,
@@ -119,6 +120,7 @@ export interface CreateBotOptions {
   maxTotalAudioDurationPerTriggerSec?: number | undefined;
   passiveAudioLookbackWindowMs?: number | undefined;
   voiceTranscriptCache?: VoiceTranscriptLruCache | undefined;
+  imagePrefixCache?: ImagePromptPrefixCache | undefined;
   settingsStore?: RuntimeSettingsStore | undefined;
   ownerId?: number | undefined;
   admin?: BotAdminOptions | undefined;
@@ -502,6 +504,7 @@ interface BotRuntime {
   audioDownloader: AudioDownloader;
   audioTranscriber: AudioTranscriber | undefined;
   voiceTranscriptCache: VoiceTranscriptLruCache;
+  imagePrefixCache: ImagePromptPrefixCache;
   isStandardTelegramApi: boolean;
   options: CreateBotOptions;
   withThreadLock: ThreadLockRunner;
@@ -2551,6 +2554,7 @@ async function runThreadTurn(
     | "audioDownloader"
     | "audioTranscriber"
     | "voiceTranscriptCache"
+    | "imagePrefixCache"
     | "isStandardTelegramApi"
     | "options"
     | "trackTask"
@@ -2665,457 +2669,510 @@ async function runThreadTurn(
     },
   });
 
-  try {
-    const arrivedDuringTyping = handle.takePreLlmBatch();
-    if (arrivedDuringTyping.length > 0) {
-      mergeUnpreparedBatch(pendingPrep, absorbBatch(arrivedDuringTyping));
-    }
-
-    let messages: AgentMessage[] = [];
-    let snapshotEpoch = runtime.store.getThreadEpoch(threadKey);
-
-    for (let round = 0; round <= MAX_PRE_LLM_DRAIN_ROUNDS; round += 1) {
-      if (pendingPrep.triggerEventSeqs.size > 0) {
-        // Snapshot active voice rows before async resolution in case concurrent
-        // background compaction evicts them while voice resolution is awaiting.
-        snapshotActiveDeferredVoices(
-          runtime,
-          threadKey,
-          pendingPrep.deferredVoiceReplies,
-          resolvedDeferredVoices,
-        );
-
-        try {
-          await resolveVoicesForTrigger(runtime, {
-            threadKey,
-            triggerEventSeqs: pendingPrep.triggerEventSeqs,
-            triggerReplyToMessageIds: pendingPrep.replyToMessageIds,
-            triggerCreatedAtMs: pendingPrep.createdAtMs || Date.now(),
-            deferredVoiceReplies: pendingPrep.deferredVoiceReplies,
-            resolvedDeferredVoices,
-          });
-        } catch (error) {
-          if (runtime.options.logger) {
-            runtime.options.logger.warn("voice_resolution_failed", {
-              threadKey,
-              ...serializeError(error),
-            });
-          } else {
-            console.warn("Failed to resolve voice messages:", error);
-          }
-        }
-
-        // Refresh snapshots after resolution so newly transcribed terminal statuses
-        // overwrite any earlier pending snapshot before compaction can evict them.
-        snapshotActiveDeferredVoices(
-          runtime,
-          threadKey,
-          pendingPrep.deferredVoiceReplies,
-          resolvedDeferredVoices,
-        );
-
-        // Schedule background karma evaluation AFTER voice resolution so spoken transcripts are evaluated.
-        scheduleBatchKarmaEvaluation(runtime, threadKey, pendingPrep);
-
-        // Hard-overflow safety net (100% threshold): returns immediately when
-        // background compaction has kept the thread below the hard limit.
-        try {
-          const compactionResult = await compactThreadIfNeeded(
-            runtime.store,
-            runtime.agent,
-            threadKey,
-          );
-          if (compactionResult.reason === "compacted") {
-            runtime.backgroundCompaction.recordSuccess(threadKey);
-          } else if (compactionResult.reason === "empty-summary") {
-            runtime.backgroundCompaction.recordFailure(threadKey);
-          }
-        } catch (error) {
-          runtime.backgroundCompaction.recordFailure(threadKey);
-          if (runtime.options.logger) {
-            runtime.options.logger.warn("compaction_failed", {
-              threadKey,
-              ...serializeError(error),
-            });
-          } else {
-            console.warn("Failed to compact thread context:", error);
-          }
-        }
-
-        pendingPrep = createEmptyUnpreparedBatch();
-      }
-
-      if (round < MAX_PRE_LLM_DRAIN_ROUNDS) {
-        const moreAfterPrep = handle.takePreLlmBatch();
-        if (moreAfterPrep.length > 0) {
-          pendingPrep = absorbBatch(moreAfterPrep);
-          continue;
-        }
-      }
-
-      // Re-attach any evicted deferred voices/images synchronously right before
-      // getPromptSnapshot (no awaits in between) so neither sync fallback nor
-      // concurrent background compaction can drop referenced media.
-      reattachEvictedDeferredMedia(
-        runtime,
-        threadKey,
-        allDeferredVoiceReplies,
-        resolvedDeferredVoices,
-        allDeferredReplies,
-        reattachedDeferredReplies,
+  let prefixCommitted = false;
+  let assistantPersisted = false;
+  let preTurnPrefixScopeKey: string | undefined;
+  let preTurnPrefixScope: ReturnType<ImagePromptPrefixCache["snapshotScope"]>;
+  const rollbackPrefixIfNeeded = (): void => {
+    if (
+      prefixCommitted &&
+      !assistantPersisted &&
+      preTurnPrefixScopeKey !== undefined
+    ) {
+      runtime.imagePrefixCache.restoreScope(
+        preTurnPrefixScopeKey,
+        preTurnPrefixScope,
       );
-
-      const mediaSettings = getEffectiveMediaSettings(runtime.options);
-      const snapshot = runtime.store.getPromptSnapshot(threadKey);
-      snapshotEpoch = snapshot.epoch;
-      const resolvedMessages = await resolvePromptMessagesForAgent(
-        snapshot.messages,
-        {
-          downloader: runtime.downloader,
-          pinnedTelegramMessageIds:
-            allPinnedReplyToMessageIds.size > 0
-              ? allPinnedReplyToMessageIds
-              : undefined,
-          pinnedEventSeqs: allPinnedEventSeqs,
-          maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
-          maxTotalImageBytesPerRequest:
-            mediaSettings.maxTotalImageBytesPerRequest,
-          imagesEnabled: mediaSettings.imagesEnabled,
-          imageDetail: mediaSettings.imageDetail,
-        },
-      );
-      messages = applyKarmaToneGuidance(resolvedMessages, activeKarmaTone);
-
-      if (round < MAX_PRE_LLM_DRAIN_ROUNDS) {
-        const moreAfterImages = handle.takePreLlmBatch();
-        if (moreAfterImages.length > 0) {
-          pendingPrep = absorbBatch(moreAfterImages);
-          continue;
-        }
-      }
-
-      break;
+      prefixCommitted = false;
     }
-
-    if (activeKarmaTone?.coolTone && messages.some((m) => m.role === "user")) {
-      appliedCoolTone = true;
-      if (activeKarmaTone.shouldWarnOnce) {
-        appliedWarnGuidance = true;
-      }
-    }
-
-    const { chatId, topicId } = parseThreadKey(threadKey);
-    const ownerId = runtime.options.ownerId ?? runtime.options.admin?.ownerId;
-    const toolContext: ToolExecutionContext = {
-      threadKey,
-      chatId,
-      topicId,
-      messageId: replyTargetMessageId,
-      ...(activeSenderId !== undefined ? { senderId: activeSenderId } : {}),
-      ...(activeSenderName !== undefined
-        ? { senderName: activeSenderName }
-        : {}),
-      isOwner:
-        ownerId !== undefined &&
-        activeSenderId !== undefined &&
-        activeSenderId === ownerId,
-    };
-
-    const consumeSteeringMessages =
-      activeSenderId !== undefined
-        ? async (): Promise<AgentMessage[]> => {
-            const steeredItems = handle.takeSteeringTriggers();
-            if (steeredItems.length === 0) {
-              return [];
-            }
-            const steeredBatch: BatchEntry<ThreadQueueItem>[] =
-              steeredItems.map((item) => ({
-                item,
-                isTrigger: true,
-                senderId: activeSenderId,
-              }));
-            const steeredResolvedDeferredVoices = new Map<
-              number,
-              StoredVoice
-            >();
-            const steeredPrep = absorbBatch(
-              steeredBatch,
-              steeredResolvedDeferredVoices,
-            );
-            if (steeredPrep.triggerEventSeqs.size === 0) {
-              return [];
-            }
-            if (replyTargetMessageId !== undefined) {
-              toolContext.messageId = replyTargetMessageId;
-            }
-
-            const steeredReattachedDeferredReplies =
-              new Set<PendingDeferredReply>();
-            const pendingDeferredVoiceReplyIds = new Set<number>();
-            for (const deferred of steeredPrep.deferredVoiceReplies) {
-              const activeVoice = steeredResolvedDeferredVoices.get(
-                deferred.replyToMessageId,
-              );
-              if (activeVoice && activeVoice.transcriptStatus !== "done") {
-                pendingDeferredVoiceReplyIds.add(deferred.replyToMessageId);
-              }
-            }
-
-            try {
-              await resolveVoicesForTrigger(runtime, {
-                threadKey,
-                triggerEventSeqs: steeredPrep.triggerEventSeqs,
-                triggerReplyToMessageIds: steeredPrep.replyToMessageIds,
-                triggerCreatedAtMs: steeredPrep.createdAtMs || Date.now(),
-                deferredVoiceReplies: steeredPrep.deferredVoiceReplies,
-                resolvedDeferredVoices: steeredResolvedDeferredVoices,
-                includePassiveLookback: false,
-              });
-            } catch (error) {
-              if (runtime.options.logger) {
-                runtime.options.logger.warn("voice_resolution_failed", {
-                  threadKey,
-                  ...serializeError(error),
-                });
-              } else {
-                console.warn("Failed to resolve voice messages:", error);
-              }
-            }
-
-            snapshotActiveDeferredVoices(
-              runtime,
-              threadKey,
-              steeredPrep.deferredVoiceReplies,
-              steeredResolvedDeferredVoices,
-            );
-
-            scheduleBatchKarmaEvaluation(runtime, threadKey, steeredPrep);
-
-            // Re-attach any evicted deferred voices/images synchronously right before
-            // getPromptMessageForEvents (no awaits in between).
-            reattachEvictedDeferredMedia(
-              runtime,
-              threadKey,
-              steeredPrep.deferredVoiceReplies,
-              steeredResolvedDeferredVoices,
-              steeredPrep.deferredReplies,
-              steeredReattachedDeferredReplies,
-            );
-
-            const newlyResolvedReplyVoiceLines: string[] = [];
-            for (const replyId of pendingDeferredVoiceReplyIds) {
-              if (!runtime.store.hasActiveEventWithVoice(threadKey, replyId)) {
-                continue;
-              }
-              const updatedVoice =
-                runtime.store.getActivePrimaryVoiceForMessage(
-                  threadKey,
-                  replyId,
-                );
-              if (updatedVoice?.transcriptStatus === "done") {
-                const sanitized = sanitizeVoiceTranscript(
-                  updatedVoice.transcriptText ?? "",
-                );
-                if (sanitized) {
-                  newlyResolvedReplyVoiceLines.push(
-                    `[replied voice ${formatVoiceDuration(updatedVoice.duration)}]: ${sanitized}`,
-                  );
-                }
-              }
-            }
-
-            const steeredSeqs = Array.from(steeredPrep.triggerEventSeqs);
-            const promptMessage = runtime.store.getPromptMessageForEvents(
-              steeredSeqs,
-              "[Follow-up message]",
-            );
-            if (!promptMessage) {
-              return [];
-            }
-
-            const mediaSettings = getEffectiveMediaSettings(runtime.options);
-            let steeredMessages: AgentMessage[];
-            try {
-              steeredMessages = await resolvePromptMessagesForAgent(
-                [promptMessage],
-                {
-                  downloader: runtime.downloader,
-                  pinnedTelegramMessageIds:
-                    steeredPrep.replyToMessageIds.size > 0
-                      ? steeredPrep.replyToMessageIds
-                      : undefined,
-                  pinnedEventSeqs: steeredPrep.triggerEventSeqs,
-                  maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
-                  maxTotalImageBytesPerRequest:
-                    mediaSettings.maxTotalImageBytesPerRequest,
-                  imagesEnabled: mediaSettings.imagesEnabled,
-                  imageDetail: mediaSettings.imageDetail,
-                },
-              );
-            } catch (error) {
-              if (runtime.options.logger) {
-                runtime.options.logger.warn(
-                  "steering_media_resolution_failed",
-                  {
-                    threadKey,
-                    ...serializeError(error),
-                  },
-                );
-              } else {
-                console.warn("Failed to resolve steered media:", error);
-              }
-              steeredMessages = [
-                { role: "user", content: promptMessage.content },
-              ];
-            }
-
-            if (
-              newlyResolvedReplyVoiceLines.length > 0 &&
-              steeredMessages.length > 0
-            ) {
-              const voiceSuffix = `\n${newlyResolvedReplyVoiceLines.join("\n")}`;
-              const lastIndex = steeredMessages.length - 1;
-              const target = steeredMessages[lastIndex]!;
-              steeredMessages[lastIndex] =
-                typeof target.content === "string"
-                  ? { ...target, content: `${target.content}${voiceSuffix}` }
-                  : {
-                      ...target,
-                      content: [
-                        ...target.content,
-                        { type: "text", text: voiceSuffix },
-                      ],
-                    };
-            }
-
-            if (activeKarmaTone?.coolTone && steeredMessages.length > 0) {
-              const needsWarnNow =
-                activeKarmaTone.shouldWarnOnce && !appliedWarnGuidance;
-              const needsCoolNow = !appliedCoolTone;
-              if (needsWarnNow || needsCoolNow) {
-                steeredMessages = applyKarmaToneGuidance(steeredMessages, {
-                  ...activeKarmaTone,
-                  shouldWarnOnce: needsWarnNow,
-                });
-                appliedCoolTone = true;
-                if (needsWarnNow) {
-                  appliedWarnGuidance = true;
-                }
-              }
-            }
-
-            return steeredMessages;
-          }
-        : undefined;
-
-    try {
-      answer = await runtime.agent.reply({
-        sessionId: `tg:${threadKey}`,
-        cacheKey: `tg:${threadKey}:e${snapshotEpoch}`,
-        messages,
-        botUsername: latestCtx.me.username,
-        toolContext,
-        ...(consumeSteeringMessages ? { consumeSteeringMessages } : {}),
-      });
-    } catch (error) {
-      replyFailed = true;
-      if (runtime.options.logger) {
-        runtime.options.logger.error("agent_reply_failed", {
-          threadKey,
-          ...serializeError(error),
-        });
-      } else {
-        console.error("Failed to generate agent response:", error);
-      }
-    }
-  } finally {
-    typing.stop();
-  }
-
-  const replyOptions = {
-    reply_parameters: {
-      message_id: replyTargetMessageId,
-      allow_sending_without_reply: true,
-    },
   };
 
-  if (replyFailed) {
-    await latestCtx.reply(ERROR_MESSAGE, replyOptions);
-    return;
-  }
-
-  if (!answer) {
-    await latestCtx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
-    return;
-  }
-
-  const richChunks = prepareRichMessageChunks(answer);
   let firstSentMessage:
     Message.RichMessageMessage | Message.TextMessage | undefined;
+  let assistantEvent: ReturnType<ChatThreadStore["appendEvent"]> | undefined;
 
-  if (richChunks.length === 0) {
-    const plainChunks = splitPlainTextMessage(answer);
-    if (plainChunks.length === 0) {
+  try {
+    try {
+      const arrivedDuringTyping = handle.takePreLlmBatch();
+      if (arrivedDuringTyping.length > 0) {
+        mergeUnpreparedBatch(pendingPrep, absorbBatch(arrivedDuringTyping));
+      }
+
+      let messages: AgentMessage[] = [];
+      let snapshotEpoch = runtime.store.getThreadEpoch(threadKey);
+      let pendingPrefixCommit: (() => void) | undefined;
+
+      for (let round = 0; round <= MAX_PRE_LLM_DRAIN_ROUNDS; round += 1) {
+        if (pendingPrep.triggerEventSeqs.size > 0) {
+          // Snapshot active voice rows before async resolution in case concurrent
+          // background compaction evicts them while voice resolution is awaiting.
+          snapshotActiveDeferredVoices(
+            runtime,
+            threadKey,
+            pendingPrep.deferredVoiceReplies,
+            resolvedDeferredVoices,
+          );
+
+          try {
+            await resolveVoicesForTrigger(runtime, {
+              threadKey,
+              triggerEventSeqs: pendingPrep.triggerEventSeqs,
+              triggerReplyToMessageIds: pendingPrep.replyToMessageIds,
+              triggerCreatedAtMs: pendingPrep.createdAtMs || Date.now(),
+              deferredVoiceReplies: pendingPrep.deferredVoiceReplies,
+              resolvedDeferredVoices,
+            });
+          } catch (error) {
+            if (runtime.options.logger) {
+              runtime.options.logger.warn("voice_resolution_failed", {
+                threadKey,
+                ...serializeError(error),
+              });
+            } else {
+              console.warn("Failed to resolve voice messages:", error);
+            }
+          }
+
+          // Refresh snapshots after resolution so newly transcribed terminal statuses
+          // overwrite any earlier pending snapshot before compaction can evict them.
+          snapshotActiveDeferredVoices(
+            runtime,
+            threadKey,
+            pendingPrep.deferredVoiceReplies,
+            resolvedDeferredVoices,
+          );
+
+          // Schedule background karma evaluation AFTER voice resolution so spoken transcripts are evaluated.
+          scheduleBatchKarmaEvaluation(runtime, threadKey, pendingPrep);
+
+          // Hard-overflow safety net (100% threshold): returns immediately when
+          // background compaction has kept the thread below the hard limit.
+          try {
+            const compactionResult = await compactThreadIfNeeded(
+              runtime.store,
+              runtime.agent,
+              threadKey,
+            );
+            if (compactionResult.reason === "compacted") {
+              runtime.backgroundCompaction.recordSuccess(threadKey);
+            } else if (compactionResult.reason === "empty-summary") {
+              runtime.backgroundCompaction.recordFailure(threadKey);
+            }
+          } catch (error) {
+            runtime.backgroundCompaction.recordFailure(threadKey);
+            if (runtime.options.logger) {
+              runtime.options.logger.warn("compaction_failed", {
+                threadKey,
+                ...serializeError(error),
+              });
+            } else {
+              console.warn("Failed to compact thread context:", error);
+            }
+          }
+
+          pendingPrep = createEmptyUnpreparedBatch();
+        }
+
+        if (round < MAX_PRE_LLM_DRAIN_ROUNDS) {
+          const moreAfterPrep = handle.takePreLlmBatch();
+          if (moreAfterPrep.length > 0) {
+            pendingPrep = absorbBatch(moreAfterPrep);
+            continue;
+          }
+        }
+
+        // Re-attach any evicted deferred voices/images synchronously right before
+        // getPromptSnapshot (no awaits in between) so neither sync fallback nor
+        // concurrent background compaction can drop referenced media.
+        reattachEvictedDeferredMedia(
+          runtime,
+          threadKey,
+          allDeferredVoiceReplies,
+          resolvedDeferredVoices,
+          allDeferredReplies,
+          reattachedDeferredReplies,
+        );
+
+        const mediaSettings = getEffectiveMediaSettings(runtime.options);
+        const snapshot = runtime.store.getPromptSnapshot(threadKey);
+        snapshotEpoch = snapshot.epoch;
+        pendingPrefixCommit = undefined;
+        const resolvedMessages = await resolvePromptMessagesForAgent(
+          snapshot.messages,
+          {
+            downloader: runtime.downloader,
+            pinnedTelegramMessageIds:
+              allPinnedReplyToMessageIds.size > 0
+                ? allPinnedReplyToMessageIds
+                : undefined,
+            pinnedEventSeqs: allPinnedEventSeqs,
+            maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+            maxTotalImageBytesPerRequest:
+              mediaSettings.maxTotalImageBytesPerRequest,
+            imagesEnabled: mediaSettings.imagesEnabled,
+            imageDetail: mediaSettings.imageDetail,
+            prefixCache: runtime.imagePrefixCache,
+            prefixScopeKey: `${threadKey}:${snapshot.epoch}`,
+            onPrefixCommit: (commit) => {
+              pendingPrefixCommit = commit;
+            },
+          },
+        );
+        messages = applyKarmaToneGuidance(resolvedMessages, activeKarmaTone);
+
+        if (round < MAX_PRE_LLM_DRAIN_ROUNDS) {
+          const moreAfterImages = handle.takePreLlmBatch();
+          if (moreAfterImages.length > 0) {
+            pendingPrep = absorbBatch(moreAfterImages);
+            continue;
+          }
+        }
+
+        break;
+      }
+
+      if (
+        activeKarmaTone?.coolTone &&
+        messages.some((m) => m.role === "user")
+      ) {
+        appliedCoolTone = true;
+        if (activeKarmaTone.shouldWarnOnce) {
+          appliedWarnGuidance = true;
+        }
+      }
+
+      const { chatId, topicId } = parseThreadKey(threadKey);
+      const ownerId = runtime.options.ownerId ?? runtime.options.admin?.ownerId;
+      const toolContext: ToolExecutionContext = {
+        threadKey,
+        chatId,
+        topicId,
+        messageId: replyTargetMessageId,
+        ...(activeSenderId !== undefined ? { senderId: activeSenderId } : {}),
+        ...(activeSenderName !== undefined
+          ? { senderName: activeSenderName }
+          : {}),
+        isOwner:
+          ownerId !== undefined &&
+          activeSenderId !== undefined &&
+          activeSenderId === ownerId,
+      };
+
+      const consumeSteeringMessages =
+        activeSenderId !== undefined
+          ? async (): Promise<AgentMessage[]> => {
+              const steeredItems = handle.takeSteeringTriggers();
+              if (steeredItems.length === 0) {
+                return [];
+              }
+              const steeredBatch: BatchEntry<ThreadQueueItem>[] =
+                steeredItems.map((item) => ({
+                  item,
+                  isTrigger: true,
+                  senderId: activeSenderId,
+                }));
+              const steeredResolvedDeferredVoices = new Map<
+                number,
+                StoredVoice
+              >();
+              const steeredPrep = absorbBatch(
+                steeredBatch,
+                steeredResolvedDeferredVoices,
+              );
+              if (steeredPrep.triggerEventSeqs.size === 0) {
+                return [];
+              }
+              if (replyTargetMessageId !== undefined) {
+                toolContext.messageId = replyTargetMessageId;
+              }
+
+              const steeredReattachedDeferredReplies =
+                new Set<PendingDeferredReply>();
+              const pendingDeferredVoiceReplyIds = new Set<number>();
+              for (const deferred of steeredPrep.deferredVoiceReplies) {
+                const activeVoice = steeredResolvedDeferredVoices.get(
+                  deferred.replyToMessageId,
+                );
+                if (activeVoice && activeVoice.transcriptStatus !== "done") {
+                  pendingDeferredVoiceReplyIds.add(deferred.replyToMessageId);
+                }
+              }
+
+              try {
+                await resolveVoicesForTrigger(runtime, {
+                  threadKey,
+                  triggerEventSeqs: steeredPrep.triggerEventSeqs,
+                  triggerReplyToMessageIds: steeredPrep.replyToMessageIds,
+                  triggerCreatedAtMs: steeredPrep.createdAtMs || Date.now(),
+                  deferredVoiceReplies: steeredPrep.deferredVoiceReplies,
+                  resolvedDeferredVoices: steeredResolvedDeferredVoices,
+                  includePassiveLookback: false,
+                });
+              } catch (error) {
+                if (runtime.options.logger) {
+                  runtime.options.logger.warn("voice_resolution_failed", {
+                    threadKey,
+                    ...serializeError(error),
+                  });
+                } else {
+                  console.warn("Failed to resolve voice messages:", error);
+                }
+              }
+
+              snapshotActiveDeferredVoices(
+                runtime,
+                threadKey,
+                steeredPrep.deferredVoiceReplies,
+                steeredResolvedDeferredVoices,
+              );
+
+              scheduleBatchKarmaEvaluation(runtime, threadKey, steeredPrep);
+
+              // Re-attach any evicted deferred voices/images synchronously right before
+              // getPromptMessageForEvents (no awaits in between).
+              reattachEvictedDeferredMedia(
+                runtime,
+                threadKey,
+                steeredPrep.deferredVoiceReplies,
+                steeredResolvedDeferredVoices,
+                steeredPrep.deferredReplies,
+                steeredReattachedDeferredReplies,
+              );
+
+              const newlyResolvedReplyVoiceLines: string[] = [];
+              for (const replyId of pendingDeferredVoiceReplyIds) {
+                if (
+                  !runtime.store.hasActiveEventWithVoice(threadKey, replyId)
+                ) {
+                  continue;
+                }
+                const updatedVoice =
+                  runtime.store.getActivePrimaryVoiceForMessage(
+                    threadKey,
+                    replyId,
+                  );
+                if (updatedVoice?.transcriptStatus === "done") {
+                  const sanitized = sanitizeVoiceTranscript(
+                    updatedVoice.transcriptText ?? "",
+                  );
+                  if (sanitized) {
+                    newlyResolvedReplyVoiceLines.push(
+                      `[replied voice ${formatVoiceDuration(updatedVoice.duration)}]: ${sanitized}`,
+                    );
+                  }
+                }
+              }
+
+              const steeredSeqs = Array.from(steeredPrep.triggerEventSeqs);
+              const promptMessage = runtime.store.getPromptMessageForEvents(
+                steeredSeqs,
+                "[Follow-up message]",
+              );
+              if (!promptMessage) {
+                return [];
+              }
+
+              const mediaSettings = getEffectiveMediaSettings(runtime.options);
+              let steeredMessages: AgentMessage[];
+              try {
+                steeredMessages = await resolvePromptMessagesForAgent(
+                  [promptMessage],
+                  {
+                    downloader: runtime.downloader,
+                    pinnedTelegramMessageIds:
+                      steeredPrep.replyToMessageIds.size > 0
+                        ? steeredPrep.replyToMessageIds
+                        : undefined,
+                    pinnedEventSeqs: steeredPrep.triggerEventSeqs,
+                    maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+                    maxTotalImageBytesPerRequest:
+                      mediaSettings.maxTotalImageBytesPerRequest,
+                    imagesEnabled: mediaSettings.imagesEnabled,
+                    imageDetail: mediaSettings.imageDetail,
+                    prefixCache: runtime.imagePrefixCache,
+                    prefixScopeKey: `${threadKey}:${snapshotEpoch}`,
+                    isIncrementalTail: true,
+                    onPrefixCommit: (commit) => {
+                      commit();
+                      prefixCommitted = true;
+                    },
+                  },
+                );
+              } catch (error) {
+                if (runtime.options.logger) {
+                  runtime.options.logger.warn(
+                    "steering_media_resolution_failed",
+                    {
+                      threadKey,
+                      ...serializeError(error),
+                    },
+                  );
+                } else {
+                  console.warn("Failed to resolve steered media:", error);
+                }
+                steeredMessages = [
+                  { role: "user", content: promptMessage.content },
+                ];
+              }
+
+              if (
+                newlyResolvedReplyVoiceLines.length > 0 &&
+                steeredMessages.length > 0
+              ) {
+                const voiceSuffix = `\n${newlyResolvedReplyVoiceLines.join("\n")}`;
+                const lastIndex = steeredMessages.length - 1;
+                const target = steeredMessages[lastIndex]!;
+                steeredMessages[lastIndex] =
+                  typeof target.content === "string"
+                    ? { ...target, content: `${target.content}${voiceSuffix}` }
+                    : {
+                        ...target,
+                        content: [
+                          ...target.content,
+                          { type: "text", text: voiceSuffix },
+                        ],
+                      };
+              }
+
+              if (activeKarmaTone?.coolTone && steeredMessages.length > 0) {
+                const needsWarnNow =
+                  activeKarmaTone.shouldWarnOnce && !appliedWarnGuidance;
+                const needsCoolNow = !appliedCoolTone;
+                if (needsWarnNow || needsCoolNow) {
+                  steeredMessages = applyKarmaToneGuidance(steeredMessages, {
+                    ...activeKarmaTone,
+                    shouldWarnOnce: needsWarnNow,
+                  });
+                  appliedCoolTone = true;
+                  if (needsWarnNow) {
+                    appliedWarnGuidance = true;
+                  }
+                }
+              }
+
+              return steeredMessages;
+            }
+          : undefined;
+
+      preTurnPrefixScopeKey = `${threadKey}:${snapshotEpoch}`;
+      preTurnPrefixScope = runtime.imagePrefixCache.snapshotScope(
+        preTurnPrefixScopeKey,
+      );
+      if (pendingPrefixCommit) {
+        pendingPrefixCommit();
+        prefixCommitted = true;
+      }
+
+      try {
+        answer = await runtime.agent.reply({
+          sessionId: `tg:${threadKey}`,
+          cacheKey: `tg:${threadKey}:e${snapshotEpoch}`,
+          messages,
+          botUsername: latestCtx.me.username,
+          toolContext,
+          ...(consumeSteeringMessages ? { consumeSteeringMessages } : {}),
+        });
+      } catch (error) {
+        replyFailed = true;
+        if (runtime.options.logger) {
+          runtime.options.logger.error("agent_reply_failed", {
+            threadKey,
+            ...serializeError(error),
+          });
+        } else {
+          console.error("Failed to generate agent response:", error);
+        }
+      }
+    } finally {
+      typing.stop();
+    }
+
+    const replyOptions = {
+      reply_parameters: {
+        message_id: replyTargetMessageId,
+        allow_sending_without_reply: true,
+      },
+    };
+
+    if (replyFailed) {
+      await latestCtx.reply(ERROR_MESSAGE, replyOptions);
+      return;
+    }
+
+    if (!answer) {
       await latestCtx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
       return;
     }
-    firstSentMessage = await sendPlainTextChunks(
-      latestCtx,
-      plainChunks,
-      replyOptions,
-      firstSentMessage,
-    );
-  } else {
-    for (const [index, chunk] of richChunks.entries()) {
-      try {
-        const sent = await latestCtx.replyWithRichMessage(
-          { markdown: chunk },
-          firstSentMessage === undefined ? replyOptions : undefined,
-        );
-        firstSentMessage ??= sent;
-      } catch (error) {
-        if (!isRichMessageRejectionError(error)) {
-          throw error;
+
+    const richChunks = prepareRichMessageChunks(answer);
+
+    if (richChunks.length === 0) {
+      const plainChunks = splitPlainTextMessage(answer);
+      if (plainChunks.length === 0) {
+        await latestCtx.reply(EMPTY_RESPONSE_MESSAGE, replyOptions);
+        return;
+      }
+      firstSentMessage = await sendPlainTextChunks(
+        latestCtx,
+        plainChunks,
+        replyOptions,
+        firstSentMessage,
+      );
+    } else {
+      for (const [index, chunk] of richChunks.entries()) {
+        try {
+          const sent = await latestCtx.replyWithRichMessage(
+            { markdown: chunk },
+            firstSentMessage === undefined ? replyOptions : undefined,
+          );
+          firstSentMessage ??= sent;
+        } catch (error) {
+          if (!isRichMessageRejectionError(error)) {
+            throw error;
+          }
+          if (runtime.options.logger) {
+            runtime.options.logger.warn("rich_message_fallback", {
+              threadKey,
+              chunkIndex: index,
+              errorCode: error.error_code,
+              description: error.description,
+            });
+          } else {
+            console.warn("Rich message rejected, falling back to plain text:", {
+              threadKey,
+              chunkIndex: index,
+              errorCode: error.error_code,
+              description: error.description,
+            });
+          }
+          const fallbackChunks = splitPlainTextMessage(chunk);
+          firstSentMessage = await sendPlainTextChunks(
+            latestCtx,
+            fallbackChunks.length > 0
+              ? fallbackChunks
+              : splitPlainTextMessage(answer),
+            replyOptions,
+            firstSentMessage,
+          );
         }
-        if (runtime.options.logger) {
-          runtime.options.logger.warn("rich_message_fallback", {
-            threadKey,
-            chunkIndex: index,
-            errorCode: error.error_code,
-            description: error.description,
-          });
-        } else {
-          console.warn("Rich message rejected, falling back to plain text:", {
-            threadKey,
-            chunkIndex: index,
-            errorCode: error.error_code,
-            description: error.description,
-          });
-        }
-        const fallbackChunks = splitPlainTextMessage(chunk);
-        firstSentMessage = await sendPlainTextChunks(
-          latestCtx,
-          fallbackChunks.length > 0
-            ? fallbackChunks
-            : splitPlainTextMessage(answer),
-          replyOptions,
-          firstSentMessage,
-        );
       }
     }
-  }
 
-  const assistantEvent = runtime.store.appendEvent({
-    threadKey,
-    kind: "assistant",
-    role: "assistant",
-    content: answer,
-    telegramMessageId:
-      typeof firstSentMessage?.message_id === "number"
-        ? firstSentMessage.message_id
-        : undefined,
-    replyToMessageId: replyTargetMessageId,
-  });
+    assistantEvent = runtime.store.appendEvent({
+      threadKey,
+      kind: "assistant",
+      role: "assistant",
+      content: answer,
+      telegramMessageId:
+        typeof firstSentMessage?.message_id === "number"
+          ? firstSentMessage.message_id
+          : undefined,
+      replyToMessageId: replyTargetMessageId,
+    });
+    assistantPersisted = true;
+  } finally {
+    rollbackPrefixIfNeeded();
+  }
 
   if (
     runtime.options.karmaStore &&
@@ -3136,7 +3193,7 @@ async function runThreadTurn(
 
   // Schedule non-blocking background compaction bounded to this completed reply
   // so an in-progress subsequent turn's unanswered triggers are never evicted.
-  if (assistantEvent.inserted && assistantEvent.seq !== null) {
+  if (assistantEvent?.inserted && assistantEvent.seq !== null) {
     runtime.backgroundCompaction.schedule(threadKey, assistantEvent.seq);
   }
 }
@@ -3398,6 +3455,12 @@ export function createBot(
       maxImageBytes: options.settingsStore
         ? () => options.settingsStore!.get().maxImageBytes
         : options.maxImageBytes,
+      maxTotalImageBytesPerRequest: options.settingsStore
+        ? () => options.settingsStore!.get().maxTotalImageBytesPerRequest
+        : options.maxTotalImageBytesPerRequest,
+      maxImagesPerRequest: options.settingsStore
+        ? () => options.settingsStore!.get().maxImagesPerRequest
+        : options.maxImagesPerRequest,
     });
   const audioDownloader =
     options.downloadAudio ??
@@ -3424,6 +3487,8 @@ export function createBot(
       }
     },
   });
+  const imagePrefixCache =
+    options.imagePrefixCache ?? new ImagePromptPrefixCache();
 
   const threadCoordinator = new ThreadSteeringCoordinator<ThreadQueueItem>({
     withThreadLock,
@@ -3486,6 +3551,7 @@ export function createBot(
     audioDownloader,
     audioTranscriber: options.audioTranscriber,
     voiceTranscriptCache,
+    imagePrefixCache,
     isStandardTelegramApi: isStandardTelegramApiRoot(config?.client?.apiRoot),
     options,
     withThreadLock,

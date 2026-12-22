@@ -9232,6 +9232,353 @@ describe("same-author message coalescing and mid-tool-loop steering", () => {
       store.close();
     }
   });
+
+  test("preserves multimodal prompt prefix across turns and re-attaches omitted reply-pinned photo at tail", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const requests: AgentReplyRequest[] = [];
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "ok";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        async downloadImage(att) {
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 1_000,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return {
+        ok: true,
+        result: { message_id: 700 + requests.length },
+      } as never;
+    });
+
+    try {
+      // Passive photo 10 (will be included on turn 1)
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            { file_id: "p10", file_unique_id: "u10", width: 400, height: 300 },
+          ],
+          caption: "First photo",
+        },
+      });
+      // Passive photo 11 (will be omitted on turn 1 due to maxImagesPerRequest: 1)
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 11, is_bot: false, first_name: "Bob" },
+          photo: [
+            { file_id: "p11", file_unique_id: "u11", width: 400, height: 300 },
+          ],
+          caption: "Second photo",
+        },
+      });
+
+      // Turn 1: trigger without reply
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 12,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot check",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      expect(requests).toHaveLength(1);
+      const turn1Prefix = requests[0]!.messages[0]!;
+      expect(Array.isArray(turn1Prefix.content)).toBe(true);
+      if (Array.isArray(turn1Prefix.content)) {
+        const urls = turn1Prefix.content
+          .filter((p) => p.type === "image")
+          .map((p) => p.imageUrl);
+        expect(urls).toEqual(["data:image/jpeg;base64,u10"]);
+      }
+
+      // Turn 2: reply to omitted photo 11
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 13,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot look at second",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 11,
+            date: 1_700_000_001,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 11, is_bot: false, first_name: "Bob" },
+            photo: [
+              {
+                file_id: "p11",
+                file_unique_id: "u11",
+                width: 400,
+                height: 300,
+              },
+            ],
+            caption: "Second photo",
+          },
+        }),
+      );
+
+      expect(requests).toHaveLength(2);
+      // Earlier prefix message is unchanged
+      expect(requests[1]!.messages[0]).toEqual(turn1Prefix);
+      // Tail message carries the re-attached photo
+      const turn2Tail = requests[1]!.messages.at(-1)!;
+      expect(Array.isArray(turn2Tail.content)).toBe(true);
+      if (Array.isArray(turn2Tail.content)) {
+        const urls = turn2Tail.content
+          .filter((p) => p.type === "image")
+          .map((p) => p.imageUrl);
+        expect(urls).toEqual(["data:image/jpeg;base64,u11"]);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+  test("defers prefix cache commit until pre-LLM drain finishes so newly drained pinned photo wins", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const requests: AgentReplyRequest[] = [];
+    let injectedDrainUpdate = false;
+    let pendingDrainPromise: Promise<void> | undefined;
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "ok";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        async downloadImage(att) {
+          if (!injectedDrainUpdate && att.fileUniqueId === "u10") {
+            injectedDrainUpdate = true;
+            pendingDrainPromise = bot.handleUpdate({
+              update_id: 3,
+              message: {
+                message_id: 12,
+                date: 1_700_000_002,
+                chat: { id: -1001, type: "supergroup", title: "Test Group" },
+                from: { id: 12, is_bot: false, first_name: "Cara" },
+                photo: [
+                  {
+                    file_id: "p12",
+                    file_unique_id: "u12",
+                    width: 400,
+                    height: 300,
+                  },
+                ],
+                caption: "@vesper_agent_bot inspect this instead",
+                caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+              },
+            });
+            await Bun.sleep(5);
+          }
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 1_000,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return {
+        ok: true,
+        result: { message_id: 800 + requests.length },
+      } as never;
+    });
+
+    try {
+      // Passive photo 10
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            { file_id: "p10", file_unique_id: "u10", width: 400, height: 300 },
+          ],
+          caption: "Old photo",
+        },
+      });
+
+      // Trigger from Cara without photo; during u10 download, Cara sends pinned photo u12
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot check",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await pendingDrainPromise;
+      await bot.stop();
+
+      expect(requests).toHaveLength(1);
+      const imageUrls = requests[0]!.messages.flatMap((msg) =>
+        Array.isArray(msg.content)
+          ? msg.content.filter((p) => p.type === "image").map((p) => p.imageUrl)
+          : [],
+      );
+      // Because round 0 did not commit u10 prematurely, round 1 prioritizes pinned u12!
+      expect(imageUrls).toEqual(["data:image/jpeg;base64,u12"]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("rolls back prefix cache commit when agent.reply throws so the next turn recovers cleanly", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const requests: AgentReplyRequest[] = [];
+    let attempt = 0;
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          attempt += 1;
+          requests.push(req);
+          if (attempt === 1) {
+            throw new Error("upstream error");
+          }
+          return "recovered";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        async downloadImage(att) {
+          if (attempt === 0) {
+            return {
+              ok: false,
+              reason: "HTTP 503",
+              kind: "transient",
+            };
+          }
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 1_000,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return {
+        ok: true,
+        result: { message_id: 900 + requests.length },
+      } as never;
+    });
+
+    try {
+      // Passive photo 10
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            { file_id: "p10", file_unique_id: "u10", width: 400, height: 300 },
+          ],
+          caption: "Flaky photo",
+        },
+      });
+
+      // Turn 1: download fails transiently AND agent.reply throws -> prefix cache rolls back
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot check",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.messages[0]!.content).toContain(
+        "[image unavailable: HTTP 503]",
+      );
+
+      // Turn 2: download succeeds -> u10 is NOT stuck as unavailable because turn 1 rolled back
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 12,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot try again",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(requests).toHaveLength(2);
+      const turn2First = requests[1]!.messages[0]!;
+      expect(Array.isArray(turn2First.content)).toBe(true);
+      if (Array.isArray(turn2First.content)) {
+        const urls = turn2First.content
+          .filter((p) => p.type === "image")
+          .map((p) => p.imageUrl);
+        expect(urls).toEqual(["data:image/jpeg;base64,u10"]);
+      }
+    } finally {
+      store.close();
+    }
+  });
 });
 
 function createDeferred<T = void>(): {

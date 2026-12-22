@@ -4,15 +4,21 @@ import {
   createTelegramImageDownloader,
   DEFAULT_IMAGE_CACHE_MAX_BYTES,
   DEFAULT_IMAGE_CACHE_MAX_ENTRIES,
+  DEFAULT_IMAGE_NEGATIVE_CACHE_MAX_ENTRIES,
+  DEFAULT_IMAGE_PERMANENT_FAILURE_TTL_MS,
+  DEFAULT_IMAGE_TRANSIENT_FAILURE_TTL_MS,
   DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_IMAGES_PER_REQUEST,
   DEFAULT_MAX_PHOTO_DIMENSION,
   DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST,
   detectImageMimeType,
+  estimateImageDataUrlHeapBytes,
   type ExtractedImageAttachment,
   extractMessageMedia,
   extractReferencedImage,
   type ImageAttachmentKind,
+  type ImageDownloadErrorKind,
+  ImagePromptPrefixCache,
   resolvePromptMessagesForAgent,
   selectPhotoSize,
   SUPPORTED_IMAGE_MIME_TYPES,
@@ -28,6 +34,21 @@ const GIF89_BYTES = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01]);
 const WEBP_BYTES = new Uint8Array([
   0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
 ]);
+
+function makePngBytes(rawSize: number): Uint8Array<ArrayBuffer> {
+  const buf = new Uint8Array(rawSize);
+  buf.set(PNG_BYTES, 0);
+  return buf;
+}
+
+async function makeOkImageDownloader(att: { fileUniqueId: string }) {
+  return {
+    ok: true as const,
+    mimeType: "image/png",
+    byteLength: 1_000,
+    dataUrl: `data:image/png;base64,${att.fileUniqueId}`,
+  };
+}
 
 function makeAttachment(
   overrides: Partial<StoredAttachment> = {},
@@ -47,11 +68,19 @@ function makeAttachment(
 describe("telegram-media constants", () => {
   test("exposes expected defaults and supported mime types", () => {
     expect(DEFAULT_MAX_IMAGE_BYTES).toBe(5 * 1024 * 1024);
-    expect(DEFAULT_MAX_IMAGES_PER_REQUEST).toBe(10);
-    expect(DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST).toBe(12 * 1024 * 1024);
-    expect(DEFAULT_MAX_PHOTO_DIMENSION).toBe(1280);
-    expect(DEFAULT_IMAGE_CACHE_MAX_ENTRIES).toBe(50);
-    expect(DEFAULT_IMAGE_CACHE_MAX_BYTES).toBe(30 * 1024 * 1024);
+    expect(DEFAULT_MAX_IMAGES_PER_REQUEST).toBe(6);
+    expect(DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST).toBe(8 * 1024 * 1024);
+    expect(DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST).toBeGreaterThanOrEqual(
+      DEFAULT_MAX_IMAGE_BYTES,
+    );
+    expect(DEFAULT_MAX_PHOTO_DIMENSION).toBe(1024);
+    expect(DEFAULT_IMAGE_CACHE_MAX_ENTRIES).toBe(100);
+    expect(DEFAULT_IMAGE_CACHE_MAX_BYTES).toBe(96 * 1024 * 1024);
+    expect(DEFAULT_IMAGE_NEGATIVE_CACHE_MAX_ENTRIES).toBe(200);
+    expect(DEFAULT_IMAGE_TRANSIENT_FAILURE_TTL_MS).toBe(60_000);
+    expect(DEFAULT_IMAGE_PERMANENT_FAILURE_TTL_MS).toBe(30 * 60_000);
+    expect(estimateImageDataUrlHeapBytes(0)).toBe(0);
+    expect(estimateImageDataUrlHeapBytes(3)).toBe((4 + 32) * 2);
     expect([...SUPPORTED_IMAGE_MIME_TYPES]).toEqual([
       "image/jpeg",
       "image/png",
@@ -60,12 +89,14 @@ describe("telegram-media constants", () => {
     ]);
 
     const kind: ImageAttachmentKind = "photo";
+    const errKind: ImageDownloadErrorKind = "transient";
     const extracted: ExtractedImageAttachment = {
       kind,
       fileId: "f",
       fileUniqueId: "u",
     };
     expect(extracted.kind).toBe("photo");
+    expect(errKind).toBe("transient");
   });
 });
 
@@ -87,6 +118,13 @@ describe("selectPhotoSize", () => {
         file_size: 15_000,
       },
       {
+        file_id: "t800",
+        file_unique_id: "ut800",
+        width: 800,
+        height: 600,
+        file_size: 50_000,
+      },
+      {
         file_id: "l",
         file_unique_id: "ul",
         width: 1280,
@@ -102,7 +140,8 @@ describe("selectPhotoSize", () => {
       },
     ];
 
-    expect(selectPhotoSize(photos)?.file_id).toBe("l");
+    expect(selectPhotoSize(photos)?.file_id).toBe("t800");
+    expect(selectPhotoSize(photos, 1280)?.file_id).toBe("l");
     expect(selectPhotoSize([])).toBeUndefined();
   });
 
@@ -732,7 +771,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-pre",
           fileSize: 17,
         }),
-      ).toEqual({ ok: false, reason: "file too large" });
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
       expect(getFileCalls).toBe(0);
 
       expect(
@@ -741,7 +780,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-srv",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "file too large" });
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
 
       expect(
         await downloader({
@@ -749,7 +788,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-mp",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "missing file path" });
+      ).toEqual({ ok: false, reason: "missing file path", kind: "permanent" });
 
       expect(
         await downloader({
@@ -757,7 +796,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-hb",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "file too large" });
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
 
       expect(
         await downloader({
@@ -765,7 +804,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-sb",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "file too large" });
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
 
       expect(
         await downloader({
@@ -773,7 +812,11 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-bb",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "unsupported format" });
+      ).toEqual({
+        ok: false,
+        reason: "unsupported format",
+        kind: "permanent",
+      });
 
       expect(
         await downloader({
@@ -781,21 +824,29 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-404",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "HTTP 404" });
+      ).toEqual({ ok: false, reason: "HTTP 404", kind: "permanent" });
 
       const getFileErr = await downloader({
         fileId: "getfile-error",
         fileUniqueId: "u-ge",
         fileSize: undefined,
       });
-      expect(getFileErr).toEqual({ ok: false, reason: "download failed" });
+      expect(getFileErr).toEqual({
+        ok: false,
+        reason: "download failed",
+        kind: "transient",
+      });
 
       const fetchErr = await downloader({
         fileId: "fetch-throw",
         fileUniqueId: "u-ft",
         fileSize: undefined,
       });
-      expect(fetchErr).toEqual({ ok: false, reason: "download failed" });
+      expect(fetchErr).toEqual({
+        ok: false,
+        reason: "download failed",
+        kind: "transient",
+      });
 
       for (const call of warnSpy.mock.calls) {
         expect(call.join(" ")).not.toContain(secretToken);
@@ -870,7 +921,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-ge-enc",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "download failed" });
+      ).toEqual({ ok: false, reason: "download failed", kind: "transient" });
 
       expect(
         await downloader({
@@ -878,7 +929,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-sa",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "timeout" });
+      ).toEqual({ ok: false, reason: "timeout", kind: "transient" });
 
       expect(
         await downloader({
@@ -886,7 +937,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-sf",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "download failed" });
+      ).toEqual({ ok: false, reason: "download failed", kind: "transient" });
 
       expect(
         await downloader({
@@ -894,7 +945,7 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-cf",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "HTTP 500" });
+      ).toEqual({ ok: false, reason: "HTTP 500", kind: "transient" });
 
       expect(warnSpy).toHaveBeenCalledTimes(4);
       for (const call of warnSpy.mock.calls) {
@@ -933,7 +984,7 @@ describe("createTelegramImageDownloader", () => {
         fileUniqueId: "ubig-pre",
         fileSize: overStandardLimit,
       }),
-    ).toEqual({ ok: false, reason: "file too large" });
+    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
     expect(defaultGetFileCalls).toBe(0);
 
     // Post-getFile rejects > 20 MiB on default API root
@@ -943,7 +994,7 @@ describe("createTelegramImageDownloader", () => {
         fileUniqueId: "ubig-post",
         fileSize: undefined,
       }),
-    ).toEqual({ ok: false, reason: "file too large" });
+    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
     expect(defaultGetFileCalls).toBe(1);
 
     // Custom local Bot API root honors configured maxImageBytes > 20 MiB
@@ -1061,6 +1112,356 @@ describe("createTelegramImageDownloader", () => {
     expect(results.every((r) => r.ok)).toBe(true);
     expect(peakActiveDownloads).toBe(2);
   });
+
+  test("default LRU cache holds full active window without self-eviction and scales dynamically with maxTotalImageBytesPerRequest", async () => {
+    const twoMiB = 2 * 1024 * 1024;
+    const payload = makePngBytes(twoMiB);
+    let fetchCalls = 0;
+    let maxTotal = DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST;
+
+    const downloader = createTelegramImageDownloader({
+      botApi: {
+        async getFile(fileId) {
+          return { file_path: `${fileId}.png`, file_size: payload.byteLength };
+        },
+      },
+      token: "tok",
+      maxTotalImageBytesPerRequest: () => maxTotal,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response(payload, { status: 200 });
+      },
+    });
+
+    // 4 x 2 MiB = 8 MiB raw (~21.4 MiB UTF-16 heap) fits comfortably in 96 MiB default budget
+    for (const id of ["i1", "i2", "i3", "i4"]) {
+      const res = await downloader({ fileId: id, fileUniqueId: id });
+      expect(res.ok).toBe(true);
+    }
+    expect(fetchCalls).toBe(4);
+
+    // Re-reading the whole active window hits cache with zero re-downloads
+    for (const id of ["i1", "i2", "i3", "i4"]) {
+      const res = await downloader({ fileId: id, fileUniqueId: id });
+      expect(res.ok).toBe(true);
+    }
+    expect(fetchCalls).toBe(4);
+
+    // Raising maxTotalImageBytesPerRequest scales auto cache budget dynamically
+    maxTotal = 20 * 1024 * 1024; // ~53.3 MiB heap * 2 = ~106.7 MiB auto budget (> 96 MiB)
+    for (let idx = 5; idx <= 19; idx += 1) {
+      const id = `i${idx}`;
+      const res = await downloader({ fileId: id, fileUniqueId: id });
+      expect(res.ok).toBe(true);
+    }
+    expect(fetchCalls).toBe(19);
+    // Oldest entry i1 (~5.3 MiB heap) is still cached within the scaled ~106.7 MiB budget (19 * 5.33 ≈ 101.3 MiB)
+    const recheck = await downloader({ fileId: "i1", fileUniqueId: "i1" });
+    expect(recheck.ok).toBe(true);
+    expect(fetchCalls).toBe(19);
+  });
+
+  test("returns too_large on positive cache hit when maxImageBytes is lowered", async () => {
+    let maxBytes = 1_000;
+    let fetchCalls = 0;
+    const payload = new Uint8Array(100);
+    payload.set(PNG_BYTES, 0);
+
+    const downloader = createTelegramImageDownloader({
+      botApi: {
+        async getFile(fileId) {
+          return { file_path: `${fileId}.png`, file_size: payload.byteLength };
+        },
+      },
+      token: "tok",
+      maxImageBytes: () => maxBytes,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response(payload, { status: 200 });
+      },
+    });
+
+    expect((await downloader({ fileId: "f1", fileUniqueId: "u1" })).ok).toBe(
+      true,
+    );
+    expect(fetchCalls).toBe(1);
+
+    maxBytes = 50;
+    expect(await downloader({ fileId: "f1", fileUniqueId: "u1" })).toEqual({
+      ok: false,
+      reason: "file too large",
+      kind: "too_large",
+    });
+    // Did not re-download from Telegram
+    expect(fetchCalls).toBe(1);
+  });
+
+  test("negative-caches transient, permanent, and too_large failures with TTLs, admin limit recovery, and bounded LRU without evicting images", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    let now = 1_000;
+    let maxImageBytes = 100;
+    let transientShouldSucceed = false;
+    const counts = new Map<string, number>();
+    const bump = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
+
+    const okBytes = new Uint8Array(20);
+    okBytes.set(PNG_BYTES, 0);
+
+    try {
+      const downloader = createTelegramImageDownloader({
+        botApi: {
+          async getFile(fileId) {
+            bump(`getFile:${fileId}`);
+            if (fileId === "tg-too-big") {
+              const err = new Error("Bad Request: file is too big") as Error & {
+                error_code: number;
+              };
+              err.error_code = 400;
+              throw err;
+            }
+            if (fileId === "tg-400") {
+              const err = new Error("Bad Request: invalid file_id") as Error & {
+                error_code: number;
+              };
+              err.error_code = 400;
+              throw err;
+            }
+            return { file_path: `${fileId}.bin` };
+          },
+        },
+        token: "tok",
+        maxImageBytes: () => maxImageBytes,
+        cacheMaxEntries: 1,
+        negativeCacheMaxEntries: 2,
+        transientFailureTtlMs: 1_000,
+        permanentFailureTtlMs: 10_000,
+        nowMs: () => now,
+        fetchImpl: async (url) => {
+          const urlStr = String(url);
+          if (urlStr.endsWith("transient.bin")) {
+            bump("fetch:transient");
+            if (transientShouldSucceed) {
+              return new Response(okBytes, { status: 200 });
+            }
+            return new Response(null, { status: 503 });
+          }
+          if (urlStr.endsWith("bad-fmt.bin")) {
+            bump("fetch:bad-fmt");
+            return new Response(new TextEncoder().encode("not-an-image"), {
+              status: 200,
+            });
+          }
+          if (urlStr.endsWith("http-404.bin")) {
+            bump("fetch:http-404");
+            return new Response(null, { status: 404 });
+          }
+          if (urlStr.endsWith("resizable.bin")) {
+            bump("fetch:resizable");
+            const big = new Uint8Array(150);
+            big.set(PNG_BYTES, 0);
+            return new Response(big, { status: 200 });
+          }
+          if (urlStr.endsWith("good.bin")) {
+            bump("fetch:good");
+            return new Response(okBytes, { status: 200 });
+          }
+          return new Response(null, { status: 404 });
+        },
+      });
+
+      // Cache one real image first
+      expect(
+        (await downloader({ fileId: "good", fileUniqueId: "u-good" })).ok,
+      ).toBe(true);
+      expect(counts.get("fetch:good")).toBe(1);
+
+      // Transient 503 is cached until transientFailureTtlMs expires
+      expect(
+        await downloader({ fileId: "transient", fileUniqueId: "u-tr" }),
+      ).toEqual({ ok: false, reason: "HTTP 503", kind: "transient" });
+      expect(
+        await downloader({ fileId: "transient", fileUniqueId: "u-tr" }),
+      ).toEqual({ ok: false, reason: "HTTP 503", kind: "transient" });
+      expect(counts.get("fetch:transient")).toBe(1);
+
+      // After transient TTL expires, retries and succeeds
+      now += 1_000;
+      transientShouldSucceed = true;
+      expect(
+        (await downloader({ fileId: "transient", fileUniqueId: "u-tr" })).ok,
+      ).toBe(true);
+      expect(counts.get("fetch:transient")).toBe(2);
+
+      // Permanent failures survive past transient TTL
+      expect(
+        await downloader({ fileId: "bad-fmt", fileUniqueId: "u-fmt" }),
+      ).toEqual({
+        ok: false,
+        reason: "unsupported format",
+        kind: "permanent",
+      });
+      expect(
+        await downloader({ fileId: "http-404", fileUniqueId: "u-404" }),
+      ).toEqual({ ok: false, reason: "HTTP 404", kind: "permanent" });
+      now += 2_000;
+      expect(
+        await downloader({ fileId: "bad-fmt", fileUniqueId: "u-fmt" }),
+      ).toEqual({
+        ok: false,
+        reason: "unsupported format",
+        kind: "permanent",
+      });
+      expect(
+        await downloader({ fileId: "http-404", fileUniqueId: "u-404" }),
+      ).toEqual({ ok: false, reason: "HTTP 404", kind: "permanent" });
+      expect(counts.get("fetch:bad-fmt")).toBe(1);
+      expect(counts.get("fetch:http-404")).toBe(1);
+
+      // Negative cache LRU capacity = 2: adding tg-400 evicts u-fmt
+      expect(
+        await downloader({ fileId: "tg-400", fileUniqueId: "u-tg400" }),
+      ).toEqual({ ok: false, reason: "download failed", kind: "permanent" });
+      expect(counts.get("getFile:tg-400")).toBe(1);
+      expect(
+        await downloader({ fileId: "tg-400", fileUniqueId: "u-tg400" }),
+      ).toEqual({ ok: false, reason: "download failed", kind: "permanent" });
+      expect(counts.get("getFile:tg-400")).toBe(1);
+
+      // u-fmt was evicted so it retries
+      expect(
+        await downloader({ fileId: "bad-fmt", fileUniqueId: "u-fmt" }),
+      ).toEqual({
+        ok: false,
+        reason: "unsupported format",
+        kind: "permanent",
+      });
+      expect(counts.get("fetch:bad-fmt")).toBe(2);
+
+      // too_large cached while maxImageBytes unchanged; retried immediately when raised
+      expect(
+        await downloader({ fileId: "resizable", fileUniqueId: "u-res" }),
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      expect(
+        await downloader({ fileId: "resizable", fileUniqueId: "u-res" }),
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      expect(counts.get("fetch:resizable")).toBe(1);
+
+      maxImageBytes = 200;
+      expect(
+        (await downloader({ fileId: "resizable", fileUniqueId: "u-res" })).ok,
+      ).toBe(true);
+      expect(counts.get("fetch:resizable")).toBe(2);
+
+      // Telegram server-side 400 "file is too big" stays cached even after raising maxImageBytes
+      expect(
+        await downloader({ fileId: "tg-too-big", fileUniqueId: "u-tgbig" }),
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      maxImageBytes = 10_000;
+      expect(
+        await downloader({ fileId: "tg-too-big", fileUniqueId: "u-tgbig" }),
+      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      expect(counts.get("getFile:tg-too-big")).toBe(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("negative cache entries never evict positive cached images", async () => {
+    let fetchCalls = 0;
+    const downloader = createTelegramImageDownloader({
+      botApi: {
+        async getFile(fileId) {
+          return { file_path: `${fileId}.png` };
+        },
+      },
+      token: "tok",
+      cacheMaxEntries: 1,
+      negativeCacheMaxEntries: 5,
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("real.png")) {
+          fetchCalls += 1;
+          return new Response(PNG_BYTES, { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+
+    expect(
+      (await downloader({ fileId: "real", fileUniqueId: "u-real" })).ok,
+    ).toBe(true);
+    expect(fetchCalls).toBe(1);
+
+    for (let i = 0; i < 5; i += 1) {
+      expect(
+        (await downloader({ fileId: `miss-${i}`, fileUniqueId: `u-miss-${i}` }))
+          .ok,
+      ).toBe(false);
+    }
+
+    expect(
+      (await downloader({ fileId: "real", fileUniqueId: "u-real" })).ok,
+    ).toBe(true);
+    expect(fetchCalls).toBe(1);
+  });
+
+  test("keeps too_large negative cache entry for intermediate maxImageBytes raises below knownFileSize and retries once maxImageBytes >= knownFileSize", async () => {
+    let maxImageBytes = 100;
+    let getFileCalls = 0;
+    let fetchCalls = 0;
+    const payload = makePngBytes(250);
+
+    const downloader = createTelegramImageDownloader({
+      botApi: {
+        async getFile(fileId) {
+          getFileCalls += 1;
+          return { file_path: `${fileId}.png`, file_size: 250 };
+        },
+      },
+      token: "tok",
+      maxImageBytes: () => maxImageBytes,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response(payload, { status: 200 });
+      },
+    });
+
+    // Initial failure: knownFileSize = 250, observedMaxImageBytes = 100
+    expect(
+      await downloader({
+        fileId: "mid-big",
+        fileUniqueId: "u-mid-big",
+        fileSize: 250,
+      }),
+    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+    expect(getFileCalls).toBe(0);
+    expect(fetchCalls).toBe(0);
+
+    // Raise to 200 (observed < newMax < knownFileSize) -> stays cached, still no getFile/fetch
+    maxImageBytes = 200;
+    expect(
+      await downloader({
+        fileId: "mid-big",
+        fileUniqueId: "u-mid-big",
+        fileSize: undefined,
+      }),
+    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+    expect(getFileCalls).toBe(0);
+    expect(fetchCalls).toBe(0);
+
+    // Raise to 250 (>= knownFileSize) -> evicts negative entry and downloads
+    maxImageBytes = 250;
+    expect(
+      (
+        await downloader({
+          fileId: "mid-big",
+          fileUniqueId: "u-mid-big",
+          fileSize: undefined,
+        })
+      ).ok,
+    ).toBe(true);
+    expect(getFileCalls).toBe(1);
+    expect(fetchCalls).toBe(1);
+  });
 });
 
 describe("resolvePromptMessagesForAgent", () => {
@@ -1142,8 +1543,8 @@ describe("resolvePromptMessagesForAgent", () => {
       },
     });
 
-    // Priority queue: u1 (pinned, 1000B) + u3 (newest, 1000B) fit within 2500B;
-    // u4 fails ("timeout"); u2 (middle) exceeds 2500B total cap -> [image omitted]
+    // Earlier message resolves chronologically: u1 (1000B) and u2 (1000B) fit within 2500B;
+    // u3 exceeds 2500B total cap -> [image omitted]; u4 (tail) fails ("timeout").
     expect(resolved).toEqual([
       {
         role: "user",
@@ -1154,14 +1555,15 @@ describe("resolvePromptMessagesForAgent", () => {
             imageUrl: "data:image/png;base64,u1",
             detail: "auto",
           },
-          {
-            type: "text",
-            text: "Bob: [photo] middle\n[image omitted]\nCara: [photo] newest",
-          },
+          { type: "text", text: "Bob: [photo] middle" },
           {
             type: "image",
-            imageUrl: "data:image/png;base64,u3",
+            imageUrl: "data:image/png;base64,u2",
             detail: "auto",
+          },
+          {
+            type: "text",
+            text: "Cara: [photo] newest\n[image omitted]",
           },
         ],
       },
@@ -1217,9 +1619,9 @@ describe("resolvePromptMessagesForAgent", () => {
       },
     });
 
-    // Priority order is newest first: batch 1 downloads u6 and u5 (2000B == maxTotalBytes) -> early stop!
+    // Unpinned tail images resolve chronologically: batch 1 downloads u1 and u2 (2000B == maxTotalBytes) -> early stop!
     expect(peakActive).toBe(2);
-    expect(downloadedIds).toEqual(["u6", "u5"]);
+    expect(downloadedIds).toEqual(["u1", "u2"]);
 
     const parts = resolved[0]?.content;
     expect(Array.isArray(parts)).toBe(true);
@@ -1228,8 +1630,8 @@ describe("resolvePromptMessagesForAgent", () => {
         .filter((p) => p.type === "image")
         .map((p) => p.imageUrl);
       expect(imageUrls).toEqual([
-        "data:image/png;base64,u5",
-        "data:image/png;base64,u6",
+        "data:image/png;base64,u1",
+        "data:image/png;base64,u2",
       ]);
     }
   });
@@ -1372,13 +1774,8 @@ describe("resolvePromptMessagesForAgent", () => {
     const resolved = await resolvePromptMessagesForAgent(messages, {
       pinnedTelegramMessageId: 50,
       pinnedEventSeq: 12,
-      maxImagesPerRequest: 3,
-      downloader: async (att) => ({
-        ok: true,
-        mimeType: "image/png",
-        byteLength: 100,
-        dataUrl: `data:image/png;base64,${att.fileUniqueId}`,
-      }),
+      maxImagesPerRequest: 2,
+      downloader: makeOkImageDownloader,
     });
 
     const parts = resolved[0]?.content;
@@ -1390,8 +1787,642 @@ describe("resolvePromptMessagesForAgent", () => {
       expect(imageUrls).toEqual([
         "data:image/png;base64,u-reply-match",
         "data:image/png;base64,u-ext-seq",
-        "data:image/png;base64,u-newest-unpinned",
       ]);
     }
+  });
+
+  test("keeps earlier multimodal prefix stable under cap pressure and re-attaches omitted reply-pinned photos at the tail", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    const scopeKey = "-1001:0";
+    const okDownloader = makeOkImageDownloader;
+
+    const msg0: PromptMessage = {
+      role: "user",
+      content: "Turn 1 images",
+      parts: [
+        { type: "text", text: "Alice: first" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 101,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+        { type: "text", text: "Bob: second" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 2,
+            eventSeq: 2,
+            telegramMessageId: 102,
+            fileId: "f2",
+            fileUniqueId: "u2",
+          }),
+        },
+      ],
+    };
+
+    // Turn 1: maxImages=1 includes u1, omits u2
+    const turn1 = await resolvePromptMessagesForAgent([msg0], {
+      downloader: okDownloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+    expect(turn1).toEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Alice: first" },
+          {
+            type: "image",
+            imageUrl: "data:image/png;base64,u1",
+            detail: "auto",
+          },
+          { type: "text", text: "Bob: second\n[image omitted]" },
+        ],
+      },
+    ]);
+
+    const assistant1: PromptMessage = { role: "assistant", content: "Seen" };
+    const turn2UserReplyIncluded: PromptMessage = {
+      role: "user",
+      content: "Cara: replying to first",
+    };
+
+    // Turn 2: reply to already-included u1 does not mutate msg0 or duplicate u1
+    const turn2 = await resolvePromptMessagesForAgent(
+      [msg0, assistant1, turn2UserReplyIncluded],
+      {
+        downloader: okDownloader,
+        pinnedTelegramMessageId: 101,
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(turn2[0]).toEqual(turn1[0]);
+    expect(turn2[2]).toEqual({
+      role: "user",
+      content: "Cara: replying to first",
+    });
+
+    const assistant2: PromptMessage = { role: "assistant", content: "Ok" };
+    const turn3UserReplyOmitted: PromptMessage = {
+      role: "user",
+      content: "Dan: look at second",
+    };
+
+    // Turn 3: reply to omitted u2 keeps msg0 immutable and re-attaches u2 at tail
+    const turn3 = await resolvePromptMessagesForAgent(
+      [
+        msg0,
+        assistant1,
+        turn2UserReplyIncluded,
+        assistant2,
+        turn3UserReplyOmitted,
+      ],
+      {
+        downloader: okDownloader,
+        pinnedTelegramMessageId: 102,
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(turn3[0]).toEqual(turn1[0]);
+    expect(turn3[2]).toEqual(turn2[2]);
+    expect(turn3[4]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Dan: look at second\n[replied photo]" },
+        {
+          type: "image",
+          imageUrl: "data:image/png;base64,u2",
+          detail: "auto",
+        },
+      ],
+    });
+
+    // Turn 4: replying to u2 again keeps turn3's tail message identical and does not duplicate u2
+    const assistant3: PromptMessage = { role: "assistant", content: "Got it" };
+    const turn4User: PromptMessage = {
+      role: "user",
+      content: "Eve: follow up on second",
+    };
+    const turn4 = await resolvePromptMessagesForAgent(
+      [
+        msg0,
+        assistant1,
+        turn2UserReplyIncluded,
+        assistant2,
+        turn3UserReplyOmitted,
+        assistant3,
+        turn4User,
+      ],
+      {
+        downloader: okDownloader,
+        pinnedTelegramMessageId: 102,
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(turn4[0]).toEqual(turn1[0]);
+    expect(turn4[4]).toEqual(turn3[4]);
+    expect(turn4[6]).toEqual({
+      role: "user",
+      content: "Eve: follow up on second",
+    });
+  });
+
+  test("pins transient failure placeholders for the epoch and resets after scopeKey epoch bump", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    let recovered = false;
+    const downloader = async (att: { fileUniqueId: string }) => {
+      if (!recovered) {
+        return {
+          ok: false as const,
+          reason: "HTTP 503",
+          kind: "transient" as const,
+        };
+      }
+      return {
+        ok: true as const,
+        mimeType: "image/png",
+        byteLength: 100,
+        dataUrl: `data:image/png;base64,${att.fileUniqueId}`,
+      };
+    };
+
+    const msg0: PromptMessage = {
+      role: "user",
+      content: "photo",
+      parts: [
+        { type: "text", text: "Alice: photo" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 10,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+      ],
+    };
+
+    const turn1 = await resolvePromptMessagesForAgent([msg0], {
+      downloader,
+      prefixCache,
+      prefixScopeKey: "-1001:0",
+    });
+    expect(turn1[0]).toEqual({
+      role: "user",
+      content: "Alice: photo\n[image unavailable: HTTP 503]",
+    });
+
+    // Downloader recovers, but same epoch stays immutable
+    recovered = true;
+    const turn2 = await resolvePromptMessagesForAgent(
+      [
+        msg0,
+        { role: "assistant", content: "ok" },
+        { role: "user", content: "next" },
+      ],
+      {
+        downloader,
+        prefixCache,
+        prefixScopeKey: "-1001:0",
+      },
+    );
+    expect(turn2[0]).toEqual(turn1[0]);
+
+    // After epoch bump (compaction / /clear), slot resolves fresh
+    const newEpoch = await resolvePromptMessagesForAgent([msg0], {
+      downloader,
+      prefixCache,
+      prefixScopeKey: "-1001:1",
+    });
+    expect(newEpoch[0]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Alice: photo" },
+        {
+          type: "image",
+          imageUrl: "data:image/png;base64,u1",
+          detail: "auto",
+        },
+      ],
+    });
+  });
+
+  test("shares epoch budget cleanly between incremental steering tail and subsequent full-snapshot turn", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    const scopeKey = "-1001:0";
+    const downloader = makeOkImageDownloader;
+
+    const msg0: PromptMessage = {
+      role: "user",
+      content: "first",
+      parts: [
+        { type: "text", text: "first" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 1,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+      ],
+    };
+    const steeredMsg: PromptMessage = {
+      role: "user",
+      content: "steered",
+      parts: [
+        { type: "text", text: "steered" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 2,
+            eventSeq: 2,
+            telegramMessageId: 2,
+            fileId: "f2",
+            fileUniqueId: "u2",
+          }),
+        },
+      ],
+    };
+
+    const initial = await resolvePromptMessagesForAgent([msg0], {
+      downloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+    expect(Array.isArray(initial[0]?.content)).toBe(true);
+
+    // Steering follow-up sees u1 already consumed the 1-image epoch budget -> omitted
+    const steered = await resolvePromptMessagesForAgent([steeredMsg], {
+      downloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+      isIncrementalTail: true,
+    });
+    expect(steered).toEqual([
+      {
+        role: "user",
+        content: "steered\n[image omitted]",
+      },
+    ]);
+
+    // Next full-snapshot turn replays both committed decisions identically
+    const nextTurn = await resolvePromptMessagesForAgent(
+      [
+        msg0,
+        steeredMsg,
+        { role: "assistant", content: "done" },
+        { role: "user", content: "later" },
+      ],
+      {
+        downloader,
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(nextTurn[0]).toEqual(initial[0]);
+    expect(nextTurn[1]).toEqual(steered[0]);
+  });
+
+  test("prioritizes pinned tail image ahead of unpinned earlier images on a cold scope", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    const messages: PromptMessage[] = [
+      {
+        role: "user",
+        content: "old photo",
+        parts: [
+          { type: "text", text: "Alice: old" },
+          {
+            type: "image",
+            attachment: makeAttachment({
+              id: 1,
+              eventSeq: 1,
+              telegramMessageId: 100,
+              fileId: "f-old",
+              fileUniqueId: "u-old",
+            }),
+          },
+        ],
+      },
+      { role: "assistant", content: "ok" },
+      {
+        role: "user",
+        content: "trigger photo",
+        parts: [
+          { type: "text", text: "Bob: trigger" },
+          {
+            type: "image",
+            attachment: makeAttachment({
+              id: 2,
+              eventSeq: 3,
+              telegramMessageId: 102,
+              fileId: "f-trig",
+              fileUniqueId: "u-trig",
+            }),
+          },
+        ],
+      },
+    ];
+
+    const resolved = await resolvePromptMessagesForAgent(messages, {
+      downloader: makeOkImageDownloader,
+      pinnedEventSeq: 3,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: "-1001:2",
+    });
+
+    expect(resolved[0]).toEqual({
+      role: "user",
+      content: "Alice: old\n[image omitted]",
+    });
+    expect(resolved[2]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Bob: trigger" },
+        {
+          type: "image",
+          imageUrl: "data:image/png;base64,u-trig",
+          detail: "auto",
+        },
+      ],
+    });
+  });
+
+  test("counts committed tail re-attachments toward usedImages on full-snapshot turns identically to isIncrementalTail", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    const scopeKey = "-1001:0";
+    const msg0: PromptMessage = {
+      role: "user",
+      content: "old two",
+      parts: [
+        { type: "text", text: "first" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 10,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+        { type: "text", text: "second" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 2,
+            eventSeq: 2,
+            telegramMessageId: 11,
+            fileId: "f2",
+            fileUniqueId: "u2",
+          }),
+        },
+      ],
+    };
+    const msg1: PromptMessage = { role: "assistant", content: "ok" };
+    const msg2: PromptMessage = { role: "user", content: "reply to second" };
+
+    // Turn 1: u1 included (1/1), u2 omitted
+    await resolvePromptMessagesForAgent([msg0], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+
+    // Turn 2: reply to u2 re-attaches u2 at msg2 (committed tail re-attachment)
+    await resolvePromptMessagesForAgent([msg0, msg1, msg2], {
+      downloader: makeOkImageDownloader,
+      pinnedTelegramMessageId: 11,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+
+    // Turn 3: new photo msg4 with maxImagesPerRequest: 2 -> u1 (slot) + u2 (tail) = 2 already used!
+    const msg4: PromptMessage = {
+      role: "user",
+      content: "new photo",
+      parts: [
+        { type: "text", text: "new photo" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 3,
+            eventSeq: 5,
+            telegramMessageId: 15,
+            fileId: "f3",
+            fileUniqueId: "u3",
+          }),
+        },
+      ],
+    };
+
+    const fullSnapshot = await resolvePromptMessagesForAgent(
+      [msg0, msg1, msg2, { role: "assistant", content: "noted" }, msg4],
+      {
+        downloader: makeOkImageDownloader,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 5_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(fullSnapshot[4]).toEqual({
+      role: "user",
+      content: "new photo\n[image omitted]",
+    });
+
+    // Fresh scope check: steering tail sees the exact same 2/2 cap enforcement
+    const steeredCache = new ImagePromptPrefixCache();
+    await resolvePromptMessagesForAgent([msg0], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache: steeredCache,
+      prefixScopeKey: scopeKey,
+    });
+    await resolvePromptMessagesForAgent([msg0, msg1, msg2], {
+      downloader: makeOkImageDownloader,
+      pinnedTelegramMessageId: 11,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache: steeredCache,
+      prefixScopeKey: scopeKey,
+    });
+    const steered = await resolvePromptMessagesForAgent([msg4], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache: steeredCache,
+      prefixScopeKey: scopeKey,
+      isIncrementalTail: true,
+    });
+    expect(steered[0]).toEqual(fullSnapshot[4]);
+  });
+
+  test("prunes superseded slots on full-snapshot calls including when the last image is removed", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    const scopeKey = "-1001:0";
+    const originalImg: PromptMessage = {
+      role: "user",
+      content: "photo",
+      parts: [
+        { type: "text", text: "photo" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 10,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+      ],
+    };
+
+    await resolvePromptMessagesForAgent([originalImg], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+    expect(prefixCache.getScope(scopeKey)?.slots.size).toBe(1);
+
+    // Edit superseded the only image away -> full snapshot has 0 images
+    await resolvePromptMessagesForAgent(
+      [{ role: "user", content: "edited text only" }],
+      {
+        downloader: makeOkImageDownloader,
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 5_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(prefixCache.getScope(scopeKey)?.slots.size).toBe(0);
+
+    // Steering follow-up now gets the freed 1-image slot
+    const replacementImg: PromptMessage = {
+      role: "user",
+      content: "new",
+      parts: [
+        { type: "text", text: "new" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 2,
+            eventSeq: 2,
+            telegramMessageId: 11,
+            fileId: "f2",
+            fileUniqueId: "u2",
+          }),
+        },
+      ],
+    };
+    const steered = await resolvePromptMessagesForAgent([replacementImg], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 1,
+      maxTotalImageBytesPerRequest: 5_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+      isIncrementalTail: true,
+    });
+    expect(steered[0]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "new" },
+        {
+          type: "image",
+          imageUrl: "data:image/png;base64,u2",
+          detail: "auto",
+        },
+      ],
+    });
+  });
+
+  test("leaves prefixCache untouched when imagesEnabled is false", async () => {
+    const prefixCache = new ImagePromptPrefixCache();
+    const scopeKey = "-1001:0";
+    const msg0: PromptMessage = {
+      role: "user",
+      content: "photo",
+      parts: [
+        { type: "text", text: "photo" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 10,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+      ],
+    };
+
+    // Pre-populate scope
+    await resolvePromptMessagesForAgent([msg0], {
+      downloader: makeOkImageDownloader,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+    const before = prefixCache.snapshotScope(scopeKey);
+    expect(before?.slots.size).toBe(1);
+
+    // Disable images and pass a text-only snapshot
+    const res = await resolvePromptMessagesForAgent(
+      [{ role: "user", content: "text only" }],
+      {
+        downloader: makeOkImageDownloader,
+        imagesEnabled: false,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(res).toEqual([{ role: "user", content: "text only" }]);
+    expect(prefixCache.snapshotScope(scopeKey)).toEqual(before);
+
+    // Uncached scope also stays unallocated
+    await resolvePromptMessagesForAgent([msg0], {
+      downloader: makeOkImageDownloader,
+      imagesEnabled: false,
+      prefixCache,
+      prefixScopeKey: "-1001:99",
+    });
+    expect(prefixCache.getScope("-1001:99")).toBeUndefined();
   });
 });
