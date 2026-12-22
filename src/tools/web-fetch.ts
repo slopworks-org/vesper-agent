@@ -40,6 +40,7 @@ function normalizeDomainList(
     seen.add(normalized);
     unique.push(normalized);
   }
+  unique.sort();
   return unique;
 }
 

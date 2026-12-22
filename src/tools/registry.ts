@@ -203,7 +203,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       const enabledServers = mcpStore
         .list()
         .filter((server) => server.enabled)
-        .toSorted((a, b) => a.id.localeCompare(b.id));
+        .toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
       for (const server of enabledServers) {
         let discovered = server.cachedTools;

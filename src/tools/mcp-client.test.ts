@@ -372,16 +372,16 @@ describe("discoverMcpTools and callMcpTool", () => {
 
     expect(tools).toEqual([
       {
+        name: "create_issue",
+        description: "Create an issue",
+      },
+      {
         name: "list_issues",
         description: "List issues",
         inputSchema: {
           type: "object",
           properties: { team: { type: "string" } },
         },
-      },
-      {
-        name: "create_issue",
-        description: "Create an issue",
       },
     ]);
 
