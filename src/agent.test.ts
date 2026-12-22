@@ -1,4 +1,9 @@
-import { OpenRouter, type Tool, tool } from "@openrouter/agent";
+import {
+  executeNextTurnParamsFunctions,
+  OpenRouter,
+  type Tool,
+  tool,
+} from "@openrouter/agent";
 import { describe, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 import {
@@ -541,6 +546,7 @@ describe("createAgent", () => {
       expect(instructions).toContain(
         "Reply only to the latest `[Triggering message]`",
       );
+      expect(instructions).toContain("[Follow-up message]");
       expect(instructions).toContain("bare mention/callout");
       expect(instructions).toContain(
         "immediately preceding relevant message or question",
@@ -3196,6 +3202,266 @@ describe("createAgent tool integration", () => {
       // Attempt 4 stripped reasoning after symbolic 422
       expect(JSON.stringify(requests[3]?.input)).not.toContain("input_image");
       expect(requests[3]?.reasoning).toBeUndefined();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  test("wraps client tools with nextTurnParams.input steering, composes with existing hooks, and avoids double-consumption across tools", async () => {
+    const steeringQueue: Array<{ role: "user"; content: string }[]> = [
+      [{ role: "user", content: "[Follow-up message]\nAlice: also check B" }],
+    ];
+    let existingHookCalls = 0;
+
+    const toolA = tool({
+      name: "tool_a",
+      description: "First tool with existing nextTurnParams.input",
+      inputSchema: z.object({ q: z.string() }),
+      execute: async ({ q }) => `result:${q}`,
+      nextTurnParams: {
+        input: (_params, context) => {
+          existingHookCalls += 1;
+          const items = Array.isArray(context.input) ? context.input : [];
+          return [
+            ...items,
+            {
+              type: "message" as const,
+              role: "user" as const,
+              content: "from-existing-hook",
+            },
+          ];
+        },
+      },
+    });
+    const toolB = tool({
+      name: "tool_b",
+      description: "Second tool in same round",
+      inputSchema: z.object({ id: z.string() }),
+      execute: async ({ id }) => `item:${id}`,
+    });
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply() {
+        return {
+          tools: [toolA, toolB],
+          maxSteps: 4,
+          timeoutMs: 5_000,
+          builtinCount: 2,
+          mcpToolCount: 0,
+          capabilities: {
+            webSearch: true,
+            urlFetch: false,
+            reminders: false,
+            mcp: false,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    let computedNextInput: unknown;
+    const agent = createAgent(
+      { apiKey: "test-key", model: DEFAULT_MODEL, toolRegistry },
+      {
+        callModel(request) {
+          return {
+            async getText() {
+              const computed = await executeNextTurnParamsFunctions(
+                [
+                  { id: "c1", name: "tool_a", arguments: { q: "x" } },
+                  { id: "c2", name: "tool_b", arguments: { id: "y" } },
+                ],
+                [...(request.tools ?? [])],
+                { input: request.input },
+              );
+              computedNextInput = computed.input;
+              return "Steered final answer";
+            },
+          };
+        },
+      },
+    );
+
+    const answer = await agent.reply({
+      sessionId: "tg:-1001",
+      cacheKey: "tg:-1001:e1",
+      messages: [
+        { role: "user", content: "[Triggering message]\nAlice: check A" },
+      ],
+      toolContext: {
+        threadKey: "-1001",
+        chatId: -1001,
+        topicId: null,
+        messageId: 1,
+        senderId: 10,
+        senderName: "Alice",
+        isOwner: false,
+      },
+      consumeSteeringMessages: async () => steeringQueue.shift() ?? [],
+    });
+
+    expect(answer).toBe("Steered final answer");
+    expect(existingHookCalls).toBe(1);
+    expect(computedNextInput).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: "[Triggering message]\nAlice: check A",
+      },
+      {
+        type: "message",
+        role: "user",
+        content: "from-existing-hook",
+      },
+      {
+        type: "message",
+        role: "user",
+        content: "[Follow-up message]\nAlice: also check B",
+      },
+    ]);
+  });
+
+  test("preserves consumed steering messages across 429 retry and strips steered images on vision fallback", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const requests: ModelCallRequest[] = [];
+    const steeringQueue: Array<
+      Array<{
+        role: "user";
+        content: Array<
+          { type: "text"; text: string } | { type: "image"; imageUrl: string }
+        >;
+      }>
+    > = [
+      [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "[Follow-up message]\nAlice: [photo] see this",
+            },
+            { type: "image", imageUrl: "data:image/png;base64,STEERED" },
+          ],
+        },
+      ],
+    ];
+
+    const searchTool = tool({
+      name: "web_search",
+      description: "Read-only search",
+      inputSchema: z.object({ query: z.string() }),
+      execute: async () => "ok",
+    });
+
+    const toolRegistry: ToolRegistry = {
+      async resolveForReply() {
+        return {
+          tools: [searchTool],
+          maxSteps: 4,
+          timeoutMs: 5_000,
+          builtinCount: 1,
+          mcpToolCount: 0,
+          capabilities: {
+            webSearch: true,
+            urlFetch: false,
+            reminders: false,
+            mcp: false,
+          },
+        };
+      },
+      async testMcpServer() {
+        return null;
+      },
+    };
+
+    let attempt = 0;
+    try {
+      const agent = createAgent(
+        {
+          apiKey: "test-key",
+          model: DEFAULT_MODEL,
+          toolRegistry,
+          rateLimitMaxRetries: 2,
+          rateLimitBaseDelayMs: 1,
+          sleep: async () => {},
+        },
+        {
+          callModel(request) {
+            requests.push(request);
+            attempt += 1;
+            const current = attempt;
+            return {
+              async getText() {
+                if (current === 1) {
+                  // Simulate tool round consuming the multimodal steering message, then hitting 429.
+                  await executeNextTurnParamsFunctions(
+                    [
+                      {
+                        id: "c1",
+                        name: "web_search",
+                        arguments: { query: "q" },
+                      },
+                    ],
+                    [...(request.tools ?? [])],
+                    { input: request.input },
+                  );
+                  const err = new Error("Rate limited") as Error & {
+                    statusCode?: number;
+                  };
+                  err.statusCode = 429;
+                  throw err;
+                }
+                if (current === 2) {
+                  // Attempt 2 retries with the steered image still present, then gets 400 vision rejection.
+                  const err = new Error("Images unsupported") as Error & {
+                    statusCode?: number;
+                  };
+                  err.statusCode = 400;
+                  throw err;
+                }
+                return "Recovered with stripped steered image";
+              },
+            };
+          },
+        },
+      );
+
+      const answer = await agent.reply({
+        sessionId: "tg:-1001",
+        cacheKey: "tg:-1001:e1",
+        messages: [
+          { role: "user", content: "[Triggering message]\nAlice: check this" },
+        ],
+        toolContext: {
+          threadKey: "-1001",
+          chatId: -1001,
+          topicId: null,
+          messageId: 1,
+          senderId: 10,
+          senderName: "Alice",
+          isOwner: false,
+        },
+        consumeSteeringMessages: async () => steeringQueue.shift() ?? [],
+      });
+
+      expect(answer).toBe("Recovered with stripped steered image");
+      expect(requests).toHaveLength(3);
+      // Attempt 1 had only the initial text-only prompt.
+      expect(requests[0]?.input).toHaveLength(1);
+      // Attempt 2 (after 429) retained the previously consumed steered message WITH its image.
+      expect(requests[1]?.input).toHaveLength(2);
+      expect(JSON.stringify(requests[1]?.input[1])).toContain("input_image");
+      expect(JSON.stringify(requests[1]?.input[1])).toContain("STEERED");
+      // Attempt 3 (after 400 vision rejection) retained the steered message with image stripped.
+      expect(requests[2]?.input).toHaveLength(2);
+      expect(JSON.stringify(requests[2]?.input[1])).not.toContain(
+        "input_image",
+      );
+      expect(JSON.stringify(requests[2]?.input[1])).toContain(
+        "[image omitted: model could not process attached image]",
+      );
     } finally {
       warnSpy.mockRestore();
     }

@@ -4,6 +4,7 @@ import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
 import { RuntimeSettingsStore } from "./admin/settings-store.ts";
 import type {
   Agent,
+  AgentMessage,
   AgentReplyRequest,
   AgentSummarizeRequest,
 } from "./agent.ts";
@@ -325,6 +326,7 @@ describe("createBot", () => {
           sessionId: "tg:-1001",
           cacheKey: "tg:-1001:e1",
           botUsername: "vesper_agent_bot",
+          consumeSteeringMessages: expect.any(Function),
           messages: [
             {
               role: "user",
@@ -536,6 +538,7 @@ describe("createBot", () => {
           sessionId: "tg:-1001:77",
           cacheKey: "tg:-1001:77:e1",
           botUsername: "vesper_agent_bot",
+          consumeSteeringMessages: expect.any(Function),
           messages: [
             {
               role: "user",
@@ -7998,6 +8001,1218 @@ describe("voice messages lazy transcription", () => {
     } finally {
       stdStore.close();
       customStore.close();
+    }
+  });
+});
+
+describe("same-author message coalescing and mid-tool-loop steering", () => {
+  test("Phase 1 & Phase 4: does not abort in-flight reply and coalesces accumulated same-author triggers (with intervening passive) into one follow-up reply targeting the last trigger", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    let releaseTurn1!: () => void;
+    const turn1Gate = new Promise<void>((resolve) => {
+      releaseTurn1 = resolve;
+    });
+    let turn1Started!: () => void;
+    const turn1Ready = new Promise<void>((resolve) => {
+      turn1Started = resolve;
+    });
+
+    let turn = 0;
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply(req) {
+          turn += 1;
+          replyRequests.push(req);
+          if (turn === 1) {
+            turn1Started();
+            await turn1Gate;
+            return "First reply (not aborted)";
+          }
+          return "Coalesced follow-up reply";
+        },
+      },
+      { botOptions: { detachUpdates: true } },
+    );
+
+    try {
+      // Turn 1 starts for Alice (msg 1).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot initial question",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await turn1Ready;
+
+      // While Turn 1 is streaming (Phase 4 — no tool loop), Alice sends 2 more triggers
+      // with Bob's passive message in between, plus a trailing passive from Carol.
+      // Because detachUpdates is true, every handleUpdate returns immediately.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot follow-up one",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          from: { id: 20, first_name: "Bob" },
+          text: "passive chatter between Alice messages",
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 4,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot follow-up two",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 5,
+          from: { id: 30, first_name: "Carol" },
+          text: "trailing passive after Alice",
+        }),
+      );
+
+      // Causality check: while Turn 1 is still active, NONE of messages 2..5 are persisted yet.
+      expect(store.getPromptSnapshot("-1001").messages).toEqual([
+        {
+          role: "user",
+          content:
+            "[Triggering message]\nAlice: @vesper_agent_bot initial question",
+        },
+      ]);
+
+      releaseTurn1();
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(2);
+      expect(replyRequests[1]?.messages).toEqual([
+        {
+          role: "user",
+          content:
+            "[Triggering message]\nAlice: @vesper_agent_bot initial question",
+        },
+        { role: "assistant", content: "First reply (not aborted)" },
+        {
+          role: "user",
+          content: [
+            "[Background group chat]",
+            "Bob: passive chatter between Alice messages",
+            "",
+            "[Triggering message]",
+            "Alice: @vesper_agent_bot follow-up one",
+            "Alice: @vesper_agent_bot follow-up two",
+          ].join("\n"),
+        },
+      ]);
+
+      // Reply 1 targeted msg 1; coalesced Reply 2 targeted msg 4 (the last absorbed trigger).
+      const richCalls = calls.filter((c) => c.method === "sendRichMessage");
+      expect(richCalls).toHaveLength(2);
+      expect(richCalls[0]?.payload).toMatchObject({
+        rich_message: { markdown: "First reply (not aborted)" },
+        reply_parameters: { message_id: 1 },
+      });
+      expect(richCalls[1]?.payload).toMatchObject({
+        rich_message: { markdown: "Coalesced follow-up reply" },
+        reply_parameters: { message_id: 4 },
+      });
+
+      // Trailing passive from Carol was persisted strictly AFTER the second assistant reply.
+      expect(store.getPromptSnapshot("-1001").messages).toEqual([
+        {
+          role: "user",
+          content:
+            "[Triggering message]\nAlice: @vesper_agent_bot initial question",
+        },
+        { role: "assistant", content: "First reply (not aborted)" },
+        {
+          role: "user",
+          content: [
+            "[Background group chat]",
+            "Bob: passive chatter between Alice messages",
+            "",
+            "[Triggering message]",
+            "Alice: @vesper_agent_bot follow-up one",
+            "Alice: @vesper_agent_bot follow-up two",
+          ].join("\n"),
+        },
+        { role: "assistant", content: "Coalesced follow-up reply" },
+        { role: "user", content: "Carol: trailing passive after Alice" },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Phase 2: absorbs same-author follow-up arriving during pre-LLM voice transcription before agent.reply()", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    let transcribeStarted!: () => void;
+    const transcribeReady = new Promise<void>((resolve) => {
+      transcribeStarted = resolve;
+    });
+    let releaseTranscribe!: () => void;
+    const transcribeGate = new Promise<void>((resolve) => {
+      releaseTranscribe = resolve;
+    });
+
+    const OGG_BYTES = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0]);
+    let transcribeCall = 0;
+
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return "Combined single reply";
+        },
+      },
+      {
+        botOptions: {
+          detachUpdates: true,
+          downloadAudio: async () => ({
+            ok: true,
+            bytes: OGG_BYTES,
+            format: "ogg",
+            mimeType: "audio/ogg",
+            fileName: "voice.ogg",
+            byteLength: OGG_BYTES.byteLength,
+          }),
+          audioTranscriber: {
+            async transcribe() {
+              transcribeCall += 1;
+              if (transcribeCall === 1) {
+                transcribeStarted();
+                await transcribeGate;
+                return { text: "first spoken question" };
+              }
+              return { text: "second spoken question" };
+            },
+          },
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          voice: {
+            file_id: "vf-1",
+            file_unique_id: "vu-1",
+            duration: 5,
+            file_size: 800,
+          },
+          caption: "@vesper_agent_bot",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      await transcribeReady;
+
+      // Second trigger from Alice arrives during pre-LLM voice transcription of msg 10.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot and also check the logs",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      releaseTranscribe();
+      await bot.stop();
+
+      // Only ONE agent.reply call, containing BOTH msg 10 and msg 11 in [Triggering message].
+      expect(replyRequests).toHaveLength(1);
+      expect(replyRequests[0]?.messages).toEqual([
+        {
+          role: "user",
+          content: [
+            "[Triggering message]",
+            "Alice: @vesper_agent_bot",
+            "[voice 0:05]: first spoken question",
+            "Alice: @vesper_agent_bot and also check the logs",
+          ].join("\n"),
+        },
+      ]);
+
+      // Reply targeted the last absorbed trigger (msg 11).
+      const richCalls = calls.filter((c) => c.method === "sendRichMessage");
+      expect(richCalls).toHaveLength(1);
+      expect(richCalls[0]?.payload).toMatchObject({
+        reply_parameters: { message_id: 11 },
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Phase 3: steers mid-tool-loop with same-author follow-up (including photo), updates reply target, keeps passive messages after assistant, and does not leapfrog other authors", async () => {
+    const steeredResults: AgentMessage[][] = [];
+    const replyRequests: AgentReplyRequest[] = [];
+    let toolStarted!: () => void;
+    const toolReady = new Promise<void>((resolve) => {
+      toolStarted = resolve;
+    });
+    let releaseTool!: () => void;
+    const toolGate = new Promise<void>((resolve) => {
+      releaseTool = resolve;
+    });
+
+    let turn = 0;
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply(req) {
+          turn += 1;
+          replyRequests.push(req);
+          if (turn === 1) {
+            toolStarted();
+            await toolGate;
+            const steered = (await req.consumeSteeringMessages?.()) ?? [];
+            steeredResults.push(steered);
+            // Second check in same tool round returns empty.
+            expect(await req.consumeSteeringMessages?.()).toEqual([]);
+            return "Steered answer for Alice";
+          }
+          return "Answer for Bob";
+        },
+      },
+      {
+        botOptions: {
+          detachUpdates: true,
+          downloadImage: async (att) => ({
+            ok: true,
+            dataUrl: `data:image/jpeg;base64,${att.fileId}`,
+            mimeType: "image/jpeg",
+            byteLength: 100,
+          }),
+        },
+      },
+    );
+
+    try {
+      // Turn 1: Alice triggers tool run.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 100,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot search this",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await toolReady;
+
+      // While tool is running:
+      // 1) Bob sends passive message (must stay queued until AFTER Alice's reply!)
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 101,
+          from: { id: 20, first_name: "Bob" },
+          text: "passive message during tool run",
+        }),
+      );
+      // 2) Alice sends multimodal follow-up trigger (MUST steer Turn 1!)
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 102,
+          date: 1_700_000_005,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "steer_photo",
+              file_unique_id: "uniq_steer_photo",
+              width: 100,
+              height: 100,
+            },
+          ],
+          caption: "@vesper_agent_bot check this screenshot too",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      // 3) Bob sends a triggering message (MUST NOT be leapfrogged!)
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 103,
+          from: { id: 20, first_name: "Bob" },
+          text: "@vesper_agent_bot my turn",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      // 4) Alice sends another trigger AFTER Bob's trigger (must wait until after Bob!)
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 104,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot after Bob",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      releaseTool();
+      await bot.stop();
+
+      // Turn 1 received ONLY Alice's msg 102 as multimodal [Follow-up message].
+      expect(steeredResults).toEqual([
+        [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "[Follow-up message]\nAlice: [photo] @vesper_agent_bot check this screenshot too",
+              },
+              {
+                type: "image",
+                imageUrl: "data:image/jpeg;base64,steer_photo",
+                detail: "auto",
+              },
+            ],
+          },
+        ],
+      ]);
+
+      // Three replies total: Alice (100+102), Bob (103), Alice (104).
+      expect(replyRequests).toHaveLength(3);
+      const richCalls = calls.filter((c) => c.method === "sendRichMessage");
+      expect(richCalls).toHaveLength(3);
+      expect(richCalls[0]?.payload).toMatchObject({
+        reply_parameters: { message_id: 102 },
+      });
+      expect(richCalls[1]?.payload).toMatchObject({
+        reply_parameters: { message_id: 103 },
+      });
+      expect(richCalls[2]?.payload).toMatchObject({
+        reply_parameters: { message_id: 104 },
+      });
+
+      // Strict causality in persisted history:
+      // Alice's steered msg 102 is grouped with msg 100 BEFORE "Steered answer for Alice",
+      // while Bob's passive msg 101 is persisted strictly AFTER "Steered answer for Alice"!
+      const finalSnapshot = store.getPromptSnapshot("-1001").messages;
+      expect(
+        finalSnapshot.map((m) => ({ role: m.role, content: m.content })),
+      ).toEqual([
+        {
+          role: "user",
+          content: [
+            "[Triggering message]",
+            "Alice: @vesper_agent_bot search this",
+            "Alice: [photo] @vesper_agent_bot check this screenshot too",
+          ].join("\n"),
+        },
+        { role: "assistant", content: "Steered answer for Alice" },
+        {
+          role: "user",
+          content: [
+            "[Background group chat]",
+            "Bob: passive message during tool run",
+            "",
+            "[Triggering message]",
+            "Bob: @vesper_agent_bot my turn",
+          ].join("\n"),
+        },
+        { role: "assistant", content: "Answer for Bob" },
+        {
+          role: "user",
+          content: "[Triggering message]\nAlice: @vesper_agent_bot after Bob",
+        },
+        { role: "assistant", content: "Answer for Bob" },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Phase 3: karma-blocked same-author follow-up does not steer and is ingested passively after reply; anonymous senders never coalesce or steer", async () => {
+    const now = 1_750_000_000_000;
+    let toolStarted!: () => void;
+    const toolReady = new Promise<void>((resolve) => {
+      toolStarted = resolve;
+    });
+    let releaseTool!: () => void;
+    const toolGate = new Promise<void>((resolve) => {
+      releaseTool = resolve;
+    });
+
+    const store = new ChatThreadStore(":memory:");
+    const karmaStore = new KarmaStore(store.getDatabase(), () => now);
+    const steeredBatches: AgentMessage[][] = [];
+    const replyRequests: AgentReplyRequest[] = [];
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          if (replyRequests.length === 1) {
+            toolStarted();
+            await toolGate;
+            steeredBatches.push((await req.consumeSteeringMessages?.()) ?? []);
+            return "Reply 1";
+          }
+          return "Reply anon";
+        },
+        async summarize() {
+          return "summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      { detachUpdates: true, karmaStore, karmaNowMs: () => now },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 500 } } as never;
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot first",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await toolReady;
+
+      // Alice gets blocked by karma while Turn 1 is still running.
+      for (let i = 0; i < 3; i += 1) {
+        karmaStore.recordOffense(
+          {
+            userId: 10,
+            severity: "severe",
+            category: "insult",
+            confidence: 0.99,
+          },
+          DEFAULT_KARMA_POLICY,
+          now + i,
+        );
+      }
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot blocked follow-up",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      releaseTool();
+      await bot.stop();
+
+      expect(steeredBatches).toEqual([[]]);
+      expect(replyRequests).toHaveLength(1);
+      // Blocked follow-up was persisted passively strictly AFTER Reply 1.
+      expect(store.getPromptSnapshot("-1001").messages).toEqual([
+        {
+          role: "user",
+          content: "[Triggering message]\nAlice: @vesper_agent_bot first",
+        },
+        { role: "assistant", content: "Reply 1" },
+        { role: "user", content: "Alice: @vesper_agent_bot blocked follow-up" },
+      ]);
+
+      // Anonymous / channel sender triggers never get consumeSteeringMessages and never coalesce.
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 3,
+          date: 1_700_000_010,
+          chat: { id: -1002, type: "supergroup", title: "Channel Group" },
+          from: { id: 1087968824, is_bot: true, first_name: "Group" },
+          sender_chat: {
+            id: -1002,
+            type: "supergroup",
+            title: "Channel Group",
+          },
+          text: "@vesper_agent_bot anon 1",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 4,
+          date: 1_700_000_011,
+          chat: { id: -1002, type: "supergroup", title: "Channel Group" },
+          from: { id: 1087968824, is_bot: true, first_name: "Group" },
+          sender_chat: {
+            id: -1002,
+            type: "supergroup",
+            title: "Channel Group",
+          },
+          text: "@vesper_agent_bot anon 2",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(3);
+      expect(replyRequests[1]?.consumeSteeringMessages).toBeUndefined();
+      expect(replyRequests[2]?.consumeSteeringMessages).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  test("bot.start() enables detached polling updates, logs detached errors without unhandled rejections, and bot.stop() drains pending queues", async () => {
+    const loggerEntries: Array<{
+      level: string;
+      event: string;
+      fields?: Record<string, unknown> | undefined;
+    }> = [];
+    const logger: Logger = {
+      debug(event, fields) {
+        loggerEntries.push({ level: "debug", event, fields });
+      },
+      info(event, fields) {
+        loggerEntries.push({ level: "info", event, fields });
+      },
+      warn(event, fields) {
+        loggerEntries.push({ level: "warn", event, fields });
+      },
+      error(event, fields) {
+        loggerEntries.push({ level: "error", event, fields });
+      },
+    };
+
+    const replyRequests: AgentReplyRequest[] = [];
+    let turn1Started!: () => void;
+    const turn1Ready = new Promise<void>((resolve) => {
+      turn1Started = resolve;
+    });
+    let releaseTurn1!: () => void;
+    const turn1Gate = new Promise<void>((resolve) => {
+      releaseTurn1 = resolve;
+    });
+
+    const store = new ChatThreadStore(":memory:");
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          if (replyRequests.length === 1) {
+            turn1Started();
+            await turn1Gate;
+            return "Polled reply 1";
+          }
+          return "Polled reply 2";
+        },
+        async summarize() {
+          return "summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      { logger },
+    );
+
+    let pollCount = 0;
+    bot.api.config.use(async (_prev, method, _payload, signal) => {
+      if (method === "deleteWebhook") {
+        return { ok: true, result: true } as never;
+      }
+      if (method === "getUpdates") {
+        pollCount += 1;
+        if (pollCount === 1) {
+          // Deliver two updates in the same polling batch: a slow trigger on chat -1001
+          // and a second trigger on chat -2002 that should NOT be blocked behind -1001.
+          return {
+            ok: true,
+            result: [
+              createGroupTextUpdate({
+                updateId: 100,
+                chatId: -1001,
+                messageId: 1,
+                from: { id: 10, first_name: "Alice" },
+                text: "@vesper_agent_bot slow chat",
+                entities: [{ type: "mention", offset: 0, length: 17 }],
+              }),
+              createGroupTextUpdate({
+                updateId: 101,
+                chatId: -2002,
+                messageId: 2,
+                from: { id: 20, first_name: "Bob" },
+                text: "@vesper_agent_bot fast chat",
+                entities: [{ type: "mention", offset: 0, length: 17 }],
+              }),
+            ],
+          } as never;
+        }
+        if (signal) {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            const timer = setTimeout(resolve, 50);
+            signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+        }
+        return { ok: true, result: [] } as never;
+      }
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      if (method === "sendRichMessage") {
+        return { ok: true, result: { message_id: 700 } } as never;
+      }
+      return { ok: true, result: true } as never;
+    });
+
+    try {
+      const startPromise = bot.start();
+      await turn1Ready;
+
+      // While chat -1001 is still blocked on turn1Gate, chat -2002 already finished!
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(replyRequests).toHaveLength(2);
+      expect(store.getPromptSnapshot("-2002").messages).toHaveLength(2);
+
+      // Stop polling while chat -1001 is still active; bot.stop() must wait until it drains.
+      let stopResolved = false;
+      const stopPromise = bot.stop().then(() => {
+        stopResolved = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(stopResolved).toBe(false);
+
+      releaseTurn1();
+      await Promise.all([stopPromise, startPromise]);
+      expect(stopResolved).toBe(true);
+      expect(store.getPromptSnapshot("-1001").messages).toHaveLength(2);
+      expect(loggerEntries.filter((e) => e.level === "error")).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("logs thread_update_failed in detached mode without unhandled rejections and continues draining subsequent updates", async () => {
+    const loggerEntries: Array<{
+      level: string;
+      event: string;
+      fields?: Record<string, unknown> | undefined;
+    }> = [];
+    const logger: Logger = {
+      debug(event, fields) {
+        loggerEntries.push({ level: "debug", event, fields });
+      },
+      info(event, fields) {
+        loggerEntries.push({ level: "info", event, fields });
+      },
+      warn(event, fields) {
+        loggerEntries.push({ level: "warn", event, fields });
+      },
+      error(event, fields) {
+        loggerEntries.push({ level: "error", event, fields });
+      },
+    };
+
+    let downloadAttempts = 0;
+    const { bot, store, calls } = setupTestBot(
+      {
+        async reply() {
+          return "Recovered reply";
+        },
+      },
+      {
+        botOptions: {
+          detachUpdates: true,
+          logger,
+          downloadImage: async () => {
+            downloadAttempts += 1;
+            if (downloadAttempts === 1) {
+              throw new Error("Detached download crash");
+            }
+            return {
+              ok: true,
+              dataUrl: "data:image/jpeg;base64,OK",
+              mimeType: "image/jpeg",
+              byteLength: 10,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // First detached update crashes inside downloadImage.
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "boom_photo",
+              file_unique_id: "uniq_boom",
+              width: 100,
+              height: 100,
+            },
+          ],
+          caption: "@vesper_agent_bot crash",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+
+      // Second update from another user must still process cleanly.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 20, first_name: "Bob" },
+          text: "@vesper_agent_bot after crash",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      await bot.stop();
+
+      expect(loggerEntries).toContainEqual(
+        expect.objectContaining({
+          level: "error",
+          event: "thread_update_failed",
+          fields: expect.objectContaining({
+            threadKey: "-1001",
+            error: "Detached download crash",
+          }),
+        }),
+      );
+      expect(calls.filter((c) => c.method === "sendRichMessage")).toHaveLength(
+        1,
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Phase 2: does not duplicate re-attached replied-to photo across multiple pre-LLM drain rounds after compaction", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    let firstDownloadStarted!: () => void;
+    const firstDownloadReady = new Promise<void>((resolve) => {
+      firstDownloadStarted = resolve;
+    });
+    let releaseFirstDownload!: () => void;
+    const firstDownloadGate = new Promise<void>((resolve) => {
+      releaseFirstDownload = resolve;
+    });
+    let downloadCall = 0;
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return "Saw the single photo";
+        },
+        async summarize() {
+          return "- Earlier photo message compacted.";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 420,
+          retainContextChars: 180,
+          maxSummaryChars: 100,
+          imageContextCharWeight: 50,
+        },
+        botOptions: {
+          detachUpdates: true,
+          downloadImage: async (att) => {
+            downloadCall += 1;
+            if (downloadCall === 1) {
+              firstDownloadStarted();
+              await firstDownloadGate;
+            }
+            return {
+              ok: true,
+              dataUrl: `data:image/jpeg;base64,${att.fileId}`,
+              mimeType: "image/jpeg",
+              byteLength: 100,
+            };
+          },
+        },
+      },
+    );
+
+    try {
+      // Passive photo (msg 1) + long passive chatter (msg 2) so compaction evicts msg 1 on msg 3.
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 20, is_bot: false, first_name: "Bob" },
+          photo: [
+            {
+              file_id: "replied_photo_1",
+              file_unique_id: "uniq_replied_1",
+              width: 100,
+              height: 100,
+            },
+          ],
+          caption: "Original photo",
+        },
+      });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 20, first_name: "Bob" },
+          text: "B".repeat(380),
+        }),
+      );
+      await bot.stop();
+
+      // Trigger msg 3 replies to msg 1 (photo); compaction evicts msg 1 and re-attaches it to msg 3.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot describe this",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 1,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 20, is_bot: false, first_name: "Bob" },
+            photo: [
+              {
+                file_id: "replied_photo_1",
+                file_unique_id: "uniq_replied_1",
+                width: 100,
+                height: 100,
+              },
+            ],
+            caption: "Original photo",
+          },
+        }),
+      );
+
+      await firstDownloadReady;
+
+      // Second trigger from Alice arrives during image download, forcing Phase 2 Round 1.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 4,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot and check the background",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      releaseFirstDownload();
+      await bot.stop();
+
+      expect(replyRequests).toHaveLength(1);
+      // Verify exactly ONE re-attached reply row exists for msg 3 in SQLite (no duplicates).
+      const attachmentRows = store
+        .getDatabase()
+        .query<{ file_id: string; source_role: string | null }, []>(
+          "SELECT a.file_id, a.source_role FROM chat_event_attachments a INNER JOIN chat_events e ON e.seq = a.event_seq WHERE e.telegram_message_id = 3",
+        )
+        .all();
+      expect(attachmentRows).toEqual([
+        { file_id: "replied_photo_1", source_role: "reply" },
+      ]);
+
+      // Prompt sent to LLM also has exactly one image part.
+      const imageParts = (replyRequests[0]?.messages ?? []).flatMap((m) =>
+        Array.isArray(m.content)
+          ? m.content.filter((p) => p.type === "image")
+          : [],
+      );
+      expect(imageParts).toHaveLength(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Phase 3: injects karma warning guidance onto steered message when karma crosses warning mid-turn and marks warned accurately", async () => {
+    const now = 1_750_000_000_000;
+    let toolStarted!: () => void;
+    const toolReady = new Promise<void>((resolve) => {
+      toolStarted = resolve;
+    });
+    let releaseFirstSteer!: () => void;
+    const firstSteerGate = new Promise<void>((resolve) => {
+      releaseFirstSteer = resolve;
+    });
+    let releaseSecondSteer!: () => void;
+    const secondSteerGate = new Promise<void>((resolve) => {
+      releaseSecondSteer = resolve;
+    });
+
+    const store = new ChatThreadStore(":memory:");
+    const karmaStore = new KarmaStore(store.getDatabase(), () => now);
+    const steeredRounds: AgentMessage[][] = [];
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          toolStarted();
+          await firstSteerGate;
+          steeredRounds.push((await req.consumeSteeringMessages?.()) ?? []);
+          await secondSteerGate;
+          steeredRounds.push((await req.consumeSteeringMessages?.()) ?? []);
+          return "Calm boundary reply";
+        },
+        async summarize() {
+          return "summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      { detachUpdates: true, karmaStore, karmaNowMs: () => now },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 501 } } as never;
+    });
+
+    try {
+      // Alice starts with normal karma (no warning guidance on Turn 0).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot start",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await toolReady;
+
+      // Mid-turn, Alice's score drops into warning band (<= 35, > 15).
+      karmaStore.adjustUser(
+        { userId: 10, score: 25, senderName: "Alice" },
+        DEFAULT_KARMA_POLICY,
+        now,
+      );
+
+      // First Phase 3 follow-up arrives.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot follow-up 1",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      releaseFirstSteer();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Second Phase 3 follow-up arrives in same turn (must NOT duplicate guidance).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot follow-up 2",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      releaseSecondSteer();
+      await bot.stop();
+
+      expect(steeredRounds).toHaveLength(2);
+      expect(steeredRounds[0]?.[0]?.content).toContain("boundary statement");
+      expect(steeredRounds[1]?.[0]?.content).not.toContain(
+        "[Internal guidance",
+      );
+
+      const userState = karmaStore.getUserState(10, DEFAULT_KARMA_POLICY, now);
+      expect(userState?.warningSent).toBe(true);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("Phase 3: delivers newly transcribed active replied-to voice in steered [Follow-up message] without duplicating SQLite voice rows", async () => {
+    const OGG_BYTES = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0, 2, 0, 0]);
+    let toolStarted!: () => void;
+    const toolReady = new Promise<void>((resolve) => {
+      toolStarted = resolve;
+    });
+    let releaseTool!: () => void;
+    const toolGate = new Promise<void>((resolve) => {
+      releaseTool = resolve;
+    });
+
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    // Disable passive lookback so msg 50 stays pending during Turn 0.
+    settingsStore.update({ passiveAudioLookbackCount: 0 });
+
+    const steeredResults: AgentMessage[][] = [];
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          toolStarted();
+          await toolGate;
+          steeredResults.push((await req.consumeSteeringMessages?.()) ?? []);
+          return "Translated voice reply";
+        },
+        async summarize() {
+          return "summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        detachUpdates: true,
+        settingsStore,
+        downloadAudio: async () => ({
+          ok: true,
+          bytes: OGG_BYTES,
+          format: "ogg",
+          mimeType: "audio/ogg",
+          fileName: "voice.ogg",
+          byteLength: OGG_BYTES.byteLength,
+        }),
+        audioTranscriber: {
+          async transcribe() {
+            return { text: "deploy at five pm" };
+          },
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 601 } } as never;
+    });
+
+    try {
+      // Passive voice from Bob (msg 50) stays pending in SQLite.
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 50,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 20, is_bot: false, first_name: "Bob" },
+          voice: {
+            file_id: "bob_voice_50",
+            file_unique_id: "uniq_bob_voice_50",
+            duration: 12,
+            file_size: 1_000,
+          },
+        },
+      });
+      await bot.stop();
+      expect(
+        store.getActivePrimaryVoiceForMessage("-1001", 50)?.transcriptStatus,
+      ).toBe("pending");
+
+      // Turn 0: Alice starts a tool turn without mentioning msg 50.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 51,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot check status",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await toolReady;
+
+      // Phase 3: Alice steers by replying to Bob's untranscribed voice (msg 50).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 52,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot what did Bob say?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 50,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 20, is_bot: false, first_name: "Bob" },
+            voice: {
+              file_id: "bob_voice_50",
+              file_unique_id: "uniq_bob_voice_50",
+              duration: 12,
+              file_size: 1_000,
+            },
+          },
+        }),
+      );
+
+      releaseTool();
+      await bot.stop();
+
+      // Active LLM turn received the freshly transcribed replied-to voice in [Follow-up message].
+      expect(steeredResults).toEqual([
+        [
+          {
+            role: "user",
+            content: [
+              "[Follow-up message]",
+              "Alice (reply to Bob [voice 0:12]): @vesper_agent_bot what did Bob say?",
+              "[replied voice 0:12]: deploy at five pm",
+            ].join("\n"),
+          },
+        ],
+      ]);
+
+      // SQLite kept a single voice row on msg 50 (now done) and did NOT duplicate it on msg 52.
+      expect(store.getActiveVoicesForThread("-1001")).toHaveLength(1);
+      expect(
+        store.getActivePrimaryVoiceForMessage("-1001", 50)?.transcriptText,
+      ).toBe("deploy at five pm");
+    } finally {
+      store.close();
     }
   });
 });

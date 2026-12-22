@@ -1795,6 +1795,110 @@ export class ChatThreadStore {
     })();
   }
 
+  getPromptMessageForEvents(
+    eventSeqs: readonly number[],
+    header: string,
+  ): PromptMessage | null {
+    const uniqueSeqs = Array.from(new Set(eventSeqs));
+    if (uniqueSeqs.length === 0) {
+      return null;
+    }
+
+    return this.db.transaction(() => {
+      const placeholders = uniqueSeqs.map(() => "?").join(", ");
+      const rows = this.db
+        .query<EventRow, number[]>(
+          `SELECT seq, role, content, is_trigger, trigger_group
+           FROM chat_events
+           WHERE seq IN (${placeholders})
+           ORDER BY seq ASC`,
+        )
+        .all(...uniqueSeqs);
+
+      if (rows.length === 0) {
+        return null;
+      }
+
+      const attachmentRows = this.db
+        .query<AttachmentRow, number[]>(
+          `SELECT
+             a.id,
+             a.event_seq,
+             e.telegram_message_id,
+             a.origin_telegram_message_id,
+             a.source_role,
+             a.kind,
+             a.file_id,
+             a.file_unique_id,
+             a.mime_type,
+             a.file_name,
+             a.width,
+             a.height,
+             a.file_size,
+             a.has_spoiler,
+             a.media_group_id
+           FROM chat_event_attachments a
+           INNER JOIN chat_events e ON e.seq = a.event_seq
+           WHERE a.event_seq IN (${placeholders}) AND a.superseded_by_seq IS NULL
+           ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC`,
+        )
+        .all(...uniqueSeqs);
+      const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
+
+      const voiceRows = this.db
+        .query<VoiceRow, number[]>(
+          `SELECT
+             v.id,
+             v.event_seq,
+             v.thread_key,
+             e.telegram_message_id,
+             e.created_at AS event_created_at,
+             v.file_id,
+             v.file_unique_id,
+             v.duration,
+             v.file_size,
+             v.mime_type,
+             v.origin_telegram_message_id,
+             v.source_role,
+             v.superseded_by_seq,
+             v.transcript_text,
+             v.transcript_status,
+             v.transcript_error,
+             v.transcript_attempts,
+             v.created_at,
+             v.updated_at
+           FROM chat_event_voices v
+           INNER JOIN chat_events e ON e.seq = v.event_seq
+           WHERE v.event_seq IN (${placeholders}) AND v.superseded_by_seq IS NULL
+           ORDER BY v.event_seq ASC, v.id ASC`,
+        )
+        .all(...uniqueSeqs);
+      const voicesByEventSeq = groupVoicesByEventSeq(voiceRows);
+
+      const lines = rows.map((row) =>
+        sanitizeSectionContent(getRenderedRowContent(row, voicesByEventSeq)),
+      );
+      const content = `${header}\n${lines.join("\n")}`;
+      const hasAnyAttachments = rows.some(
+        (row) => (attachmentsByEventSeq.get(row.seq)?.length ?? 0) > 0,
+      );
+
+      if (!hasAnyAttachments) {
+        return { role: "user" as const, content };
+      }
+
+      const parts: PromptMessagePart[] = [{ type: "text", text: header }];
+      appendRowGroupToParts(
+        parts,
+        rows,
+        attachmentsByEventSeq,
+        voicesByEventSeq,
+        true,
+      );
+      return { role: "user" as const, content, parts };
+    })();
+  }
+
   planCompaction(threadKey: string): CompactionPlan | null {
     const budgets = this.getCurrentBudgets();
     return this.db.transaction(() => {
@@ -2406,17 +2510,25 @@ function coalescePromptMessages(
     const lastRow = group.at(-1);
 
     if (role === "user" && lastRow?.is_trigger === 1) {
-      let triggerStart = group.length - 1;
-      while (
-        lastRow.trigger_group !== null &&
-        triggerStart > 0 &&
-        group[triggerStart - 1]!.is_trigger === 1 &&
-        group[triggerStart - 1]!.trigger_group === lastRow.trigger_group
-      ) {
-        triggerStart -= 1;
+      let backgroundRows: EventRow[];
+      let triggerRows: EventRow[];
+      if (lastRow.trigger_group !== null) {
+        backgroundRows = [];
+        triggerRows = [];
+        for (const row of group) {
+          if (
+            row.is_trigger === 1 &&
+            row.trigger_group === lastRow.trigger_group
+          ) {
+            triggerRows.push(row);
+          } else {
+            backgroundRows.push(row);
+          }
+        }
+      } else {
+        backgroundRows = group.slice(0, -1);
+        triggerRows = [lastRow];
       }
-      const backgroundRows = group.slice(0, triggerStart);
-      const triggerRows = group.slice(triggerStart);
       const triggerLines = triggerRows
         .map((row) =>
           sanitizeSectionContent(getRenderedRowContent(row, voicesByEventSeq)),
