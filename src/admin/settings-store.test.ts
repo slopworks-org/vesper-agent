@@ -349,7 +349,7 @@ describe("RuntimeSettingsStore", () => {
       retainContextChars: 60_000,
       maxSummaryChars: 30_000,
       maxRecentSummaries: 4,
-      maxActiveImages: 10,
+      maxActiveImages: 6,
       imageContextCharWeight: 4_000,
     });
 
@@ -363,7 +363,7 @@ describe("RuntimeSettingsStore", () => {
       retainContextChars: 30_000,
       maxSummaryChars: 0,
       maxRecentSummaries: 4,
-      maxActiveImages: 10,
+      maxActiveImages: 6,
       imageContextCharWeight: 4_000,
     });
     db.close();
