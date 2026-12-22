@@ -9579,6 +9579,105 @@ describe("same-author message coalescing and mid-tool-loop steering", () => {
       store.close();
     }
   });
+
+  test("includes a new triggering photo via tail reserve when earlier turn filled maxImagesPerRequest while keeping prefix untouched", async () => {
+    const store = new ChatThreadStore(":memory:", {
+      maxActiveImages: 5,
+    });
+    const requests: AgentReplyRequest[] = [];
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "ok";
+        },
+        async summarize() {
+          return "- summary";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        maxImagesPerRequest: 1,
+        maxTotalImageBytesPerRequest: 10_000,
+        async downloadImage(att) {
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 1_000,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return {
+        ok: true,
+        result: { message_id: 950 + requests.length },
+      } as never;
+    });
+
+    try {
+      // Turn 1: user sends photo 1 (fills maxImagesPerRequest: 1)
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            { file_id: "p1", file_unique_id: "u1", width: 400, height: 300 },
+          ],
+          caption: "@vesper_agent_bot first photo",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      expect(requests).toHaveLength(1);
+      const turn1Prefix = requests[0]!.messages[0]!;
+      expect(Array.isArray(turn1Prefix.content)).toBe(true);
+      if (Array.isArray(turn1Prefix.content)) {
+        expect(
+          turn1Prefix.content
+            .filter((p) => p.type === "image")
+            .map((p) => p.imageUrl),
+        ).toEqual(["data:image/jpeg;base64,u1"]);
+      }
+
+      // Turn 2: user sends photo 2 asking about it -> turn 1 prefix untouched AND photo 2 included!
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 10, is_bot: false, first_name: "Alice" },
+          photo: [
+            { file_id: "p2", file_unique_id: "u2", width: 400, height: 300 },
+          ],
+          caption: "@vesper_agent_bot what about this one?",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+      });
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.messages[0]).toEqual(turn1Prefix);
+      const turn2Tail = requests[1]!.messages.at(-1)!;
+      expect(Array.isArray(turn2Tail.content)).toBe(true);
+      if (Array.isArray(turn2Tail.content)) {
+        expect(
+          turn2Tail.content
+            .filter((p) => p.type === "image")
+            .map((p) => p.imageUrl),
+        ).toEqual(["data:image/jpeg;base64,u2"]);
+      }
+    } finally {
+      store.close();
+    }
+  });
 });
 
 function createDeferred<T = void>(): {

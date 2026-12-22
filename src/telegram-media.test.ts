@@ -24,7 +24,11 @@ import {
   SUPPORTED_IMAGE_MIME_TYPES,
   TELEGRAM_STANDARD_API_MAX_FILE_BYTES,
 } from "./telegram-media.ts";
-import type { PromptMessage, StoredAttachment } from "./thread-store.ts";
+import {
+  DEFAULT_MAX_ACTIVE_IMAGES,
+  type PromptMessage,
+  type StoredAttachment,
+} from "./thread-store.ts";
 
 const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
 const PNG_BYTES = new Uint8Array([
@@ -69,6 +73,8 @@ describe("telegram-media constants", () => {
   test("exposes expected defaults and supported mime types", () => {
     expect(DEFAULT_MAX_IMAGE_BYTES).toBe(5 * 1024 * 1024);
     expect(DEFAULT_MAX_IMAGES_PER_REQUEST).toBe(6);
+    expect(DEFAULT_MAX_ACTIVE_IMAGES).toBe(6);
+    expect(DEFAULT_MAX_ACTIVE_IMAGES).toBe(DEFAULT_MAX_IMAGES_PER_REQUEST);
     expect(DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST).toBe(8 * 1024 * 1024);
     expect(DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST).toBeGreaterThanOrEqual(
       DEFAULT_MAX_IMAGE_BYTES,
@@ -2424,5 +2430,445 @@ describe("resolvePromptMessagesForAgent", () => {
       prefixScopeKey: "-1001:99",
     });
     expect(prefixCache.getScope("-1001:99")).toBeUndefined();
+  });
+
+  test("includes tail-pinned photos via bounded reserve when earlier turns filled maxImages, keeps unpinned omitted, and enforces strict cold cap", async () => {
+    // 1. Cold/single-turn call with 3 pinned images and maxImagesPerRequest: 2 stays strictly at 2
+    const coldRes = await resolvePromptMessagesForAgent(
+      [
+        {
+          role: "user",
+          content: "three pinned",
+          parts: [1, 2, 3].map((n) => ({
+            type: "image" as const,
+            attachment: makeAttachment({
+              id: n,
+              eventSeq: 10,
+              telegramMessageId: 10,
+              fileId: `f${n}`,
+              fileUniqueId: `u-cold-${n}`,
+            }),
+          })),
+        },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        pinnedEventSeq: 10,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache: new ImagePromptPrefixCache(),
+        prefixScopeKey: "-1001:cold",
+      },
+    );
+    const coldUrls = Array.isArray(coldRes[0]?.content)
+      ? coldRes[0].content
+          .filter((p) => p.type === "image")
+          .map((p) => p.imageUrl)
+      : [];
+    expect(coldUrls).toEqual([
+      "data:image/png;base64,u-cold-1",
+      "data:image/png;base64,u-cold-2",
+    ]);
+
+    // 2. Warm epoch saturated at maxImages=2: new pinned tail photo is included, unpinned is omitted
+    const prefixCache = new ImagePromptPrefixCache();
+    const scopeKey = "-1001:warm";
+    const earlierMsg: PromptMessage = {
+      role: "user",
+      content: "earlier",
+      parts: [
+        { type: "text", text: "earlier 1" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 1,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+        { type: "text", text: "earlier 2" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 2,
+            eventSeq: 2,
+            telegramMessageId: 2,
+            fileId: "f2",
+            fileUniqueId: "u2",
+          }),
+        },
+      ],
+    };
+    const turn1 = await resolvePromptMessagesForAgent([earlierMsg], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 10_000,
+      prefixCache,
+      prefixScopeKey: scopeKey,
+    });
+
+    const tailWithPinnedAndUnpinned: PromptMessage = {
+      role: "user",
+      content: "new question",
+      parts: [
+        { type: "text", text: "unpinned" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 3,
+            eventSeq: 4,
+            telegramMessageId: 4,
+            fileId: "f3",
+            fileUniqueId: "u-unpinned",
+          }),
+        },
+        { type: "text", text: "pinned" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 4,
+            eventSeq: 5,
+            telegramMessageId: 5,
+            fileId: "f4",
+            fileUniqueId: "u-pinned",
+          }),
+        },
+      ],
+    };
+    const turn2 = await resolvePromptMessagesForAgent(
+      [
+        earlierMsg,
+        { role: "assistant", content: "ok" },
+        tailWithPinnedAndUnpinned,
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        pinnedEventSeq: 5,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(turn2[0]).toEqual(turn1[0]);
+    expect(turn2[2]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "unpinned\n[image omitted]\npinned" },
+        {
+          type: "image",
+          imageUrl: "data:image/png;base64,u-pinned",
+          detail: "auto",
+        },
+      ],
+    });
+
+    // Next turn replays turn2's committed bonus slot identically
+    const turn3 = await resolvePromptMessagesForAgent(
+      [
+        earlierMsg,
+        { role: "assistant", content: "ok" },
+        tailWithPinnedAndUnpinned,
+        { role: "assistant", content: "answered" },
+        { role: "user", content: "follow up" },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache,
+        prefixScopeKey: scopeKey,
+      },
+    );
+    expect(turn3[0]).toEqual(turn1[0]);
+    expect(turn3[2]).toEqual(turn2[2]);
+
+    // 3. Byte cap still strictly enforced on tail reserve
+    const byteCappedCache = new ImagePromptPrefixCache();
+    await resolvePromptMessagesForAgent([earlierMsg], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 2_500,
+      prefixCache: byteCappedCache,
+      prefixScopeKey: "-1001:bytecap",
+    });
+    const byteCappedTurn2 = await resolvePromptMessagesForAgent(
+      [
+        earlierMsg,
+        { role: "assistant", content: "ok" },
+        {
+          role: "user",
+          content: "pinned over byte cap",
+          parts: [
+            { type: "text", text: "pinned" },
+            {
+              type: "image",
+              attachment: makeAttachment({
+                id: 5,
+                eventSeq: 6,
+                telegramMessageId: 6,
+                fileId: "f5",
+                fileUniqueId: "u-bytecap",
+              }),
+            },
+          ],
+        },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        pinnedEventSeq: 6,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 2_500,
+        prefixCache: byteCappedCache,
+        prefixScopeKey: "-1001:bytecap",
+      },
+    );
+    expect(byteCappedTurn2[2]).toEqual({
+      role: "user",
+      content: "pinned\n[image omitted]",
+    });
+  });
+
+  test("shares the maxTailBonus=min(maxImages,2) reserve across tail-pinned photos and reply-pinned re-attachments, and works for steering", async () => {
+    // 1. 1 own pinned + 1 reply to omitted earlier photo -> both fit (total bonus = 2)
+    const cacheA = new ImagePromptPrefixCache();
+    const scopeA = "-1001:sharedA";
+    const earlierA: PromptMessage = {
+      role: "user",
+      content: "earlier",
+      parts: [
+        { type: "text", text: "e1" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 1,
+            eventSeq: 1,
+            telegramMessageId: 1,
+            fileId: "f1",
+            fileUniqueId: "u1",
+          }),
+        },
+        { type: "text", text: "e2" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 2,
+            eventSeq: 2,
+            telegramMessageId: 2,
+            fileId: "f2",
+            fileUniqueId: "u2",
+          }),
+        },
+        { type: "text", text: "omitted" },
+        {
+          type: "image",
+          attachment: makeAttachment({
+            id: 3,
+            eventSeq: 3,
+            telegramMessageId: 3,
+            fileId: "f3",
+            fileUniqueId: "u3-omitted",
+          }),
+        },
+      ],
+    };
+    const turn1A = await resolvePromptMessagesForAgent([earlierA], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 10_000,
+      prefixCache: cacheA,
+      prefixScopeKey: scopeA,
+    });
+    const turn2A = await resolvePromptMessagesForAgent(
+      [
+        earlierA,
+        { role: "assistant", content: "ok" },
+        {
+          role: "user",
+          content: "compare",
+          parts: [
+            { type: "text", text: "compare" },
+            {
+              type: "image",
+              attachment: makeAttachment({
+                id: 4,
+                eventSeq: 5,
+                telegramMessageId: 5,
+                fileId: "f4",
+                fileUniqueId: "u-own-1",
+              }),
+            },
+          ],
+        },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        pinnedEventSeq: 5,
+        pinnedTelegramMessageId: 3,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache: cacheA,
+        prefixScopeKey: scopeA,
+      },
+    );
+    expect(turn2A[0]).toEqual(turn1A[0]);
+    const urlsA = Array.isArray(turn2A[2]?.content)
+      ? turn2A[2].content
+          .filter((p) => p.type === "image")
+          .map((p) => p.imageUrl)
+      : [];
+    expect(urlsA).toEqual([
+      "data:image/png;base64,u-own-1",
+      "data:image/png;base64,u3-omitted",
+    ]);
+
+    // 2. 2 own pinned + 1 reply to omitted earlier photo -> reply does NOT exceed bonus=2
+    const cacheB = new ImagePromptPrefixCache();
+    const scopeB = "-1001:sharedB";
+    await resolvePromptMessagesForAgent([earlierA], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 10_000,
+      prefixCache: cacheB,
+      prefixScopeKey: scopeB,
+    });
+    const turn2B = await resolvePromptMessagesForAgent(
+      [
+        earlierA,
+        { role: "assistant", content: "ok" },
+        {
+          role: "user",
+          content: "two own",
+          parts: [
+            { type: "text", text: "two own" },
+            {
+              type: "image",
+              attachment: makeAttachment({
+                id: 4,
+                eventSeq: 5,
+                telegramMessageId: 5,
+                fileId: "f4",
+                fileUniqueId: "u-own-1",
+              }),
+            },
+            {
+              type: "image",
+              attachment: makeAttachment({
+                id: 5,
+                eventSeq: 5,
+                telegramMessageId: 5,
+                fileId: "f5",
+                fileUniqueId: "u-own-2",
+              }),
+            },
+          ],
+        },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        pinnedEventSeq: 5,
+        pinnedTelegramMessageId: 3,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache: cacheB,
+        prefixScopeKey: scopeB,
+      },
+    );
+    const urlsB = Array.isArray(turn2B[2]?.content)
+      ? turn2B[2].content
+          .filter((p) => p.type === "image")
+          .map((p) => p.imageUrl)
+      : [];
+    expect(urlsB).toEqual([
+      "data:image/png;base64,u-own-1",
+      "data:image/png;base64,u-own-2",
+    ]);
+
+    // 3. Steering follow-up (isIncrementalTail: true) with pinned photo uses tail reserve; unpinned is omitted
+    const steeredCache = new ImagePromptPrefixCache();
+    const steeredScope = "-1001:steered";
+    await resolvePromptMessagesForAgent([earlierA], {
+      downloader: makeOkImageDownloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 10_000,
+      prefixCache: steeredCache,
+      prefixScopeKey: steeredScope,
+    });
+    const steeredPinned = await resolvePromptMessagesForAgent(
+      [
+        {
+          role: "user",
+          content: "steered pinned",
+          parts: [
+            { type: "text", text: "steered pinned" },
+            {
+              type: "image",
+              attachment: makeAttachment({
+                id: 6,
+                eventSeq: 6,
+                telegramMessageId: 6,
+                fileId: "f6",
+                fileUniqueId: "u-steer-pin",
+              }),
+            },
+          ],
+        },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        pinnedEventSeq: 6,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache: steeredCache,
+        prefixScopeKey: steeredScope,
+        isIncrementalTail: true,
+      },
+    );
+    expect(steeredPinned[0]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "steered pinned" },
+        {
+          type: "image",
+          imageUrl: "data:image/png;base64,u-steer-pin",
+          detail: "auto",
+        },
+      ],
+    });
+    const steeredUnpinned = await resolvePromptMessagesForAgent(
+      [
+        {
+          role: "user",
+          content: "steered unpinned",
+          parts: [
+            { type: "text", text: "steered unpinned" },
+            {
+              type: "image",
+              attachment: makeAttachment({
+                id: 7,
+                eventSeq: 7,
+                telegramMessageId: 7,
+                fileId: "f7",
+                fileUniqueId: "u-steer-unpin",
+              }),
+            },
+          ],
+        },
+      ],
+      {
+        downloader: makeOkImageDownloader,
+        maxImagesPerRequest: 2,
+        maxTotalImageBytesPerRequest: 10_000,
+        prefixCache: steeredCache,
+        prefixScopeKey: steeredScope,
+        isIncrementalTail: true,
+      },
+    );
+    expect(steeredUnpinned[0]).toEqual({
+      role: "user",
+      content: "steered unpinned\n[image omitted]",
+    });
   });
 });

@@ -10,7 +10,7 @@ import {
 export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
 export const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
 export const DEFAULT_MAX_RECENT_SUMMARIES = 4;
-const DEFAULT_MAX_ACTIVE_IMAGES = 10;
+export const DEFAULT_MAX_ACTIVE_IMAGES = 6;
 const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
 
 export type ChatEventKind = "message" | "edit" | "assistant";

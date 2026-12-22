@@ -1524,6 +1524,12 @@ export async function resolvePromptMessagesForAgent(
     uncommittedRefs.push(...allImages);
   }
 
+  const earlierCommittedImages = usedImages;
+  const maxTailBonus = Math.min(maxImages, 2);
+  let usedTailBonus = isIncrementalTail
+    ? 0
+    : (tailReattachments.get(lastUserMsgIndex)?.length ?? 0);
+
   // Phase 2: Resolve uncommitted slots chronologically for earlier messages,
   // and pinned-first (chronological) for the tail user message.
   const earlierUncommitted: ImagePartRef[] = [];
@@ -1605,6 +1611,75 @@ export async function resolvePromptMessagesForAgent(
     }
   }
 
+  if (
+    earlierCommittedImages > 0 &&
+    maxTotalBytes > 0 &&
+    maxImages > 0 &&
+    usedImages >= maxImages &&
+    usedBytes < maxTotalBytes
+  ) {
+    while (
+      cursor < tailUncommittedPinned.length &&
+      usedTailBonus < maxTailBonus &&
+      usedBytes < maxTotalBytes
+    ) {
+      const batchSize = Math.min(
+        concurrency,
+        maxTailBonus - usedTailBonus,
+        tailUncommittedPinned.length - cursor,
+      );
+      const batch = uncommittedQueue.slice(cursor, cursor + batchSize);
+      cursor += batch.length;
+
+      const results = await Promise.all(
+        batch.map(async (ref) => ({
+          ref,
+          result: await getDownload(ref.attachment),
+        })),
+      );
+
+      for (const { ref, result } of results) {
+        if (!result.ok) {
+          resolvedOutcomes.set(ref.slotKey, {
+            included: false,
+            placeholder: `[image unavailable: ${result.reason}]`,
+          });
+          scope?.slots.set(ref.slotKey, {
+            status: "unavailable",
+            reason: result.reason,
+          });
+          continue;
+        }
+
+        if (
+          usedTailBonus >= maxTailBonus ||
+          usedBytes + result.byteLength > maxTotalBytes
+        ) {
+          resolvedOutcomes.set(ref.slotKey, {
+            included: false,
+            placeholder: "[image omitted]",
+          });
+          scope?.slots.set(ref.slotKey, { status: "omitted" });
+          continue;
+        }
+
+        usedImages += 1;
+        usedBytes += result.byteLength;
+        usedTailBonus += 1;
+        includedFileUniqueIds.add(ref.attachment.fileUniqueId);
+        resolvedOutcomes.set(ref.slotKey, {
+          included: true,
+          dataUrl: result.dataUrl,
+        });
+        scope?.slots.set(ref.slotKey, {
+          status: "included",
+          byteLength: result.byteLength,
+          fileUniqueId: ref.attachment.fileUniqueId,
+        });
+      }
+    }
+  }
+
   for (let i = cursor; i < uncommittedQueue.length; i += 1) {
     const ref = uncommittedQueue[i]!;
     resolvedOutcomes.set(ref.slotKey, {
@@ -1621,7 +1696,6 @@ export async function resolvePromptMessagesForAgent(
     maxImages > 0 &&
     maxTotalBytes > 0
   ) {
-    const maxTailReattachments = Math.min(maxImages, 2);
     const seenCandidateIds = new Set<string>();
     const candidates: ImagePartRef[] = [];
 
@@ -1642,9 +1716,8 @@ export async function resolvePromptMessagesForAgent(
       candidates.push(ref);
     }
 
-    let addedTailCount = tailReattachments.get(lastUserMsgIndex)?.length ?? 0;
     for (const ref of candidates) {
-      if (addedTailCount >= maxTailReattachments) {
+      if (usedTailBonus >= maxTailBonus) {
         break;
       }
       const result = await getDownload(ref.attachment);
@@ -1655,8 +1728,8 @@ export async function resolvePromptMessagesForAgent(
 
         usedImages += 1;
         usedBytes += result.byteLength;
+        usedTailBonus += 1;
         includedFileUniqueIds.add(ref.attachment.fileUniqueId);
-        addedTailCount += 1;
 
         if (scope) {
           const persisted =
