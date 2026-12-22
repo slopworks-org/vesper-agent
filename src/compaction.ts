@@ -9,8 +9,12 @@ import type {
 
 export type ContextSummarizer = Pick<Agent, "summarize">;
 
+export const DEFAULT_SOFT_COMPACTION_THRESHOLD_RATIO = 0.8;
+
 export interface CompactThreadOptions {
   maxChunkChars?: number | undefined;
+  thresholdRatio?: number | undefined;
+  upToSeq?: number | undefined;
 }
 
 export interface CompactThreadResult {
@@ -45,7 +49,18 @@ export async function compactThreadIfNeeded(
   threadKey: string,
   options?: CompactThreadOptions,
 ): Promise<CompactThreadResult> {
-  const plan = store.planCompaction(threadKey);
+  const planOptions =
+    options?.thresholdRatio !== undefined || options?.upToSeq !== undefined
+      ? {
+          ...(options.thresholdRatio !== undefined
+            ? { thresholdRatio: options.thresholdRatio }
+            : {}),
+          ...(options.upToSeq !== undefined
+            ? { upToSeq: options.upToSeq }
+            : {}),
+        }
+      : undefined;
+  const plan = store.planCompaction(threadKey, planOptions);
   if (!plan) {
     return { compacted: false, reason: "within-budget" };
   }
