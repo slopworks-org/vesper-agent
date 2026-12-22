@@ -75,6 +75,28 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+  const sortedKeys = Object.keys(value).toSorted(compareCodeUnits);
+  const normalized: Record<string, unknown> = {};
+  for (const key of sortedKeys) {
+    const entry = value[key];
+    if (entry !== undefined) {
+      normalized[key] = canonicalizeJsonValue(entry);
+    }
+  }
+  return normalized;
+}
+
 function sanitizeSegment(raw: string, fallback: string): string {
   const cleaned = raw
     .replace(/[^a-zA-Z0-9_-]+/g, "_")
@@ -496,6 +518,7 @@ export async function discoverMcpTools(
     cursor = nextCursor;
   }
 
+  discovered.sort((a, b) => compareCodeUnits(a.name, b.name));
   return discovered;
 }
 
@@ -571,17 +594,18 @@ export async function callMcpTool(
 function normalizeWireInputSchema(
   schema: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
-  if (schema && isPlainRecord(schema) && schema.type === "object") {
-    return {
-      properties: {},
-      ...schema,
-      type: "object",
-    };
-  }
-  return {
-    type: "object",
-    properties: {},
-  };
+  const base: Record<string, unknown> =
+    schema && isPlainRecord(schema) && schema.type === "object"
+      ? {
+          properties: {},
+          ...schema,
+          type: "object",
+        }
+      : {
+          type: "object",
+          properties: {},
+        };
+  return canonicalizeJsonValue(base) as Record<string, unknown>;
 }
 
 export function buildMcpAgentTools(
@@ -594,8 +618,11 @@ export function buildMcpAgentTools(
   const toolList = server.toolList ?? [];
   const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
   const result: Tool[] = [];
+  const sortedTools = tools.toSorted((a, b) =>
+    compareCodeUnits(a.name, b.name),
+  );
 
-  for (const def of tools) {
+  for (const def of sortedTools) {
     if (!isMcpToolAllowed(def.name, mode, toolList)) {
       continue;
     }

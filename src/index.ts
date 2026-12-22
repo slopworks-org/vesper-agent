@@ -32,6 +32,7 @@ import { createKarmaEvaluator } from "./karma-evaluator.ts";
 import { KarmaStore } from "./karma-store.ts";
 import { createLogger, resolveLogFormat, serializeError } from "./log.ts";
 import { McpServerStore } from "./mcp-store.ts";
+import { PromptPrefixGuard } from "./prompt-prefix-guard.ts";
 import { ReminderStore } from "./reminder-store.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 import {
@@ -114,6 +115,8 @@ async function main(): Promise<void> {
     logger,
   });
 
+  const prefixGuard = new PromptPrefixGuard({ mode: "warn", logger });
+
   const agent = createAgent({
     apiKey: config.openRouterApiKey,
     model: config.openRouterModel,
@@ -121,6 +124,8 @@ async function main(): Promise<void> {
     compactionModel: config.openRouterCompactionModel,
     compactionProvider: config.openRouterCompactionProvider,
     toolRegistry,
+    prefixGuard,
+    logger,
     getSettings: () => {
       const live = settingsStore.get();
       return {
@@ -179,6 +184,7 @@ async function main(): Promise<void> {
       : undefined,
     withThreadLock,
     logger,
+    prefixGuard,
     karmaStore,
     karmaEvaluator,
   });

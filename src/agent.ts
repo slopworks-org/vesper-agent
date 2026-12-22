@@ -8,6 +8,8 @@ import {
   stepCountIs,
   type Tool,
 } from "@openrouter/agent";
+import type { Logger } from "./log.ts";
+import { parsePromptScope, PromptPrefixGuard } from "./prompt-prefix-guard.ts";
 import {
   type AgentReplyTelemetry,
   extractOpenRouterUsageTelemetry,
@@ -96,6 +98,8 @@ export interface AgentConfig {
   sleep?: ((ms: number) => Promise<void>) | undefined;
   getSettings?: (() => AgentLiveSettings) | undefined;
   toolRegistry?: ToolRegistry | undefined;
+  prefixGuard?: PromptPrefixGuard | undefined;
+  logger?: Logger | undefined;
 }
 
 type AgentInputMessage =
@@ -822,6 +826,9 @@ export function createAgent(
   config: AgentConfig,
   client: ModelClient = new OpenRouter({ apiKey: config.apiKey }),
 ): Agent {
+  const prefixGuard =
+    config.prefixGuard ??
+    new PromptPrefixGuard({ mode: "warn", logger: config.logger });
   const streamIdleTimeoutMs =
     config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   const rateLimitRetryOptions: RateLimitRetryOptions = {
@@ -1107,6 +1114,7 @@ export function createAgent(
         }));
         const hasImages = hasImageParts(input);
         const appliedSteerMessages: AgentInputMessage[] = [];
+        let usedDegradedFallback = false;
 
         const baseRequest: Omit<
           ModelCallRequest,
@@ -1205,6 +1213,7 @@ export function createAgent(
               hasAnyImages &&
               VISION_REJECTION_STATUS_CODES.has(statusCode)
             ) {
+              usedDegradedFallback = true;
               console.warn(
                 `Model rejected image payload (status ${statusCode}); retrying without images.`,
               );
@@ -1231,6 +1240,7 @@ export function createAgent(
               hasTools &&
               TOOLS_REJECTION_STATUS_CODES.has(statusCode)
             ) {
+              usedDegradedFallback = true;
               console.warn(
                 `Model rejected tool configuration (status ${statusCode}); retrying without tools.`,
               );
@@ -1243,12 +1253,27 @@ export function createAgent(
           }
         };
 
+        const primaryInstructions = hasTools
+          ? instructionsWithTools
+          : instructionsWithoutTools;
+        const primaryTools = hasTools ? activeTools?.tools : undefined;
+        const stagedPrefix = prefixGuard.checkAndStage({
+          ...parsePromptScope(request.sessionId, request.cacheKey),
+          instructions: primaryInstructions,
+          tools: primaryTools,
+          input,
+        });
+
         try {
-          return await executeReply({
+          const answer = await executeReply({
             includeReasoning: modelReasoning !== undefined,
             includeTools: hasTools,
             allowImages: true,
           });
+          if (answer.trim().length > 0 && !usedDegradedFallback) {
+            stagedPrefix.commit();
+          }
+          return answer;
         } catch (error) {
           failedStage = "llm";
           throw error;

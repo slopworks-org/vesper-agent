@@ -35,6 +35,11 @@ import {
 import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
 import {
+  type PromptPrefixGuard,
+  PromptPrefixMutationError,
+  type PromptPrefixThreadSnapshot,
+} from "./prompt-prefix-guard.ts";
+import {
   sanitizePromptLabel,
   sanitizePromptQuote,
   sanitizeVoiceTranscript,
@@ -99,6 +104,7 @@ import {
   getThreadKey,
   parseThreadKey,
   type StoredVoice,
+  type UpdateVoiceTranscriptionInput,
 } from "./thread-store.ts";
 import type { ToolExecutionContext } from "./tools/registry.ts";
 import { startTypingIndicator } from "./typing-indicator.ts";
@@ -132,6 +138,7 @@ export interface CreateBotOptions {
   passiveAudioLookbackWindowMs?: number | undefined;
   voiceTranscriptCache?: VoiceTranscriptLruCache | undefined;
   imagePrefixCache?: ImagePromptPrefixCache | undefined;
+  prefixGuard?: PromptPrefixGuard | undefined;
   settingsStore?: RuntimeSettingsStore | undefined;
   ownerId?: number | undefined;
   admin?: BotAdminOptions | undefined;
@@ -268,22 +275,16 @@ function applyKarmaToneGuidance(
     return messages;
   }
 
+  const lastIndex = messages.length - 1;
+  const target = lastIndex >= 0 ? messages[lastIndex] : undefined;
+  if (target?.role !== "user") {
+    return messages;
+  }
+
   const suffix = karmaTone.shouldWarnOnce
     ? KARMA_WARN_ONCE_SUFFIX
     : KARMA_COOL_TONE_SUFFIX;
 
-  let lastUserIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.role === "user") {
-      lastUserIndex = i;
-      break;
-    }
-  }
-  if (lastUserIndex === -1) {
-    return messages;
-  }
-
-  const target = messages[lastUserIndex]!;
   const updated: AgentMessage =
     typeof target.content === "string"
       ? { ...target, content: `${target.content}${suffix}` }
@@ -293,7 +294,7 @@ function applyKarmaToneGuidance(
         };
 
   const copy = [...messages];
-  copy[lastUserIndex] = updated;
+  copy[lastIndex] = updated;
   return copy;
 }
 
@@ -1406,6 +1407,7 @@ async function resolveVoicesForTrigger(
 
   const prioritized: StoredVoice[] = [];
   const seenVoiceIds = new Set<number>();
+  const p2VoiceIds = new Set<number>();
   const addCandidate = (voice: StoredVoice | null | undefined): void => {
     if (!voice || seenVoiceIds.has(voice.id)) {
       return;
@@ -1414,6 +1416,12 @@ async function resolveVoicesForTrigger(
     if (isVoiceEligibleForTranscription(voice)) {
       prioritized.push(voice);
     }
+  };
+  const addP2Candidate = (voice: StoredVoice | null | undefined): void => {
+    if (voice) {
+      p2VoiceIds.add(voice.id);
+    }
+    addCandidate(voice);
   };
 
   // P1: Triggering event's own primary voice(s) across all triggering album/message seqs.
@@ -1443,11 +1451,11 @@ async function resolveVoicesForTrigger(
   // P2: Replied-to voice (reply/external_reply attached on trigger event(s), or active primary on replied message).
   for (const voice of triggerVoices) {
     if (voice.sourceRole === "reply" || voice.sourceRole === "external_reply") {
-      addCandidate(voice);
+      addP2Candidate(voice);
     }
   }
   if (triggerReplyToMessageId !== undefined) {
-    addCandidate(
+    addP2Candidate(
       runtime.store.getActivePrimaryVoiceForMessage(
         threadKey,
         triggerReplyToMessageId,
@@ -1456,14 +1464,14 @@ async function resolveVoicesForTrigger(
   }
   if (triggerReplyToMessageIds && triggerReplyToMessageIds.size > 0) {
     for (const replyId of triggerReplyToMessageIds) {
-      addCandidate(
+      addP2Candidate(
         runtime.store.getActivePrimaryVoiceForMessage(threadKey, replyId),
       );
     }
   }
   if (deferredVoiceReplies && deferredVoiceReplies.length > 0) {
     for (const deferred of deferredVoiceReplies) {
-      addCandidate(
+      addP2Candidate(
         runtime.store.getActivePrimaryVoiceForMessage(
           threadKey,
           deferred.replyToMessageId,
@@ -1500,6 +1508,58 @@ async function resolveVoicesForTrigger(
     return makeStats();
   }
 
+  const lastAssistantSeq = runtime.store.getLastAssistantSeqInEpoch(threadKey);
+  const tailTriggerSeq = effectiveTriggerSeqs.at(-1);
+  const attachedTailUniqueIds = new Set<string>(
+    triggerVoices.map((voice) => voice.fileUniqueId),
+  );
+  const applyVoiceUpdate = (
+    voice: StoredVoice,
+    update: UpdateVoiceTranscriptionInput,
+  ): void => {
+    const isInPriorPrefix =
+      lastAssistantSeq !== null && voice.eventSeq < lastAssistantSeq;
+    runtime.store.updateVoiceTranscription(
+      voice.id,
+      isInPriorPrefix
+        ? { ...update, preserveRenderedPrefixForEpoch: epoch }
+        : update,
+    );
+    const sanitizedText = update.transcriptText
+      ? sanitizeVoiceTranscript(update.transcriptText)
+      : "";
+    if (
+      isInPriorPrefix &&
+      update.transcriptStatus === "done" &&
+      sanitizedText.length > 0 &&
+      tailTriggerSeq !== undefined &&
+      !attachedTailUniqueIds.has(voice.fileUniqueId)
+    ) {
+      const isExplicitReply = p2VoiceIds.has(voice.id);
+      runtime.store.attachVoicesToEvent(tailTriggerSeq, [
+        {
+          fileId: voice.fileId,
+          fileUniqueId: voice.fileUniqueId,
+          duration: voice.duration,
+          fileSize: voice.fileSize,
+          mimeType: voice.mimeType,
+          sourceRole: "reply",
+          originTelegramMessageId:
+            voice.telegramMessageId ?? voice.originTelegramMessageId,
+          transcriptStatus: "done",
+          transcriptText: update.transcriptText,
+          ...(isExplicitReply
+            ? {}
+            : {
+                prefixRenderedLine: `[earlier voice ${formatVoiceDuration(voice.duration)}]: ${sanitizedText}`,
+                prefixRenderedEpoch: epoch,
+              }),
+        },
+      ]);
+      attachedTailUniqueIds.add(voice.fileUniqueId);
+    }
+  };
+
   const effectiveMaxBytes = runtime.isStandardTelegramApi
     ? Math.min(
         audioSettings.maxAudioBytes,
@@ -1519,7 +1579,7 @@ async function resolveVoicesForTrigger(
 
   for (const voice of prioritized) {
     if (voice.duration > audioSettings.maxAudioDurationSec) {
-      runtime.store.updateVoiceTranscription(voice.id, {
+      applyVoiceUpdate(voice, {
         transcriptStatus: "skipped",
         transcriptText: null,
         transcriptError: "too_long",
@@ -1528,7 +1588,7 @@ async function resolveVoicesForTrigger(
     }
 
     if (voice.fileSize !== undefined && voice.fileSize > effectiveMaxBytes) {
-      runtime.store.updateVoiceTranscription(voice.id, {
+      applyVoiceUpdate(voice, {
         transcriptStatus: "skipped",
         transcriptText: null,
         transcriptError: "too_large",
@@ -1545,7 +1605,7 @@ async function resolveVoicesForTrigger(
     );
     if (cached !== null) {
       cacheHitCount += 1;
-      runtime.store.updateVoiceTranscription(voice.id, {
+      applyVoiceUpdate(voice, {
         transcriptStatus: "done",
         transcriptText: cached,
         transcriptError: null,
@@ -1599,7 +1659,7 @@ async function resolveVoicesForTrigger(
                 ? "failed_permanent"
                 : "failed_transient";
           for (const voice of job.voices) {
-            runtime.store.updateVoiceTranscription(voice.id, {
+            applyVoiceUpdate(voice, {
               transcriptStatus: status,
               transcriptText: null,
               transcriptError: download.reason,
@@ -1624,7 +1684,7 @@ async function resolveVoicesForTrigger(
           );
           if (sanitized.length === 0) {
             for (const voice of job.voices) {
-              runtime.store.updateVoiceTranscription(voice.id, {
+              applyVoiceUpdate(voice, {
                 transcriptStatus: "skipped",
                 transcriptText: null,
                 transcriptError: "no_speech",
@@ -1640,7 +1700,7 @@ async function resolveVoicesForTrigger(
               sanitized,
             );
             for (const voice of job.voices) {
-              runtime.store.updateVoiceTranscription(voice.id, {
+              applyVoiceUpdate(voice, {
                 transcriptStatus: "done",
                 transcriptText: sanitized,
                 transcriptError: null,
@@ -1669,7 +1729,7 @@ async function resolveVoicesForTrigger(
             );
           }
           for (const voice of job.voices) {
-            runtime.store.updateVoiceTranscription(voice.id, {
+            applyVoiceUpdate(voice, {
               transcriptStatus:
                 kind === "permanent" ? "failed_permanent" : "failed_transient",
               transcriptText: null,
@@ -2725,17 +2785,24 @@ async function runThreadTurn(
   let assistantPersisted = false;
   let preTurnPrefixScopeKey: string | undefined;
   let preTurnPrefixScope: ReturnType<ImagePromptPrefixCache["snapshotScope"]>;
+  let preTurnPromptPrefix: PromptPrefixThreadSnapshot | undefined;
+  let promptPrefixSnapshotted = false;
   const rollbackPrefixIfNeeded = (): void => {
-    if (
-      prefixCommitted &&
-      !assistantPersisted &&
-      preTurnPrefixScopeKey !== undefined
-    ) {
-      runtime.imagePrefixCache.restoreScope(
-        preTurnPrefixScopeKey,
-        preTurnPrefixScope,
-      );
-      prefixCommitted = false;
+    if (!assistantPersisted) {
+      if (prefixCommitted && preTurnPrefixScopeKey !== undefined) {
+        runtime.imagePrefixCache.restoreScope(
+          preTurnPrefixScopeKey,
+          preTurnPrefixScope,
+        );
+        prefixCommitted = false;
+      }
+      if (promptPrefixSnapshotted) {
+        runtime.options.prefixGuard?.restoreThread(
+          threadKey,
+          preTurnPromptPrefix,
+        );
+        promptPrefixSnapshotted = false;
+      }
     }
   };
 
@@ -2929,10 +2996,7 @@ async function runThreadTurn(
         break;
       }
 
-      if (
-        activeKarmaTone?.coolTone &&
-        messages.some((m) => m.role === "user")
-      ) {
+      if (activeKarmaTone?.coolTone && messages.at(-1)?.role === "user") {
         appliedCoolTone = true;
         if (activeKarmaTone.shouldWarnOnce) {
           appliedWarnGuidance = true;
@@ -3063,6 +3127,21 @@ async function runThreadTurn(
                     replyId,
                   );
                 if (updatedVoice?.transcriptStatus === "done") {
+                  const alreadyAttachedToSteered = Array.from(
+                    steeredPrep.triggerEventSeqs,
+                  ).some((seq) =>
+                    runtime.store
+                      .getVoicesForEventSeq(seq)
+                      .some(
+                        (voice) =>
+                          voice.sourceRole === "reply" &&
+                          (voice.originTelegramMessageId === replyId ||
+                            voice.fileUniqueId === updatedVoice.fileUniqueId),
+                      ),
+                  );
+                  if (alreadyAttachedToSteered) {
+                    continue;
+                  }
                   const sanitized = sanitizeVoiceTranscript(
                     updatedVoice.transcriptText ?? "",
                   );
@@ -3188,6 +3267,9 @@ async function runThreadTurn(
       preTurnPrefixScope = runtime.imagePrefixCache.snapshotScope(
         preTurnPrefixScopeKey,
       );
+      preTurnPromptPrefix =
+        runtime.options.prefixGuard?.snapshotThread(threadKey);
+      promptPrefixSnapshotted = true;
       if (pendingPrefixCommit) {
         pendingPrefixCommit();
         prefixCommitted = true;
@@ -3209,6 +3291,9 @@ async function runThreadTurn(
           },
         });
       } catch (error) {
+        if (error instanceof PromptPrefixMutationError) {
+          throw error;
+        }
         replyFailed = true;
         turnOutcome = "failed";
         turnFailure = {
