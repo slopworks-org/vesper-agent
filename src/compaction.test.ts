@@ -3,6 +3,27 @@ import type { AgentSummarizeRequest } from "./agent.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
+function appendTestImage(
+  store: ChatThreadStore,
+  threadKey: string,
+  msgId: number,
+): void {
+  store.appendEvent({
+    threadKey,
+    kind: "message",
+    role: "user",
+    content: `img ${msgId}`,
+    telegramMessageId: msgId,
+    attachments: [
+      {
+        kind: "photo",
+        fileId: `f-${msgId}`,
+        fileUniqueId: `u-${msgId}`,
+      },
+    ],
+  });
+}
+
 describe("compactThreadIfNeeded", () => {
   test("returns within-budget no-op without calling summarizer when under maxContextChars", async () => {
     const store = new ChatThreadStore(":memory:", {
@@ -1297,6 +1318,272 @@ describe("compactThreadIfNeeded", () => {
       ).toEqual({ compacted: false, reason: "within-budget" });
     } finally {
       store.close();
+    }
+  });
+
+  test("supports soft thresholdRatio for chars and images while preserving hard default", async () => {
+    const charStore = new ChatThreadStore(":memory:", {
+      maxContextChars: 500,
+      retainContextChars: 150,
+      maxSummaryChars: 100,
+    });
+    try {
+      // Total rendered length: "Alice: " (7) + 190 + "\n" (1) + "Bob: " (5) + 196 = 399 (< 400)
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Alice: ${"A".repeat(190)}`,
+        telegramMessageId: 1,
+      });
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Bob: ${"B".repeat(196)}`,
+        telegramMessageId: 2,
+      });
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).toBeNull();
+      expect(charStore.planCompaction("-1001")).toBeNull();
+
+      // Bump total rendered chars to exactly 400 (80% of 500).
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "!",
+        telegramMessageId: 3,
+      });
+      // Soft threshold triggers at >= 80%; default and invalid ratios stay hard (> 100%).
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).not.toBeNull();
+      expect(charStore.planCompaction("-1001")).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 1 }),
+      ).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 1.5 }),
+      ).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 0 }),
+      ).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: -0.5 }),
+      ).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: Number.NaN }),
+      ).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", {
+          thresholdRatio: Number.POSITIVE_INFINITY,
+        }),
+      ).toBeNull();
+
+      const softResult = await compactThreadIfNeeded(
+        charStore,
+        {
+          async summarize() {
+            return "- Compacted at soft threshold";
+          },
+        },
+        "-1001",
+        { thresholdRatio: 0.8 },
+      );
+      expect(softResult).toEqual({
+        compacted: true,
+        reason: "compacted",
+        epoch: 2,
+      });
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).toBeNull();
+    } finally {
+      charStore.close();
+    }
+
+    // Verify exact 100% hard threshold is NOT triggered (strictly > maxContextChars).
+    const exactHardStore = new ChatThreadStore(":memory:", {
+      maxContextChars: 100,
+      retainContextChars: 50,
+      maxSummaryChars: 0,
+    });
+    try {
+      exactHardStore.appendEvent({
+        threadKey: "-1002",
+        kind: "message",
+        role: "user",
+        content: "A".repeat(49),
+        telegramMessageId: 1,
+      });
+      exactHardStore.appendEvent({
+        threadKey: "-1002",
+        kind: "message",
+        role: "user",
+        content: "B".repeat(50),
+        telegramMessageId: 2,
+      });
+      // Coalesced user content: 49 + "\n" (1) + 50 = 100
+      expect(exactHardStore.planCompaction("-1002")).toBeNull();
+      expect(
+        exactHardStore.planCompaction("-1002", { thresholdRatio: 0.8 }),
+      ).not.toBeNull();
+    } finally {
+      exactHardStore.close();
+    }
+
+    const imageCases: Array<{
+      maxActiveImages: number;
+      belowCount: number;
+      triggerCount: number | null;
+    }> = [
+      { maxActiveImages: 10, belowCount: 7, triggerCount: 8 },
+      { maxActiveImages: 5, belowCount: 3, triggerCount: 4 },
+      { maxActiveImages: 2, belowCount: 1, triggerCount: 2 },
+      // Single allowed image must never be evicted at soft threshold.
+      { maxActiveImages: 1, belowCount: 1, triggerCount: null },
+    ];
+
+    for (const tc of imageCases) {
+      const imgStore = new ChatThreadStore(":memory:", {
+        maxContextChars: 100_000,
+        retainContextChars: 50_000,
+        maxSummaryChars: 10_000,
+        maxActiveImages: tc.maxActiveImages,
+        imageContextCharWeight: 10,
+      });
+      try {
+        for (let i = 1; i <= tc.belowCount; i += 1) {
+          appendTestImage(imgStore, "-1003", i);
+        }
+        // Extra text event so rows.length > 1 even when belowCount === 1.
+        imgStore.appendEvent({
+          threadKey: "-1003",
+          kind: "message",
+          role: "user",
+          content: "hello",
+          telegramMessageId: 999,
+        });
+        expect(
+          imgStore.planCompaction("-1003", { thresholdRatio: 0.8 }),
+        ).toBeNull();
+        expect(imgStore.planCompaction("-1003")).toBeNull();
+
+        if (tc.triggerCount !== null) {
+          for (let i = tc.belowCount + 1; i <= tc.triggerCount; i += 1) {
+            appendTestImage(imgStore, "-1003", i);
+          }
+          expect(
+            imgStore.planCompaction("-1003", { thresholdRatio: 0.8 }),
+          ).not.toBeNull();
+          expect(imgStore.planCompaction("-1003")).toBeNull();
+        }
+      } finally {
+        imgStore.close();
+      }
+    }
+  });
+
+  test("settles strictly below soft threshold in one pass even when retainContextChars + maxSummaryChars >= soft limit", async () => {
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 1_000,
+      retainContextChars: 650,
+      maxSummaryChars: 200,
+      maxRecentSummaries: 4,
+    });
+
+    try {
+      // Seed enough messages to exceed 80% soft threshold (800) while staying under hard 1,000.
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Alice: ${"A".repeat(220)}`,
+        telegramMessageId: 1,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Bob: ${"B".repeat(220)}`,
+        telegramMessageId: 2,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Cara: ${"C".repeat(220)}`,
+        telegramMessageId: 3,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Dan: ${"D".repeat(160)}`,
+        telegramMessageId: 4,
+      });
+      expect(
+        store.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).not.toBeNull();
+      expect(store.planCompaction("-1001")).toBeNull();
+
+      // Return a full-capacity summary (200 chars).
+      const result = await compactThreadIfNeeded(
+        store,
+        {
+          async summarize() {
+            return "S".repeat(200);
+          },
+        },
+        "-1001",
+        { thresholdRatio: 0.8 },
+      );
+      expect(result).toEqual({
+        compacted: true,
+        reason: "compacted",
+        epoch: 2,
+      });
+
+      // Must settle strictly below the 80% soft threshold in one pass (no thrashing).
+      expect(store.planCompaction("-1001", { thresholdRatio: 0.8 })).toBeNull();
+    } finally {
+      store.close();
+    }
+
+    // Same invariant when maxSummaryChars = 0.
+    const noSummaryStore = new ChatThreadStore(":memory:", {
+      maxContextChars: 1_000,
+      retainContextChars: 900,
+      maxSummaryChars: 0,
+    });
+    try {
+      for (let i = 1; i <= 5; i += 1) {
+        noSummaryStore.appendEvent({
+          threadKey: "-1002",
+          kind: "message",
+          role: "user",
+          content: `U${i}: ${"X".repeat(170)}`,
+          telegramMessageId: i,
+        });
+      }
+      const res = await compactThreadIfNeeded(
+        noSummaryStore,
+        {
+          async summarize() {
+            throw new Error("Should not summarize when maxSummaryChars = 0");
+          },
+        },
+        "-1002",
+        { thresholdRatio: 0.8 },
+      );
+      expect(res).toEqual({ compacted: true, reason: "compacted", epoch: 2 });
+      expect(
+        noSummaryStore.planCompaction("-1002", { thresholdRatio: 0.8 }),
+      ).toBeNull();
+    } finally {
+      noSummaryStore.close();
     }
   });
 });

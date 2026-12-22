@@ -7660,8 +7660,17 @@ describe("voice messages lazy transcription", () => {
       // Original message #1 was evicted by compaction
       expect(store.hasActiveEventWithVoice("-1001", 1)).toBe(false);
 
-      // Re-attached reply voice on trigger message #2 carries over failed_permanent (not pending)
-      const reattachedVoices = store.getActiveVoicesForThread("-1001");
+      // Re-attached reply voice on trigger message #2 carries over failed_permanent (not pending).
+      // Look up by event seq because post-reply background compaction may already have rolled
+      // the oversized trigger message #2 into an episode on this tiny test budget.
+      const triggerEvent2 = store
+        .getDatabase()
+        .query<{ seq: number }, [number]>(
+          "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id = ?",
+        )
+        .get(2);
+      expect(triggerEvent2).not.toBeNull();
+      const reattachedVoices = store.getVoicesForEventSeq(triggerEvent2!.seq);
       const replyVoice = reattachedVoices.find(
         (v) => v.sourceRole === "reply" && v.originTelegramMessageId === 1,
       );
@@ -7731,8 +7740,15 @@ describe("voice messages lazy transcription", () => {
 
       expect(downloadCalls).toBe(1);
       expect(store.hasActiveEventWithVoice("-1001", 4)).toBe(false);
+      const triggerEvent5 = store
+        .getDatabase()
+        .query<{ seq: number }, [number]>(
+          "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id = ?",
+        )
+        .get(5);
+      expect(triggerEvent5).not.toBeNull();
       const skippedReply = store
-        .getActiveVoicesForThread("-1001")
+        .getVoicesForEventSeq(triggerEvent5!.seq)
         .find(
           (v) => v.sourceRole === "reply" && v.originTelegramMessageId === 4,
         );
@@ -7745,6 +7761,7 @@ describe("voice messages lazy transcription", () => {
         "[replied voice 5:01 (too long to transcribe)]",
       );
     } finally {
+      await bot.stop();
       store.close();
     }
   });
@@ -9212,6 +9229,1256 @@ describe("same-author message coalescing and mid-tool-loop steering", () => {
         store.getActivePrimaryVoiceForMessage("-1001", 50)?.transcriptText,
       ).toBe("deploy at five pm");
     } finally {
+      store.close();
+    }
+  });
+});
+
+function createDeferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeSimplePhotoUpdate(
+  updateId: number,
+  messageId: number,
+  caption?: string,
+): Update {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: messageId,
+      date: 1_700_000_000 + messageId,
+      chat: { id: -1001, type: "supergroup", title: "Test Group" },
+      from: { id: 101, is_bot: false, first_name: "Alice" },
+      photo: [
+        {
+          file_id: `photo-${messageId}`,
+          file_unique_id: `uniq-${messageId}`,
+          width: 100,
+          height: 100,
+          file_size: 100,
+        },
+      ],
+      ...(caption
+        ? {
+            caption,
+            caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+          }
+        : {}),
+    } as unknown as NonNullable<Update["message"]>,
+  };
+}
+
+function makeAlbumPhotoUpdate(
+  updateId: number,
+  messageId: number,
+  mediaGroupId: string,
+  caption?: string,
+): Update {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: messageId,
+      media_group_id: mediaGroupId,
+      date: 1_700_000_000 + messageId,
+      chat: { id: -1001, type: "supergroup", title: "Test Group" },
+      from: { id: 101, is_bot: false, first_name: "Alice" },
+      photo: [
+        {
+          file_id: `album-photo-${messageId}`,
+          file_unique_id: `uniq-album-photo-${messageId}`,
+          width: 100,
+          height: 100,
+          file_size: 100,
+        },
+      ],
+      ...(caption
+        ? {
+            caption,
+            caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+          }
+        : {}),
+    } as unknown as NonNullable<Update["message"]>,
+  };
+}
+
+describe("background context compaction", () => {
+  test("delivers reply before background soft-threshold compaction finishes and rotates epoch for next reply", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    const summarizeRequests: AgentSummarizeRequest[] = [];
+    const summarizeStarted = createDeferred<void>();
+    const summarizeGate = createDeferred<string>();
+    const deliveredReplies: string[] = [];
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return `reply-${replyRequests.length}`;
+        },
+        async summarize(req) {
+          summarizeRequests.push(req);
+          summarizeStarted.resolve();
+          return summarizeGate.promise;
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 150,
+          maxSummaryChars: 100,
+        },
+        onApiCall(method, payload) {
+          if (method === "sendRichMessage") {
+            const markdown =
+              (payload.rich_message as { markdown?: string } | undefined)
+                ?.markdown ?? "";
+            deliveredReplies.push(markdown);
+          }
+          return undefined;
+        },
+      },
+    );
+
+    try {
+      // Passive message stays below both soft (400) and hard (500) thresholds.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: `Alice: ${"A".repeat(260)}`,
+        }),
+      );
+      expect(summarizeRequests).toHaveLength(0);
+
+      // Triggered turn pushes rendered context >= 80% (400) but < 100% (500).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          text: `@vesper_agent_bot ${"B".repeat(130)}`,
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      // Reply is delivered BEFORE summarize resolves!
+      expect(deliveredReplies).toEqual(["reply-1"]);
+      expect(replyRequests[0]?.cacheKey).toBe("tg:-1001:e1");
+      await summarizeStarted.promise;
+      expect(summarizeRequests).toHaveLength(1);
+      expect(store.getThreadEpoch("-1001")).toBe(1);
+
+      // Now finish background compaction and drain via bot.stop().
+      summarizeGate.resolve("- Compacted earlier chat");
+      await bot.stop();
+
+      expect(store.getThreadEpoch("-1001")).toBe(2);
+
+      // Next reply uses rotated epoch cacheKey and includes the memory block.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          text: "@vesper_agent_bot follow up",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(replyRequests[1]?.cacheKey).toBe("tg:-1001:e2");
+      expect(replyRequests[1]?.messages[0]?.content).toContain(
+        "[Conversation memory — earlier messages compacted for context]",
+      );
+      expect(replyRequests[1]?.messages[0]?.content).toContain(
+        "- Compacted earlier chat",
+      );
+    } finally {
+      summarizeGate.resolve("- Cleanup");
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("triggers non-blocking background compaction at soft maxActiveImages threshold", async () => {
+    const summarizeStarted = createDeferred<void>();
+    const summarizeGate = createDeferred<string>();
+    let summarizeCalls = 0;
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply() {
+          return "image reply";
+        },
+        async summarize() {
+          summarizeCalls += 1;
+          summarizeStarted.resolve();
+          return summarizeGate.promise;
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 100_000,
+          retainContextChars: 50_000,
+          maxSummaryChars: 10_000,
+          maxActiveImages: 5,
+          imageContextCharWeight: 10,
+        },
+        botOptions: {
+          downloadImage: async () => ({
+            ok: true,
+            dataUrl: "data:image/jpeg;base64,AQID",
+            mimeType: "image/jpeg",
+            byteLength: 3,
+          }),
+        },
+      },
+    );
+
+    try {
+      // 3 passive photos (< 4 soft threshold) -> no compaction.
+      await bot.handleUpdate(makeSimplePhotoUpdate(1, 1));
+      await bot.handleUpdate(makeSimplePhotoUpdate(2, 2));
+      await bot.handleUpdate(makeSimplePhotoUpdate(3, 3));
+      expect(summarizeCalls).toBe(0);
+
+      // 4th photo triggers reply (4/5 = 80% soft threshold, still < 5 hard).
+      await bot.handleUpdate(
+        makeSimplePhotoUpdate(4, 4, "@vesper_agent_bot look"),
+      );
+      await summarizeStarted.promise;
+      expect(summarizeCalls).toBe(1);
+      expect(store.getThreadEpoch("-1001")).toBe(1);
+
+      summarizeGate.resolve("- Earlier photos compacted");
+      await bot.stop();
+
+      expect(store.getThreadEpoch("-1001")).toBe(2);
+      expect(store.getThreadDetail("-1001")?.activeImages).toBeLessThan(4);
+    } finally {
+      summarizeGate.resolve("- Cleanup");
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("backs off post-reply background compaction when sync hard-overflow compaction just failed", async () => {
+    let summarizeCalls = 0;
+    const warnings: string[] = [];
+    const { bot, store } = setupTestBot(
+      {
+        async reply() {
+          return "still replied";
+        },
+        async summarize() {
+          summarizeCalls += 1;
+          throw new Error("temporary failure");
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 400,
+          retainContextChars: 120,
+          maxSummaryChars: 60,
+        },
+        botOptions: {
+          logger: {
+            debug() {},
+            info() {},
+            warn(event) {
+              warnings.push(event);
+            },
+            error() {},
+          },
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: `Alice: ${"A".repeat(420)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          text: "@vesper_agent_bot hi",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      // Only the sync hard-overflow attempt ran; post-reply background compaction respected backoff.
+      expect(summarizeCalls).toBe(1);
+      expect(warnings).toContain("compaction_failed");
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("allows concurrent passive messages and replies during in-flight background compaction and preserves new messages", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    const summarizeStarted = createDeferred<void>();
+    const summarizeGates = [createDeferred<string>(), createDeferred<string>()];
+    let summarizeCalls = 0;
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return `reply-${replyRequests.length}`;
+        },
+        async summarize() {
+          const gate = summarizeGates[summarizeCalls];
+          summarizeCalls += 1;
+          if (summarizeCalls === 1) {
+            summarizeStarted.resolve();
+          }
+          return gate ? gate.promise : "- Extra";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 1_000,
+          retainContextChars: 200,
+          maxSummaryChars: 120,
+        },
+      },
+    );
+
+    try {
+      // Trigger reply 1 -> crosses 80% soft (800) while staying well below 100% hard (1,000)
+      // so concurrent passive + reply 2 also remain below the hard limit (even with framing headers).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: `Alice: ${"A".repeat(600)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          text: `@vesper_agent_bot ${"B".repeat(180)}`,
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await summarizeStarted.promise;
+      expect(summarizeCalls).toBe(1);
+
+      // While background compaction is still blocked, concurrent passive message & reply 2 finish immediately!
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          text: "Bob: concurrent passive note",
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 4,
+          text: "@vesper_agent_bot concurrent reply",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(replyRequests).toHaveLength(2);
+      // Duplicate background compaction was coalesced (still only 1 in-flight summarize call).
+      expect(summarizeCalls).toBe(1);
+
+      // Finish background compaction(s).
+      summarizeGates[0]!.resolve("- First background summary");
+      summarizeGates[1]!.resolve("- Second background summary");
+      await bot.stop();
+
+      // Messages sent during in-flight background compaction are preserved!
+      const snap = store.getPromptSnapshot("-1001");
+      const joined = snap.messages.map((m) => m.content).join("\n");
+      expect(joined).toContain("Bob: concurrent passive note");
+      expect(joined).toContain("concurrent reply");
+      expect(snap.epoch).toBeGreaterThanOrEqual(2);
+    } finally {
+      summarizeGates[0]!.resolve("- Cleanup 1");
+      summarizeGates[1]!.resolve("- Cleanup 2");
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("bot.stop() waits for in-flight background compaction before resolving", async () => {
+    const summarizeStarted = createDeferred<void>();
+    const summarizeGate = createDeferred<string>();
+    const { bot, store } = setupTestBot(
+      {
+        async reply() {
+          return "ok";
+        },
+        async summarize() {
+          summarizeStarted.resolve();
+          return summarizeGate.promise;
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 150,
+          maxSummaryChars: 100,
+        },
+      },
+    );
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: `Alice: ${"A".repeat(260)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          text: `@vesper_agent_bot ${"B".repeat(130)}`,
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await summarizeStarted.promise;
+
+      let stopped = false;
+      const stopPromise = bot.stop().then(() => {
+        stopped = true;
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(stopped).toBe(false);
+      expect(store.getThreadEpoch("-1001")).toBe(1);
+
+      summarizeGate.resolve("- Drained summary");
+      await stopPromise;
+
+      expect(stopped).toBe(true);
+      expect(store.getThreadEpoch("-1001")).toBe(2);
+    } finally {
+      summarizeGate.resolve("- Cleanup");
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("re-attaches deferred photo and voice with preserved transcript when concurrent background compaction evicts them mid-prep", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    const downloadedImages: string[] = [];
+    let audioDownloadCalls = 0;
+    let transcribeCalls = 0;
+    let evictTargetMessageId: number | null = 12;
+
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 10_000,
+      retainContextChars: 5_000,
+      maxSummaryChars: 1_000,
+    });
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ passiveAudioLookbackCount: 2 });
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return "got both";
+        },
+        async summarize() {
+          return "- Unused";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        downloadImage: async (attachment) => {
+          downloadedImages.push(attachment.fileId);
+          return {
+            ok: true,
+            dataUrl: "data:image/jpeg;base64,/9j/",
+            mimeType: "image/jpeg",
+            byteLength: 3,
+          };
+        },
+        downloadAudio: async () => {
+          audioDownloadCalls += 1;
+          return {
+            ok: true,
+            bytes: new Uint8Array([0x4f, 0x67, 0x67, 0x53]),
+            format: "ogg",
+            mimeType: "audio/ogg",
+            fileName: "voice.ogg",
+            byteLength: 4,
+          };
+        },
+        audioTranscriber: {
+          async transcribe() {
+            transcribeCalls += 1;
+            // Simulate a concurrent background compaction committing while voice transcription awaits,
+            // evicting the referenced earlier message before getPromptSnapshot runs.
+            if (evictTargetMessageId !== null) {
+              const targetId = evictTargetMessageId;
+              const triggerRow = store
+                .getDatabase()
+                .query<{ seq: number }, [number]>(
+                  "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id = ?",
+                )
+                .get(targetId);
+              const detail = store.getThreadDetail("-1001")!;
+              if (triggerRow) {
+                store.commitCompaction({
+                  threadKey: "-1001",
+                  expectedEpoch: detail.epoch,
+                  expectedStartSeq: detail.startSeq,
+                  nextStartSeq: triggerRow.seq,
+                  supersedeIds: [],
+                  insertSummaries: [
+                    {
+                      tier: 1,
+                      seqFrom: detail.startSeq,
+                      seqTo: triggerRow.seq - 1,
+                      content: `- Concurrent background compaction before ${targetId}`,
+                    },
+                  ],
+                });
+              }
+            }
+            return {
+              text:
+                transcribeCalls === 1
+                  ? "meet at noon sharp"
+                  : "what is in that photo",
+            };
+          },
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 950 } } as never;
+    });
+
+    try {
+      // 1. Deferred voice reply evicted mid-transcription by concurrent compaction.
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 11,
+          date: 1_700_000_011,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          voice: {
+            file_id: "deferred-voice-11",
+            file_unique_id: "uniq-voice-11",
+            duration: 9,
+            mime_type: "audio/ogg",
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 12,
+          date: 1_700_000_012,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 102, is_bot: false, first_name: "Bob" },
+          text: "@vesper_agent_bot transcribe this",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          reply_to_message: {
+            message_id: 11,
+            date: 1_700_000_011,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 101, is_bot: false, first_name: "Alice" },
+            voice: {
+              file_id: "deferred-voice-11",
+              file_unique_id: "uniq-voice-11",
+              duration: 9,
+              mime_type: "audio/ogg",
+            },
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+
+      expect(audioDownloadCalls).toBe(1);
+      expect(transcribeCalls).toBe(1);
+      expect(store.hasActiveEventWithVoice("-1001", 11)).toBe(false);
+      const voicePrompt = (replyRequests[0]?.messages ?? [])
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      expect(voicePrompt).toContain("[replied voice 0:09]: meet at noon sharp");
+
+      const reattachedVoice = store
+        .getActiveVoicesForThread("-1001")
+        .find(
+          (v) => v.sourceRole === "reply" && v.originTelegramMessageId === 11,
+        );
+      expect(reattachedVoice?.transcriptStatus).toBe("done");
+      expect(reattachedVoice?.transcriptText).toBe("meet at noon sharp");
+
+      // 2. Deferred photo reply evicted mid-prep by concurrent compaction.
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 20,
+          date: 1_700_000_020,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "deferred-photo-20",
+              file_unique_id: "uniq-photo-20",
+              width: 100,
+              height: 100,
+              file_size: 100,
+            },
+          ],
+        } as unknown as NonNullable<Update["message"]>,
+      });
+
+      evictTargetMessageId = 21;
+      await bot.handleUpdate({
+        update_id: 4,
+        message: {
+          message_id: 21,
+          date: 1_700_000_021,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 102, is_bot: false, first_name: "Bob" },
+          caption: "@vesper_agent_bot describe this photo",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+          voice: {
+            file_id: "trigger-voice-21",
+            file_unique_id: "uniq-voice-21",
+            duration: 3,
+            mime_type: "audio/ogg",
+          },
+          reply_to_message: {
+            message_id: 20,
+            date: 1_700_000_020,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 101, is_bot: false, first_name: "Alice" },
+            photo: [
+              {
+                file_id: "deferred-photo-20",
+                file_unique_id: "uniq-photo-20",
+                width: 100,
+                height: 100,
+                file_size: 100,
+              },
+            ],
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+      await bot.stop();
+
+      expect(store.hasActiveEventWithAttachments("-1001", 20)).toBe(false);
+      expect(downloadedImages).toContain("deferred-photo-20");
+      const photoReplyImages = (replyRequests[1]?.messages ?? []).flatMap(
+        (m) =>
+          Array.isArray(m.content)
+            ? m.content.filter((p) => p.type === "image")
+            : [],
+      );
+      expect(photoReplyImages.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("passive messages crossing 80-99% soft char and image thresholds never trigger summarize", async () => {
+    let summarizeCalls = 0;
+
+    // 1. Soft char zone (80-99%)
+    const charSetup = setupTestBot(
+      {
+        async reply() {
+          return "unused";
+        },
+        async summarize() {
+          summarizeCalls += 1;
+          return "- Should not run";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 150,
+          maxSummaryChars: 100,
+        },
+      },
+    );
+    try {
+      await charSetup.bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: `Alice: ${"A".repeat(220)}`,
+        }),
+      );
+      await charSetup.bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          text: `Bob: ${"B".repeat(200)}`,
+        }),
+      );
+      expect(
+        charSetup.store.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).not.toBeNull();
+      expect(charSetup.store.planCompaction("-1001")).toBeNull();
+      expect(summarizeCalls).toBe(0);
+    } finally {
+      await charSetup.bot.stop();
+      charSetup.store.close();
+    }
+
+    // 2. Soft image zone (4/5 = 80%)
+    const imgSetup = setupTestBot(
+      {
+        async reply() {
+          return "unused";
+        },
+        async summarize() {
+          summarizeCalls += 1;
+          return "- Should not run";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 100_000,
+          retainContextChars: 50_000,
+          maxSummaryChars: 10_000,
+          maxActiveImages: 5,
+          imageContextCharWeight: 10,
+        },
+      },
+    );
+    try {
+      for (let i = 1; i <= 4; i += 1) {
+        await imgSetup.bot.handleUpdate(makeSimplePhotoUpdate(i, i));
+      }
+      expect(
+        imgSetup.store.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).not.toBeNull();
+      expect(imgSetup.store.planCompaction("-1001")).toBeNull();
+      expect(summarizeCalls).toBe(0);
+    } finally {
+      await imgSetup.bot.stop();
+      imgSetup.store.close();
+    }
+  });
+
+  test("preserves failed_permanent voice status without re-downloading when concurrent compaction evicts it during sendChatAction", async () => {
+    let downloadCalls = 0;
+    let transcribeCalls = 0;
+    let evictedDuringTyping = false;
+    const replyRequests: AgentReplyRequest[] = [];
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 10_000,
+      retainContextChars: 5_000,
+      maxSummaryChars: 1_000,
+    });
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ passiveAudioLookbackCount: 0 });
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return "noted";
+        },
+        async summarize() {
+          return "- Unused";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        downloadAudio: async () => {
+          downloadCalls += 1;
+          return {
+            ok: true,
+            bytes: new Uint8Array([0x4f, 0x67, 0x67, 0x53]),
+            format: "ogg",
+            mimeType: "audio/ogg",
+            fileName: "voice.ogg",
+            byteLength: 4,
+          };
+        },
+        audioTranscriber: {
+          async transcribe() {
+            transcribeCalls += 1;
+            throw new AudioTranscriptionError("unsupported", "permanent", {
+              statusCode: 415,
+            });
+          },
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        // Evict voice msg 10 during sendChatAction on trigger msg 12 (after absorbBatch, before resolveVoicesForTrigger).
+        const trigger12 = store
+          .getDatabase()
+          .query<{ seq: number }, [number]>(
+            "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id = ?",
+          )
+          .get(12);
+        if (trigger12 && !evictedDuringTyping) {
+          evictedDuringTyping = true;
+          const detail = store.getThreadDetail("-1001")!;
+          store.commitCompaction({
+            threadKey: "-1001",
+            expectedEpoch: detail.epoch,
+            expectedStartSeq: detail.startSeq,
+            nextStartSeq: trigger12.seq,
+            supersedeIds: [],
+            insertSummaries: [
+              {
+                tier: 1,
+                seqFrom: detail.startSeq,
+                seqTo: trigger12.seq - 1,
+                content: "- Background compaction evicted msg 10 during typing",
+              },
+            ],
+          });
+        }
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 960 } } as never;
+    });
+
+    try {
+      // Seed passive voice msg 10 and resolve it as failed_permanent on Turn 1.
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_010,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          voice: {
+            file_id: "perm-fail-10",
+            file_unique_id: "uniq-perm-fail-10",
+            duration: 11,
+            mime_type: "audio/ogg",
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1_700_000_011,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 102, is_bot: false, first_name: "Bob" },
+          text: "@vesper_agent_bot check voice",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          reply_to_message: {
+            message_id: 10,
+            date: 1_700_000_010,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 101, is_bot: false, first_name: "Alice" },
+            voice: {
+              file_id: "perm-fail-10",
+              file_unique_id: "uniq-perm-fail-10",
+              duration: 11,
+              mime_type: "audio/ogg",
+            },
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+      expect(downloadCalls).toBe(1);
+      expect(transcribeCalls).toBe(1);
+      expect(
+        store.getActivePrimaryVoiceForMessage("-1001", 10)?.transcriptStatus,
+      ).toBe("failed_permanent");
+
+      // Turn 2 replies to still-active failed_permanent voice msg 10; compaction evicts msg 10 during sendChatAction.
+      await bot.handleUpdate({
+        update_id: 3,
+        message: {
+          message_id: 12,
+          date: 1_700_000_012,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 102, is_bot: false, first_name: "Bob" },
+          text: "@vesper_agent_bot try again",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          reply_to_message: {
+            message_id: 10,
+            date: 1_700_000_010,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 101, is_bot: false, first_name: "Alice" },
+            voice: {
+              file_id: "perm-fail-10",
+              file_unique_id: "uniq-perm-fail-10",
+              duration: 11,
+              mime_type: "audio/ogg",
+            },
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+
+      expect(evictedDuringTyping).toBe(true);
+      expect(store.hasActiveEventWithVoice("-1001", 10)).toBe(false);
+      // MUST NOT re-download or re-transcribe the evicted failed_permanent voice.
+      expect(downloadCalls).toBe(1);
+      expect(transcribeCalls).toBe(1);
+      const reattached = store
+        .getActiveVoicesForThread("-1001")
+        .find(
+          (v) => v.sourceRole === "reply" && v.originTelegramMessageId === 10,
+        );
+      expect(reattached?.transcriptStatus).toBe("failed_permanent");
+      expect(reattached?.transcriptAttempts).toBe(1);
+      const secondPrompt = (replyRequests[1]?.messages ?? [])
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      expect(secondPrompt).toContain(
+        "[replied voice 0:11 (transcription unavailable)]",
+      );
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("bounds post-reply background compaction to completed assistant seq so in-progress multi-event turn is never evicted", async () => {
+    const summarizeStarted = createDeferred<void>();
+    const summarizeGate = createDeferred<string>();
+    const replyRequests: AgentReplyRequest[] = [];
+    const albumReady = createDeferred<void>();
+    let summarizeCalls = 0;
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          return `reply-${replyRequests.length}`;
+        },
+        async summarize() {
+          summarizeCalls += 1;
+          if (summarizeCalls === 1) {
+            summarizeStarted.resolve();
+            return summarizeGate.promise;
+          }
+          return "- Follow-up summary";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 800,
+          retainContextChars: 150,
+          maxSummaryChars: 100,
+        },
+        botOptions: {
+          mediaGroupDebounceMs: 30,
+          detachUpdates: true,
+        },
+      },
+    );
+
+    try {
+      // Turn 1 crosses soft threshold (640) and starts background compaction bounded to reply-1's seq.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          text: `Alice: ${"A".repeat(480)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          text: `@vesper_agent_bot ${"B".repeat(160)}`,
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await summarizeStarted.promise;
+
+      const reply1Event = store
+        .getDatabase()
+        .query<{ seq: number }, []>(
+          "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND kind = 'assistant' ORDER BY seq DESC LIMIT 1",
+        )
+        .get()!;
+
+      // Send a 2-photo triggered album (Turn 2) while Turn 1's background compaction is still in flight.
+      await bot.handleUpdate(
+        makeAlbumPhotoUpdate(
+          3,
+          3,
+          "album-turn-2",
+          "@vesper_agent_bot album part",
+        ),
+      );
+      await bot.handleUpdate(makeAlbumPhotoUpdate(4, 4, "album-turn-2"));
+      // Finish Turn 1's background compaction while the album is flushing / mid-prep.
+      summarizeGate.resolve("- Turn 1 background summary");
+      albumReady.resolve();
+      await albumReady.promise;
+      await bot.stop();
+
+      const albumSeqs = store
+        .getDatabase()
+        .query<{ seq: number }, []>(
+          "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id IN (3, 4) ORDER BY seq ASC",
+        )
+        .all();
+      expect(albumSeqs).toHaveLength(2);
+      expect(albumSeqs[0]!.seq).toBeGreaterThan(reply1Event.seq);
+      expect(replyRequests).toHaveLength(2);
+      const turn2Text = replyRequests[1]!.messages
+        .map((m) => (typeof m.content === "string" ? m.content : ""))
+        .join("\n");
+      expect(turn2Text).toContain("album part");
+      expect(turn2Text).toContain("2/2");
+    } finally {
+      summarizeGate.resolve("- Cleanup");
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("preserves deferred voice transcript and photo without duplicate lines when concurrent compaction evicts them mid-Phase-3 steering", async () => {
+    const toolReady = createDeferred<void>();
+    const releaseTool = createDeferred<void>();
+    const steeredResults: AgentMessage[][] = [];
+    const downloadedImages: string[] = [];
+    let transcribeCalls = 0;
+
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 10_000,
+      retainContextChars: 5_000,
+      maxSummaryChars: 1_000,
+    });
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ passiveAudioLookbackCount: 0 });
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          if (req.consumeSteeringMessages) {
+            toolReady.resolve();
+            await releaseTool.promise;
+            steeredResults.push(await req.consumeSteeringMessages());
+          }
+          return "steered ok";
+        },
+        async summarize() {
+          return "- Unused";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        detachUpdates: true,
+        downloadImage: async (attachment) => {
+          downloadedImages.push(attachment.fileId);
+          return {
+            ok: true,
+            dataUrl: "data:image/jpeg;base64,/9j/",
+            mimeType: "image/jpeg",
+            byteLength: 3,
+          };
+        },
+        downloadAudio: async () => ({
+          ok: true,
+          bytes: new Uint8Array([0x4f, 0x67, 0x67, 0x53]),
+          format: "ogg",
+          mimeType: "audio/ogg",
+          fileName: "voice.ogg",
+          byteLength: 4,
+        }),
+        audioTranscriber: {
+          async transcribe() {
+            transcribeCalls += 1;
+            // Evict both passive voice msg 50 and passive photo msg 51 while Phase 3 voice transcription awaits.
+            const steerRow = store
+              .getDatabase()
+              .query<{ seq: number }, [number]>(
+                "SELECT seq FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id = ?",
+              )
+              .get(53);
+            if (steerRow) {
+              const detail = store.getThreadDetail("-1001")!;
+              store.commitCompaction({
+                threadKey: "-1001",
+                expectedEpoch: detail.epoch,
+                expectedStartSeq: detail.startSeq,
+                nextStartSeq: steerRow.seq,
+                supersedeIds: [],
+                insertSummaries: [
+                  {
+                    tier: 1,
+                    seqFrom: detail.startSeq,
+                    seqTo: steerRow.seq - 1,
+                    content: "- Concurrent compaction during Phase 3 steering",
+                  },
+                ],
+              });
+            }
+            return { text: "ship at six pm" };
+          },
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 970 } } as never;
+    });
+
+    try {
+      // Passive voice msg 50 and passive photo msg 51.
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 50,
+          date: 1_700_000_000,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 20, is_bot: false, first_name: "Bob" },
+          voice: {
+            file_id: "steer-voice-50",
+            file_unique_id: "uniq-steer-voice-50",
+            duration: 8,
+            file_size: 1_000,
+          },
+        } as unknown as NonNullable<Update["message"]>,
+      });
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 51,
+          date: 1_700_000_001,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 20, is_bot: false, first_name: "Bob" },
+          photo: [
+            {
+              file_id: "steer-photo-51",
+              file_unique_id: "uniq-steer-photo-51",
+              width: 100,
+              height: 100,
+              file_size: 100,
+            },
+          ],
+        } as unknown as NonNullable<Update["message"]>,
+      });
+
+      // Start Turn 1 (holds open in tool loop).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 52,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot working",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await toolReady.promise;
+
+      // Steer twice from same author: msg 53 replies to voice #50, msg 54 replies to photo #51.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 53,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot also check this voice",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 50,
+            date: 1_700_000_000,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 20, is_bot: false, first_name: "Bob" },
+            voice: {
+              file_id: "steer-voice-50",
+              file_unique_id: "uniq-steer-voice-50",
+              duration: 8,
+              file_size: 1_000,
+            },
+          },
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 54,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot and this photo",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+          replyToMessage: {
+            message_id: 51,
+            date: 1_700_000_001,
+            chat: { id: -1001, type: "supergroup", title: "Test Group" },
+            from: { id: 20, is_bot: false, first_name: "Bob" },
+            photo: [
+              {
+                file_id: "steer-photo-51",
+                file_unique_id: "uniq-steer-photo-51",
+                width: 100,
+                height: 100,
+                file_size: 100,
+              },
+            ],
+          },
+        }),
+      );
+
+      releaseTool.resolve();
+      await bot.stop();
+
+      expect(transcribeCalls).toBe(1);
+      expect(store.hasActiveEventWithVoice("-1001", 50)).toBe(false);
+      expect(store.hasActiveEventWithAttachments("-1001", 51)).toBe(false);
+      expect(downloadedImages).toContain("steer-photo-51");
+
+      const steered = steeredResults[0] ?? [];
+      expect(steered.length).toBeGreaterThanOrEqual(1);
+      const textParts = steered.flatMap((m) =>
+        typeof m.content === "string"
+          ? [m.content]
+          : m.content.filter((p) => p.type === "text").map((p) => p.text),
+      );
+      const combinedText = textParts.join("\n");
+      // Transcript appears exactly once (no duplicate from newlyResolvedReplyVoiceLines).
+      const matches = combinedText.match(/ship at six pm/g) ?? [];
+      expect(matches).toHaveLength(1);
+      const imageParts = steered.flatMap((m) =>
+        Array.isArray(m.content)
+          ? m.content.filter((p) => p.type === "image")
+          : [],
+      );
+      expect(imageParts.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      releaseTool.resolve();
+      await bot.stop();
       store.close();
     }
   });

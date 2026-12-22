@@ -24,6 +24,7 @@ import {
   DEFAULT_TRANSCRIPTION_MODEL,
   VoiceTranscriptLruCache,
 } from "./audio-transcriber.ts";
+import { BackgroundCompactionCoordinator } from "./background-compaction.ts";
 import { compactThreadIfNeeded } from "./compaction.ts";
 import type { KarmaEvaluator } from "./karma-evaluator.ts";
 import {
@@ -505,6 +506,7 @@ interface BotRuntime {
   options: CreateBotOptions;
   withThreadLock: ThreadLockRunner;
   trackTask: (promise: Promise<void>) => Promise<void>;
+  backgroundCompaction: BackgroundCompactionCoordinator;
   mediaGroupBuffer: MediaGroupBuffer<BufferedMediaGroupItem>;
   threadCoordinator: ThreadSteeringCoordinator<ThreadQueueItem>;
   shouldDetachUpdates: () => boolean;
@@ -1337,6 +1339,7 @@ async function resolveVoicesForTrigger(
     triggerReplyToMessageIds?: ReadonlySet<number> | undefined;
     triggerCreatedAtMs?: number | undefined;
     deferredVoiceReplies?: readonly PendingDeferredVoiceReply[] | undefined;
+    resolvedDeferredVoices?: ReadonlyMap<number, StoredVoice> | undefined;
     includePassiveLookback?: boolean | undefined;
   },
 ): Promise<void> {
@@ -1347,30 +1350,21 @@ async function resolveVoicesForTrigger(
     triggerReplyToMessageId,
     triggerReplyToMessageIds,
     deferredVoiceReplies,
+    resolvedDeferredVoices,
   } = params;
   const epoch = runtime.store.getThreadEpoch(threadKey);
 
-  // Re-attach any deferred replied-to voice if its original event was already evicted.
+  // Re-attach any deferred replied-to voice if its original event was already evicted,
+  // preserving snapshotted terminal statuses and avoiding duplicate attachments.
   if (deferredVoiceReplies && deferredVoiceReplies.length > 0) {
-    for (const deferred of deferredVoiceReplies) {
-      if (
-        !runtime.store.hasActiveEventWithVoice(
-          threadKey,
-          deferred.replyToMessageId,
-        )
-      ) {
-        const input = buildVoiceInput(
-          runtime.store,
-          runtime.voiceTranscriptCache,
-          threadKey,
-          epoch,
-          deferred.voice,
-          "reply",
-          deferred.replyToMessageId,
-        );
-        runtime.store.attachVoicesToEvent(deferred.eventSeq, [input]);
-      }
-    }
+    reattachEvictedDeferredMedia(
+      runtime,
+      threadKey,
+      deferredVoiceReplies,
+      resolvedDeferredVoices ?? new Map(),
+      [],
+      new Set(),
+    );
   }
 
   const audioSettings = getEffectiveAudioSettings(runtime.options);
@@ -1677,6 +1671,7 @@ interface IngestedItemResult {
 interface UnpreparedBatchState {
   triggerEventSeqs: Set<number>;
   replyToMessageIds: Set<number>;
+  deferredReplies: PendingDeferredReply[];
   deferredVoiceReplies: PendingDeferredVoiceReply[];
   createdAtMs: number;
   rawTriggerTexts: string[];
@@ -1690,6 +1685,7 @@ function createEmptyUnpreparedBatch(): UnpreparedBatchState {
   return {
     triggerEventSeqs: new Set<number>(),
     replyToMessageIds: new Set<number>(),
+    deferredReplies: [],
     deferredVoiceReplies: [],
     createdAtMs: 0,
     rawTriggerTexts: [],
@@ -1710,6 +1706,7 @@ function mergeUnpreparedBatch(
   for (const replyId of source.replyToMessageIds) {
     target.replyToMessageIds.add(replyId);
   }
+  target.deferredReplies.push(...source.deferredReplies);
   target.deferredVoiceReplies.push(...source.deferredVoiceReplies);
   target.createdAtMs = Math.max(target.createdAtMs, source.createdAtMs);
   target.rawTriggerTexts.push(...source.rawTriggerTexts);
@@ -2443,6 +2440,108 @@ function ingestThreadQueueItem(
   };
 }
 
+function snapshotActiveDeferredVoices(
+  runtime: Pick<BotRuntime, "store">,
+  threadKey: string,
+  deferredVoiceReplies: readonly PendingDeferredVoiceReply[],
+  resolvedDeferredVoices: Map<number, StoredVoice>,
+): void {
+  for (const deferred of deferredVoiceReplies) {
+    const activeVoice = runtime.store.getActivePrimaryVoiceForMessage(
+      threadKey,
+      deferred.replyToMessageId,
+    );
+    if (activeVoice) {
+      resolvedDeferredVoices.set(deferred.replyToMessageId, activeVoice);
+      continue;
+    }
+    const existing = resolvedDeferredVoices.get(deferred.replyToMessageId);
+    if (existing) {
+      const persisted = runtime.store
+        .getVoicesForEventSeq(existing.eventSeq)
+        .find((voice) => voice.id === existing.id);
+      if (persisted) {
+        resolvedDeferredVoices.set(deferred.replyToMessageId, persisted);
+      }
+    }
+  }
+}
+
+function reattachEvictedDeferredMedia(
+  runtime: Pick<BotRuntime, "store" | "voiceTranscriptCache">,
+  threadKey: string,
+  deferredVoiceReplies: readonly PendingDeferredVoiceReply[],
+  resolvedDeferredVoices: ReadonlyMap<number, StoredVoice>,
+  deferredReplies: readonly PendingDeferredReply[],
+  reattachedDeferredReplies: Set<PendingDeferredReply>,
+): void {
+  if (deferredVoiceReplies.length > 0) {
+    const currentEpoch = runtime.store.getThreadEpoch(threadKey);
+    for (const deferred of deferredVoiceReplies) {
+      if (
+        !runtime.store.hasActiveEventWithVoice(
+          threadKey,
+          deferred.replyToMessageId,
+        )
+      ) {
+        const alreadyAttached = runtime.store
+          .getVoicesForEventSeq(deferred.eventSeq)
+          .some(
+            (voice) =>
+              voice.sourceRole === "reply" &&
+              voice.originTelegramMessageId === deferred.replyToMessageId,
+          );
+        if (!alreadyAttached) {
+          const snapshotted = resolvedDeferredVoices.get(
+            deferred.replyToMessageId,
+          );
+          const input: AppendChatVoiceInput =
+            snapshotted &&
+            snapshotted.fileUniqueId === deferred.voice.fileUniqueId
+              ? {
+                  fileId: deferred.voice.fileId,
+                  fileUniqueId: deferred.voice.fileUniqueId,
+                  duration: deferred.voice.duration,
+                  fileSize: deferred.voice.fileSize,
+                  mimeType: deferred.voice.mimeType,
+                  sourceRole: "reply",
+                  originTelegramMessageId: deferred.replyToMessageId,
+                  transcriptStatus: snapshotted.transcriptStatus,
+                  transcriptText: snapshotted.transcriptText,
+                  transcriptError: snapshotted.transcriptError,
+                  transcriptAttempts: snapshotted.transcriptAttempts,
+                }
+              : buildVoiceInput(
+                  runtime.store,
+                  runtime.voiceTranscriptCache,
+                  threadKey,
+                  currentEpoch,
+                  deferred.voice,
+                  "reply",
+                  deferred.replyToMessageId,
+                );
+          runtime.store.attachVoicesToEvent(deferred.eventSeq, [input]);
+        }
+      }
+    }
+  }
+
+  for (const deferred of deferredReplies) {
+    if (reattachedDeferredReplies.has(deferred)) {
+      continue;
+    }
+    if (
+      !runtime.store.hasActiveEventWithAttachments(
+        threadKey,
+        deferred.replyToMessageId,
+      )
+    ) {
+      runtime.store.attachToEvent(deferred.eventSeq, deferred.attachments);
+      reattachedDeferredReplies.add(deferred);
+    }
+  }
+}
+
 async function runThreadTurn(
   runtime: Pick<
     BotRuntime,
@@ -2455,6 +2554,7 @@ async function runThreadTurn(
     | "isStandardTelegramApi"
     | "options"
     | "trackTask"
+    | "backgroundCompaction"
   >,
   threadKey: string,
   initialBatch: readonly BatchEntry<ThreadQueueItem>[],
@@ -2477,6 +2577,7 @@ async function runThreadTurn(
 
   const absorbBatch = (
     batch: readonly BatchEntry<ThreadQueueItem>[],
+    targetResolvedVoices: Map<number, StoredVoice> = resolvedDeferredVoices,
   ): UnpreparedBatchState => {
     const prep = createEmptyUnpreparedBatch();
     for (const entry of batch) {
@@ -2487,6 +2588,17 @@ async function runThreadTurn(
       const info = result.triggerInfo;
       if (!info) {
         continue;
+      }
+      // Snapshot active replied-to voices synchronously right after ingestion so
+      // concurrent background compaction during sendChatAction or any later await
+      // cannot lose terminal statuses.
+      if (info.deferredVoiceReplies.length > 0) {
+        snapshotActiveDeferredVoices(
+          runtime,
+          threadKey,
+          info.deferredVoiceReplies,
+          targetResolvedVoices,
+        );
       }
       latestCtx = info.ctx;
       replyTargetMessageId = info.replyTargetMessageId;
@@ -2509,6 +2621,7 @@ async function runThreadTurn(
         prep.replyToMessageIds.add(replyId);
       }
       allDeferredReplies.push(...info.deferredReplies);
+      prep.deferredReplies.push(...info.deferredReplies);
       allDeferredVoiceReplies.push(...info.deferredVoiceReplies);
       prep.deferredVoiceReplies.push(...info.deferredVoiceReplies);
       prep.createdAtMs = Math.max(prep.createdAtMs, info.createdAtMs);
@@ -2563,6 +2676,15 @@ async function runThreadTurn(
 
     for (let round = 0; round <= MAX_PRE_LLM_DRAIN_ROUNDS; round += 1) {
       if (pendingPrep.triggerEventSeqs.size > 0) {
+        // Snapshot active voice rows before async resolution in case concurrent
+        // background compaction evicts them while voice resolution is awaiting.
+        snapshotActiveDeferredVoices(
+          runtime,
+          threadKey,
+          pendingPrep.deferredVoiceReplies,
+          resolvedDeferredVoices,
+        );
+
         try {
           await resolveVoicesForTrigger(runtime, {
             threadKey,
@@ -2570,6 +2692,7 @@ async function runThreadTurn(
             triggerReplyToMessageIds: pendingPrep.replyToMessageIds,
             triggerCreatedAtMs: pendingPrep.createdAtMs || Date.now(),
             deferredVoiceReplies: pendingPrep.deferredVoiceReplies,
+            resolvedDeferredVoices,
           });
         } catch (error) {
           if (runtime.options.logger) {
@@ -2582,26 +2705,33 @@ async function runThreadTurn(
           }
         }
 
-        // Snapshot resolved voice rows for deferred replies before compaction can evict them.
-        for (const deferred of pendingPrep.deferredVoiceReplies) {
-          if (resolvedDeferredVoices.has(deferred.replyToMessageId)) {
-            continue;
-          }
-          const activeVoice = runtime.store.getActivePrimaryVoiceForMessage(
-            threadKey,
-            deferred.replyToMessageId,
-          );
-          if (activeVoice) {
-            resolvedDeferredVoices.set(deferred.replyToMessageId, activeVoice);
-          }
-        }
+        // Refresh snapshots after resolution so newly transcribed terminal statuses
+        // overwrite any earlier pending snapshot before compaction can evict them.
+        snapshotActiveDeferredVoices(
+          runtime,
+          threadKey,
+          pendingPrep.deferredVoiceReplies,
+          resolvedDeferredVoices,
+        );
 
         // Schedule background karma evaluation AFTER voice resolution so spoken transcripts are evaluated.
         scheduleBatchKarmaEvaluation(runtime, threadKey, pendingPrep);
 
+        // Hard-overflow safety net (100% threshold): returns immediately when
+        // background compaction has kept the thread below the hard limit.
         try {
-          await compactThreadIfNeeded(runtime.store, runtime.agent, threadKey);
+          const compactionResult = await compactThreadIfNeeded(
+            runtime.store,
+            runtime.agent,
+            threadKey,
+          );
+          if (compactionResult.reason === "compacted") {
+            runtime.backgroundCompaction.recordSuccess(threadKey);
+          } else if (compactionResult.reason === "empty-summary") {
+            runtime.backgroundCompaction.recordFailure(threadKey);
+          }
         } catch (error) {
+          runtime.backgroundCompaction.recordFailure(threadKey);
           if (runtime.options.logger) {
             runtime.options.logger.warn("compaction_failed", {
               threadKey,
@@ -2609,77 +2739,6 @@ async function runThreadTurn(
             });
           } else {
             console.warn("Failed to compact thread context:", error);
-          }
-        }
-
-        // Re-attach any replied-to voice if compaction just evicted the referenced event.
-        if (allDeferredVoiceReplies.length > 0) {
-          const postCompactionEpoch = runtime.store.getThreadEpoch(threadKey);
-          for (const deferred of allDeferredVoiceReplies) {
-            if (
-              !runtime.store.hasActiveEventWithVoice(
-                threadKey,
-                deferred.replyToMessageId,
-              )
-            ) {
-              const alreadyAttached = runtime.store
-                .getVoicesForEventSeq(deferred.eventSeq)
-                .some(
-                  (voice) =>
-                    voice.sourceRole === "reply" &&
-                    voice.originTelegramMessageId === deferred.replyToMessageId,
-                );
-              if (!alreadyAttached) {
-                const snapshotted = resolvedDeferredVoices.get(
-                  deferred.replyToMessageId,
-                );
-                const input: AppendChatVoiceInput =
-                  snapshotted &&
-                  snapshotted.fileUniqueId === deferred.voice.fileUniqueId
-                    ? {
-                        fileId: deferred.voice.fileId,
-                        fileUniqueId: deferred.voice.fileUniqueId,
-                        duration: deferred.voice.duration,
-                        fileSize: deferred.voice.fileSize,
-                        mimeType: deferred.voice.mimeType,
-                        sourceRole: "reply",
-                        originTelegramMessageId: deferred.replyToMessageId,
-                        transcriptStatus: snapshotted.transcriptStatus,
-                        transcriptText: snapshotted.transcriptText,
-                        transcriptError: snapshotted.transcriptError,
-                        transcriptAttempts: snapshotted.transcriptAttempts,
-                      }
-                    : buildVoiceInput(
-                        runtime.store,
-                        runtime.voiceTranscriptCache,
-                        threadKey,
-                        postCompactionEpoch,
-                        deferred.voice,
-                        "reply",
-                        deferred.replyToMessageId,
-                      );
-                runtime.store.attachVoicesToEvent(deferred.eventSeq, [input]);
-              }
-            }
-          }
-        }
-
-        // Re-attach any replied-to images if compaction evicted the referenced events from the active window.
-        for (const deferred of allDeferredReplies) {
-          if (reattachedDeferredReplies.has(deferred)) {
-            continue;
-          }
-          if (
-            !runtime.store.hasActiveEventWithAttachments(
-              threadKey,
-              deferred.replyToMessageId,
-            )
-          ) {
-            runtime.store.attachToEvent(
-              deferred.eventSeq,
-              deferred.attachments,
-            );
-            reattachedDeferredReplies.add(deferred);
           }
         }
 
@@ -2693,6 +2752,18 @@ async function runThreadTurn(
           continue;
         }
       }
+
+      // Re-attach any evicted deferred voices/images synchronously right before
+      // getPromptSnapshot (no awaits in between) so neither sync fallback nor
+      // concurrent background compaction can drop referenced media.
+      reattachEvictedDeferredMedia(
+        runtime,
+        threadKey,
+        allDeferredVoiceReplies,
+        resolvedDeferredVoices,
+        allDeferredReplies,
+        reattachedDeferredReplies,
+      );
 
       const mediaSettings = getEffectiveMediaSettings(runtime.options);
       const snapshot = runtime.store.getPromptSnapshot(threadKey);
@@ -2763,7 +2834,14 @@ async function runThreadTurn(
                 isTrigger: true,
                 senderId: activeSenderId,
               }));
-            const steeredPrep = absorbBatch(steeredBatch);
+            const steeredResolvedDeferredVoices = new Map<
+              number,
+              StoredVoice
+            >();
+            const steeredPrep = absorbBatch(
+              steeredBatch,
+              steeredResolvedDeferredVoices,
+            );
             if (steeredPrep.triggerEventSeqs.size === 0) {
               return [];
             }
@@ -2771,10 +2849,11 @@ async function runThreadTurn(
               toolContext.messageId = replyTargetMessageId;
             }
 
+            const steeredReattachedDeferredReplies =
+              new Set<PendingDeferredReply>();
             const pendingDeferredVoiceReplyIds = new Set<number>();
             for (const deferred of steeredPrep.deferredVoiceReplies) {
-              const activeVoice = runtime.store.getActivePrimaryVoiceForMessage(
-                threadKey,
+              const activeVoice = steeredResolvedDeferredVoices.get(
                 deferred.replyToMessageId,
               );
               if (activeVoice && activeVoice.transcriptStatus !== "done") {
@@ -2789,6 +2868,7 @@ async function runThreadTurn(
                 triggerReplyToMessageIds: steeredPrep.replyToMessageIds,
                 triggerCreatedAtMs: steeredPrep.createdAtMs || Date.now(),
                 deferredVoiceReplies: steeredPrep.deferredVoiceReplies,
+                resolvedDeferredVoices: steeredResolvedDeferredVoices,
                 includePassiveLookback: false,
               });
             } catch (error) {
@@ -2802,8 +2882,31 @@ async function runThreadTurn(
               }
             }
 
+            snapshotActiveDeferredVoices(
+              runtime,
+              threadKey,
+              steeredPrep.deferredVoiceReplies,
+              steeredResolvedDeferredVoices,
+            );
+
+            scheduleBatchKarmaEvaluation(runtime, threadKey, steeredPrep);
+
+            // Re-attach any evicted deferred voices/images synchronously right before
+            // getPromptMessageForEvents (no awaits in between).
+            reattachEvictedDeferredMedia(
+              runtime,
+              threadKey,
+              steeredPrep.deferredVoiceReplies,
+              steeredResolvedDeferredVoices,
+              steeredPrep.deferredReplies,
+              steeredReattachedDeferredReplies,
+            );
+
             const newlyResolvedReplyVoiceLines: string[] = [];
             for (const replyId of pendingDeferredVoiceReplyIds) {
+              if (!runtime.store.hasActiveEventWithVoice(threadKey, replyId)) {
+                continue;
+              }
               const updatedVoice =
                 runtime.store.getActivePrimaryVoiceForMessage(
                   threadKey,
@@ -2820,8 +2923,6 @@ async function runThreadTurn(
                 }
               }
             }
-
-            scheduleBatchKarmaEvaluation(runtime, threadKey, steeredPrep);
 
             const steeredSeqs = Array.from(steeredPrep.triggerEventSeqs);
             const promptMessage = runtime.store.getPromptMessageForEvents(
@@ -3004,7 +3105,7 @@ async function runThreadTurn(
     }
   }
 
-  runtime.store.appendEvent({
+  const assistantEvent = runtime.store.appendEvent({
     threadKey,
     kind: "assistant",
     role: "assistant",
@@ -3031,6 +3132,12 @@ async function runThreadTurn(
       },
       runtime.options.karmaNowMs?.(),
     );
+  }
+
+  // Schedule non-blocking background compaction bounded to this completed reply
+  // so an in-progress subsequent turn's unanswered triggers are never evicted.
+  if (assistantEvent.inserted && assistantEvent.seq !== null) {
+    runtime.backgroundCompaction.schedule(threadKey, assistantEvent.seq);
   }
 }
 
@@ -3302,6 +3409,21 @@ export function createBot(
     });
   const voiceTranscriptCache =
     options.voiceTranscriptCache ?? new VoiceTranscriptLruCache();
+  const backgroundCompaction = new BackgroundCompactionCoordinator({
+    store,
+    summarizer: agent,
+    trackTask,
+    onError: (threadKey, error) => {
+      if (options.logger) {
+        options.logger.warn("background_compaction_failed", {
+          threadKey,
+          ...serializeError(error),
+        });
+      } else {
+        console.warn("Failed to compact thread context in background:", error);
+      }
+    },
+  });
 
   const threadCoordinator = new ThreadSteeringCoordinator<ThreadQueueItem>({
     withThreadLock,
@@ -3368,6 +3490,7 @@ export function createBot(
     options,
     withThreadLock,
     trackTask,
+    backgroundCompaction,
     mediaGroupBuffer,
     threadCoordinator,
     shouldDetachUpdates,

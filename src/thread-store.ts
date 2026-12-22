@@ -233,6 +233,11 @@ export interface CompactionPlan {
   };
 }
 
+export interface PlanCompactionOptions {
+  thresholdRatio?: number | undefined;
+  upToSeq?: number | undefined;
+}
+
 interface CompactionSummaryInsert {
   tier: CompactionTier;
   seqFrom: number;
@@ -1899,8 +1904,14 @@ export class ChatThreadStore {
     })();
   }
 
-  planCompaction(threadKey: string): CompactionPlan | null {
+  planCompaction(
+    threadKey: string,
+    options?: PlanCompactionOptions,
+  ): CompactionPlan | null {
     const budgets = this.getCurrentBudgets();
+    const ratio = options?.thresholdRatio;
+    const useSoftThreshold =
+      ratio !== undefined && Number.isFinite(ratio) && ratio > 0 && ratio < 1;
     return this.db.transaction(() => {
       const thread = this.selectThreadStmt.get(threadKey);
       if (!thread) {
@@ -1912,7 +1923,11 @@ export class ChatThreadStore {
         .map(mapCompactionRow);
       const { archive: activeArchive, episodes: activeEpisodes } =
         partitionCompactions(compactions);
-      const rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
+      const allRows = this.selectEventsStmt.all(threadKey, thread.start_seq);
+      const rows =
+        options?.upToSeq !== undefined
+          ? allRows.filter((row) => row.seq <= options.upToSeq!)
+          : allRows;
       const attachmentRows = this.selectAttachmentsStmt.all(
         threadKey,
         thread.start_seq,
@@ -1949,10 +1964,22 @@ export class ChatThreadStore {
 
       const hasActiveSummaries =
         activeArchive !== null || activeEpisodes.length > 0;
-      const needsRawCompaction =
-        (totalChars > budgets.maxContextChars ||
-          totalActiveImages > budgets.maxActiveImages) &&
-        rows.length > 1;
+      const softCharThreshold = useSoftThreshold
+        ? Math.max(1, Math.floor(budgets.maxContextChars * ratio))
+        : null;
+      const softImageThreshold = useSoftThreshold
+        ? Math.min(
+            budgets.maxActiveImages + 1,
+            Math.max(2, Math.ceil(budgets.maxActiveImages * ratio)),
+          )
+        : null;
+      const exceedsRawThreshold =
+        softCharThreshold !== null && softImageThreshold !== null
+          ? totalChars >= softCharThreshold ||
+            totalActiveImages >= softImageThreshold
+          : totalChars > budgets.maxContextChars ||
+            totalActiveImages > budgets.maxActiveImages;
+      const needsRawCompaction = exceedsRawThreshold && rows.length > 1;
       const canFoldArchive =
         activeEpisodes.length >= 2 ||
         (activeEpisodes.length === 1 &&
@@ -1973,22 +2000,33 @@ export class ChatThreadStore {
       let nextStartSeq = thread.start_seq;
 
       if (needsRawCompaction) {
+        const effectiveCharLimit =
+          softCharThreshold !== null
+            ? Math.max(0, softCharThreshold - 1)
+            : budgets.maxContextChars;
         const retainTarget =
           budgets.maxSummaryChars === 0
-            ? Math.min(budgets.retainContextChars, budgets.maxContextChars)
+            ? Math.min(budgets.retainContextChars, effectiveCharLimit)
             : Math.min(
                 budgets.retainContextChars,
                 Math.max(
                   0,
-                  budgets.maxContextChars -
+                  effectiveCharLimit -
                     budgets.maxSummaryChars -
                     budgets.memoryOverheadChars,
                 ),
               );
-        const retainImageTarget = Math.max(
+        const baseRetainImageTarget = Math.max(
           1,
           Math.floor(budgets.maxActiveImages * 0.5),
         );
+        const retainImageTarget =
+          softImageThreshold !== null
+            ? Math.max(
+                0,
+                Math.min(baseRetainImageTarget, softImageThreshold - 1),
+              )
+            : baseRetainImageTarget;
         const cutIndex = findCompactionCutIndex(
           rows,
           attachmentsByEventSeq,
