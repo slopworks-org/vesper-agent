@@ -84,6 +84,9 @@ describe("createToolRegistry", () => {
     expect(resolved.tools).toEqual([]);
     expect(resolved.builtinCount).toBe(0);
     expect(resolved.mcpToolCount).toBe(0);
+    expect(resolved.mcpLazyDiscoveryTriggered).toBe(false);
+    expect(resolved.mcpLazyDiscoveryCount).toBe(0);
+    expect(resolved.mcpLazyDiscoveryMs).toBe(0);
     expect(buildToolsSystemPromptSection(resolved)).toBeNull();
   });
 
@@ -124,6 +127,9 @@ describe("createToolRegistry", () => {
       // MCP: 1 allowed tool from Alpha (dangerous_tool blocked, broken server recorded error gracefully)
       expect(resolved.mcpToolCount).toBe(1);
       expect(resolved.tools).toHaveLength(7);
+      expect(resolved.mcpLazyDiscoveryTriggered).toBe(true);
+      expect(resolved.mcpLazyDiscoveryCount).toBe(2);
+      expect(resolved.mcpLazyDiscoveryMs).toBeGreaterThanOrEqual(0);
 
       const webSearchTool = resolved.tools[0]!;
       expect(isServerTool(webSearchTool)).toBe(true);

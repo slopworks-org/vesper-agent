@@ -628,8 +628,9 @@ describe("createTelegramImageDownloader", () => {
       mimeType: "image/png",
       byteLength: PNG_BYTES.byteLength,
       dataUrl: `data:image/png;base64,${Buffer.from(PNG_BYTES).toString("base64")}`,
+      cacheStatus: "miss",
     });
-    expect(second).toEqual(first);
+    expect(second).toEqual({ ...first, cacheStatus: "hit" });
     expect(getFileCalls).toBe(1);
     expect(fetchCalls).toBe(1);
     expect(requestedUrls[0]).toBe(
@@ -777,7 +778,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-pre",
           fileSize: 17,
         }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "miss",
+      });
       expect(getFileCalls).toBe(0);
 
       expect(
@@ -786,7 +792,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-srv",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -794,7 +805,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-mp",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "missing file path", kind: "permanent" });
+      ).toEqual({
+        ok: false,
+        reason: "missing file path",
+        kind: "permanent",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -802,7 +818,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-hb",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -810,7 +831,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-sb",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -822,6 +848,7 @@ describe("createTelegramImageDownloader", () => {
         ok: false,
         reason: "unsupported format",
         kind: "permanent",
+        cacheStatus: "miss",
       });
 
       expect(
@@ -830,7 +857,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-404",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "HTTP 404", kind: "permanent" });
+      ).toEqual({
+        ok: false,
+        reason: "HTTP 404",
+        kind: "permanent",
+        cacheStatus: "miss",
+      });
 
       const getFileErr = await downloader({
         fileId: "getfile-error",
@@ -841,6 +873,7 @@ describe("createTelegramImageDownloader", () => {
         ok: false,
         reason: "download failed",
         kind: "transient",
+        cacheStatus: "miss",
       });
 
       const fetchErr = await downloader({
@@ -852,6 +885,7 @@ describe("createTelegramImageDownloader", () => {
         ok: false,
         reason: "download failed",
         kind: "transient",
+        cacheStatus: "miss",
       });
 
       for (const call of warnSpy.mock.calls) {
@@ -927,7 +961,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-ge-enc",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "download failed", kind: "transient" });
+      ).toEqual({
+        ok: false,
+        reason: "download failed",
+        kind: "transient",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -935,7 +974,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-sa",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "timeout", kind: "transient" });
+      ).toEqual({
+        ok: false,
+        reason: "timeout",
+        kind: "transient",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -943,7 +987,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-sf",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "download failed", kind: "transient" });
+      ).toEqual({
+        ok: false,
+        reason: "download failed",
+        kind: "transient",
+        cacheStatus: "miss",
+      });
 
       expect(
         await downloader({
@@ -951,7 +1000,12 @@ describe("createTelegramImageDownloader", () => {
           fileUniqueId: "u-cf",
           fileSize: undefined,
         }),
-      ).toEqual({ ok: false, reason: "HTTP 500", kind: "transient" });
+      ).toEqual({
+        ok: false,
+        reason: "HTTP 500",
+        kind: "transient",
+        cacheStatus: "miss",
+      });
 
       expect(warnSpy).toHaveBeenCalledTimes(4);
       for (const call of warnSpy.mock.calls) {
@@ -990,7 +1044,12 @@ describe("createTelegramImageDownloader", () => {
         fileUniqueId: "ubig-pre",
         fileSize: overStandardLimit,
       }),
-    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+    ).toEqual({
+      ok: false,
+      reason: "file too large",
+      kind: "too_large",
+      cacheStatus: "miss",
+    });
     expect(defaultGetFileCalls).toBe(0);
 
     // Post-getFile rejects > 20 MiB on default API root
@@ -1000,7 +1059,12 @@ describe("createTelegramImageDownloader", () => {
         fileUniqueId: "ubig-post",
         fileSize: undefined,
       }),
-    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+    ).toEqual({
+      ok: false,
+      reason: "file too large",
+      kind: "too_large",
+      cacheStatus: "miss",
+    });
     expect(defaultGetFileCalls).toBe(1);
 
     // Custom local Bot API root honors configured maxImageBytes > 20 MiB
@@ -1197,6 +1261,7 @@ describe("createTelegramImageDownloader", () => {
       ok: false,
       reason: "file too large",
       kind: "too_large",
+      cacheStatus: "hit",
     });
     // Did not re-download from Telegram
     expect(fetchCalls).toBe(1);
@@ -1284,10 +1349,20 @@ describe("createTelegramImageDownloader", () => {
       // Transient 503 is cached until transientFailureTtlMs expires
       expect(
         await downloader({ fileId: "transient", fileUniqueId: "u-tr" }),
-      ).toEqual({ ok: false, reason: "HTTP 503", kind: "transient" });
+      ).toEqual({
+        ok: false,
+        reason: "HTTP 503",
+        kind: "transient",
+        cacheStatus: "miss",
+      });
       expect(
         await downloader({ fileId: "transient", fileUniqueId: "u-tr" }),
-      ).toEqual({ ok: false, reason: "HTTP 503", kind: "transient" });
+      ).toEqual({
+        ok: false,
+        reason: "HTTP 503",
+        kind: "transient",
+        cacheStatus: "negative_hit",
+      });
       expect(counts.get("fetch:transient")).toBe(1);
 
       // After transient TTL expires, retries and succeeds
@@ -1305,10 +1380,16 @@ describe("createTelegramImageDownloader", () => {
         ok: false,
         reason: "unsupported format",
         kind: "permanent",
+        cacheStatus: "miss",
       });
       expect(
         await downloader({ fileId: "http-404", fileUniqueId: "u-404" }),
-      ).toEqual({ ok: false, reason: "HTTP 404", kind: "permanent" });
+      ).toEqual({
+        ok: false,
+        reason: "HTTP 404",
+        kind: "permanent",
+        cacheStatus: "miss",
+      });
       now += 2_000;
       expect(
         await downloader({ fileId: "bad-fmt", fileUniqueId: "u-fmt" }),
@@ -1316,21 +1397,37 @@ describe("createTelegramImageDownloader", () => {
         ok: false,
         reason: "unsupported format",
         kind: "permanent",
+        cacheStatus: "negative_hit",
       });
       expect(
         await downloader({ fileId: "http-404", fileUniqueId: "u-404" }),
-      ).toEqual({ ok: false, reason: "HTTP 404", kind: "permanent" });
+      ).toEqual({
+        ok: false,
+        reason: "HTTP 404",
+        kind: "permanent",
+        cacheStatus: "negative_hit",
+      });
       expect(counts.get("fetch:bad-fmt")).toBe(1);
       expect(counts.get("fetch:http-404")).toBe(1);
 
       // Negative cache LRU capacity = 2: adding tg-400 evicts u-fmt
       expect(
         await downloader({ fileId: "tg-400", fileUniqueId: "u-tg400" }),
-      ).toEqual({ ok: false, reason: "download failed", kind: "permanent" });
+      ).toEqual({
+        ok: false,
+        reason: "download failed",
+        kind: "permanent",
+        cacheStatus: "miss",
+      });
       expect(counts.get("getFile:tg-400")).toBe(1);
       expect(
         await downloader({ fileId: "tg-400", fileUniqueId: "u-tg400" }),
-      ).toEqual({ ok: false, reason: "download failed", kind: "permanent" });
+      ).toEqual({
+        ok: false,
+        reason: "download failed",
+        kind: "permanent",
+        cacheStatus: "negative_hit",
+      });
       expect(counts.get("getFile:tg-400")).toBe(1);
 
       // u-fmt was evicted so it retries
@@ -1340,16 +1437,27 @@ describe("createTelegramImageDownloader", () => {
         ok: false,
         reason: "unsupported format",
         kind: "permanent",
+        cacheStatus: "miss",
       });
       expect(counts.get("fetch:bad-fmt")).toBe(2);
 
       // too_large cached while maxImageBytes unchanged; retried immediately when raised
       expect(
         await downloader({ fileId: "resizable", fileUniqueId: "u-res" }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "miss",
+      });
       expect(
         await downloader({ fileId: "resizable", fileUniqueId: "u-res" }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "negative_hit",
+      });
       expect(counts.get("fetch:resizable")).toBe(1);
 
       maxImageBytes = 200;
@@ -1361,11 +1469,21 @@ describe("createTelegramImageDownloader", () => {
       // Telegram server-side 400 "file is too big" stays cached even after raising maxImageBytes
       expect(
         await downloader({ fileId: "tg-too-big", fileUniqueId: "u-tgbig" }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "miss",
+      });
       maxImageBytes = 10_000;
       expect(
         await downloader({ fileId: "tg-too-big", fileUniqueId: "u-tgbig" }),
-      ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+      ).toEqual({
+        ok: false,
+        reason: "file too large",
+        kind: "too_large",
+        cacheStatus: "negative_hit",
+      });
       expect(counts.get("getFile:tg-too-big")).toBe(1);
     } finally {
       warnSpy.mockRestore();
@@ -1438,7 +1556,12 @@ describe("createTelegramImageDownloader", () => {
         fileUniqueId: "u-mid-big",
         fileSize: 250,
       }),
-    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+    ).toEqual({
+      ok: false,
+      reason: "file too large",
+      kind: "too_large",
+      cacheStatus: "miss",
+    });
     expect(getFileCalls).toBe(0);
     expect(fetchCalls).toBe(0);
 
@@ -1450,7 +1573,12 @@ describe("createTelegramImageDownloader", () => {
         fileUniqueId: "u-mid-big",
         fileSize: undefined,
       }),
-    ).toEqual({ ok: false, reason: "file too large", kind: "too_large" });
+    ).toEqual({
+      ok: false,
+      reason: "file too large",
+      kind: "too_large",
+      cacheStatus: "negative_hit",
+    });
     expect(getFileCalls).toBe(0);
     expect(fetchCalls).toBe(0);
 
@@ -2869,6 +2997,195 @@ describe("resolvePromptMessagesForAgent", () => {
     expect(steeredUnpinned[0]).toEqual({
       role: "user",
       content: "steered unpinned\n[image omitted]",
+    });
+  });
+
+  test("reports cache hits, misses, negative cache hits, failures, omitted images, and serialized bytes via onStats", async () => {
+    let fetchCount = 0;
+    const downloader = createTelegramImageDownloader({
+      token: "123:secret",
+      botApi: {
+        async getFile(fileId) {
+          if (fileId === "f-fail") {
+            const err = new Error("Not Found") as Error & {
+              error_code: number;
+            };
+            err.error_code = 404;
+            throw err;
+          }
+          return {
+            file_path: `${fileId}.png`,
+            file_size: PNG_BYTES.byteLength,
+          };
+        },
+      },
+      fetchImpl: async () => {
+        fetchCount += 1;
+        return new Response(PNG_BYTES, { status: 200 });
+      },
+    });
+
+    const messages: PromptMessage[] = [
+      {
+        role: "user",
+        content: "images",
+        parts: [
+          { type: "text", text: "images" },
+          {
+            type: "image",
+            attachment: makeAttachment({
+              id: 1,
+              eventSeq: 1,
+              fileId: "f-ok",
+              fileUniqueId: "u-ok",
+            }),
+          },
+          // Duplicate unique ID in the same prompt must not double-count downloads.
+          {
+            type: "image",
+            attachment: makeAttachment({
+              id: 2,
+              eventSeq: 1,
+              fileId: "f-ok",
+              fileUniqueId: "u-ok",
+            }),
+          },
+          {
+            type: "image",
+            attachment: makeAttachment({
+              id: 3,
+              eventSeq: 1,
+              fileId: "f-fail",
+              fileUniqueId: "u-fail",
+            }),
+          },
+          {
+            type: "image",
+            attachment: makeAttachment({
+              id: 4,
+              eventSeq: 1,
+              fileId: "f-omit",
+              fileUniqueId: "u-omit",
+            }),
+          },
+        ],
+      },
+    ];
+
+    let firstStats:
+      import("./reply-telemetry.ts").MediaResolutionStats | undefined;
+    const firstResolved = await resolvePromptMessagesForAgent(messages, {
+      downloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 10_000,
+      onStats: (stats) => {
+        firstStats = stats;
+      },
+    });
+
+    const expectedBytes = firstResolved.reduce((sum, msg) => {
+      if (!Array.isArray(msg.content)) {
+        return sum;
+      }
+      return (
+        sum +
+        msg.content.reduce(
+          (inner, part) =>
+            part.type === "image"
+              ? inner + Buffer.byteLength(part.imageUrl, "utf8")
+              : inner,
+          0,
+        )
+      );
+    }, 0);
+
+    expect(fetchCount).toBe(1);
+    expect(firstStats).toEqual({
+      activeImageCount: 2,
+      cacheHits: 0,
+      cacheMisses: 1,
+      negativeCacheHits: 0,
+      failedCount: 0,
+      omittedCount: 2,
+      serializedImageBytes: expectedBytes,
+    });
+
+    let secondStats:
+      import("./reply-telemetry.ts").MediaResolutionStats | undefined;
+    await resolvePromptMessagesForAgent(messages, {
+      downloader,
+      maxImagesPerRequest: 2,
+      maxTotalImageBytesPerRequest: 10_000,
+      onStats: (stats) => {
+        secondStats = stats;
+      },
+    });
+
+    expect(fetchCount).toBe(1);
+    expect(secondStats).toEqual({
+      activeImageCount: 2,
+      cacheHits: 1,
+      cacheMisses: 0,
+      negativeCacheHits: 0,
+      failedCount: 0,
+      omittedCount: 2,
+      serializedImageBytes: expectedBytes,
+    });
+
+    // With cap 3, u-fail fails (miss -> negative hit on repeat) and u-omit fills the 3rd slot.
+    let thirdStats:
+      import("./reply-telemetry.ts").MediaResolutionStats | undefined;
+    const thirdResolved = await resolvePromptMessagesForAgent(messages, {
+      downloader,
+      maxImagesPerRequest: 3,
+      maxTotalImageBytesPerRequest: 10_000,
+      onStats: (stats) => {
+        thirdStats = stats;
+      },
+    });
+    const expectedThirdBytes = thirdResolved.reduce((sum, msg) => {
+      if (!Array.isArray(msg.content)) {
+        return sum;
+      }
+      return (
+        sum +
+        msg.content.reduce(
+          (inner, part) =>
+            part.type === "image"
+              ? inner + Buffer.byteLength(part.imageUrl, "utf8")
+              : inner,
+          0,
+        )
+      );
+    }, 0);
+    expect(thirdStats).toEqual({
+      activeImageCount: 3,
+      cacheHits: 1,
+      cacheMisses: 2,
+      negativeCacheHits: 0,
+      failedCount: 1,
+      omittedCount: 0,
+      serializedImageBytes: expectedThirdBytes,
+    });
+
+    let fourthStats:
+      import("./reply-telemetry.ts").MediaResolutionStats | undefined;
+    await resolvePromptMessagesForAgent(messages, {
+      downloader,
+      maxImagesPerRequest: 3,
+      maxTotalImageBytesPerRequest: 10_000,
+      onStats: (stats) => {
+        fourthStats = stats;
+      },
+    });
+    expect(fourthStats).toEqual({
+      activeImageCount: 3,
+      cacheHits: 2,
+      cacheMisses: 0,
+      negativeCacheHits: 1,
+      failedCount: 1,
+      omittedCount: 0,
+      serializedImageBytes: expectedThirdBytes,
     });
   });
 });
