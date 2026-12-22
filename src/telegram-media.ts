@@ -139,6 +139,7 @@ export type ImageDownloader = (
 export interface ResolvePromptMessagesOptions {
   downloader: ImageDownloader;
   pinnedTelegramMessageId?: number | undefined;
+  pinnedTelegramMessageIds?: ReadonlySet<number> | undefined;
   pinnedEventSeq?: number | undefined;
   pinnedEventSeqs?: ReadonlySet<number> | undefined;
   maxImagesPerRequest?: number | undefined;
@@ -885,6 +886,16 @@ export async function resolvePromptMessagesForAgent(
             (part.attachment.sourceRole !== "external_reply" &&
               part.attachment.originTelegramMessageId ===
                 options.pinnedTelegramMessageId))) ||
+        (options.pinnedTelegramMessageIds !== undefined &&
+          ((part.attachment.telegramMessageId !== undefined &&
+            options.pinnedTelegramMessageIds.has(
+              part.attachment.telegramMessageId,
+            )) ||
+            (part.attachment.sourceRole !== "external_reply" &&
+              part.attachment.originTelegramMessageId !== undefined &&
+              options.pinnedTelegramMessageIds.has(
+                part.attachment.originTelegramMessageId,
+              )))) ||
         (options.pinnedEventSeq !== undefined &&
           part.attachment.eventSeq === options.pinnedEventSeq) ||
         (options.pinnedEventSeqs !== undefined &&

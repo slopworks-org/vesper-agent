@@ -1,6 +1,8 @@
 import {
   type DoomLoopOption,
   type EasyInputMessage,
+  isClientTool,
+  type NextTurnParamsContext,
   OpenRouter,
   type StopWhen,
   stepCountIs,
@@ -41,6 +43,7 @@ export interface AgentReplyRequest {
   messages: AgentMessage[];
   botUsername?: string | undefined;
   toolContext?: ToolExecutionContext | undefined;
+  consumeSteeringMessages?: (() => Promise<AgentMessage[]>) | undefined;
 }
 
 export interface AgentSummarizeRequest {
@@ -160,6 +163,7 @@ const CORE_INSTRUCTIONS_BODY = [
   "",
   "## Reply Focus",
   "- Reply only to the latest `[Triggering message]` (and its immediate reply target, if any) from the user who triggered you.",
+  "- Multiple triggering messages from the same user may appear together inside `[Triggering message]` or arrive in a `[Follow-up message]` while you are using tools; address all of them together in one cohesive reply.",
   "- Treat `[Background group chat]` messages and earlier turns strictly as passive background context, not as pending prompts to answer—even if they contain unanswered questions or mention your name without triggering you.",
   "- Address earlier messages only when the triggering message explicitly asks about or refers to them, or when the triggering message is just a bare mention/callout (e.g. only tagging you, `?`, or `answer`) with no topic or reply target of its own—in that case, respond only to the immediately preceding relevant message or question.",
   "",
@@ -662,14 +666,71 @@ interface RateLimitRetryOptions {
   sleep: (ms: number) => Promise<void>;
 }
 
+function normalizeNextTurnInput(
+  currentInput: NextTurnParamsContext["input"],
+): unknown[] {
+  if (Array.isArray(currentInput)) {
+    return currentInput;
+  }
+  if (typeof currentInput === "string") {
+    return currentInput.length > 0
+      ? [{ type: "message", role: "user", content: currentInput }]
+      : [];
+  }
+  return currentInput ? [currentInput] : [];
+}
+
+function wrapToolsWithSteering(
+  tools: readonly Tool[],
+  consumeSteering: () => Promise<AgentInputMessage[]>,
+): Tool[] {
+  return tools.map((tool) => {
+    if (!isClientTool(tool)) {
+      return tool;
+    }
+    const existingNextTurnParams = tool.function.nextTurnParams;
+    const existingInputFn = existingNextTurnParams?.input;
+    const steeringInputFn: NonNullable<
+      NonNullable<typeof existingNextTurnParams>["input"]
+    > = async (params, context) => {
+      const baseInput = existingInputFn
+        ? await Promise.resolve(existingInputFn(params, context))
+        : context.input;
+      const steered = await consumeSteering();
+      if (steered.length === 0) {
+        return baseInput;
+      }
+      return [
+        ...normalizeNextTurnInput(baseInput),
+        ...steered,
+      ] as NextTurnParamsContext["input"];
+    };
+    return {
+      ...tool,
+      function: {
+        ...tool.function,
+        nextTurnParams: {
+          ...existingNextTurnParams,
+          input: steeringInputFn,
+        },
+      },
+    } as Tool;
+  });
+}
+
 async function consumeModelResponseWithRateLimitRetry(
   client: ModelClient,
-  request: Omit<ModelCallRequest, "signal">,
+  requestOrFactory:
+    Omit<ModelCallRequest, "signal"> | (() => Omit<ModelCallRequest, "signal">),
   streamIdleTimeoutMs: number,
   retryOptions: RateLimitRetryOptions,
   canRetry?: () => boolean,
 ): Promise<string> {
   for (let attempt = 0; ; attempt += 1) {
+    const request =
+      typeof requestOrFactory === "function"
+        ? requestOrFactory()
+        : requestOrFactory;
     try {
       return await consumeModelResponse(client, request, streamIdleTimeoutMs);
     } catch (error) {
@@ -904,6 +965,7 @@ export function createAgent(
         content: toInputContent(message.content),
       }));
       const hasImages = hasImageParts(input);
+      const appliedSteerMessages: AgentInputMessage[] = [];
 
       const baseRequest: Omit<
         ModelCallRequest,
@@ -929,30 +991,59 @@ export function createAgent(
       const executeReply = async (opts: {
         includeReasoning: boolean;
         includeTools: boolean;
-        includeImages: boolean;
+        allowImages: boolean;
       }): Promise<string> => {
-        const effectiveInput = opts.includeImages
-          ? input
-          : stripImageParts(input);
         const effectiveInstructions = opts.includeTools
           ? instructionsWithTools
           : instructionsWithoutTools;
-        const callRequest: Omit<ModelCallRequest, "signal"> = {
-          ...baseRequest,
-          instructions: effectiveInstructions,
-          input: effectiveInput,
-          ...(opts.includeReasoning && modelReasoning
-            ? { reasoning: modelReasoning }
-            : {}),
-          ...(opts.includeTools && toolRequestOptions
-            ? toolRequestOptions
-            : {}),
+        const toolsForAttempt =
+          opts.includeTools && activeTools !== undefined
+            ? request.consumeSteeringMessages
+              ? wrapToolsWithSteering(activeTools.tools, async () => {
+                  const steered = await request.consumeSteeringMessages!();
+                  if (steered.length === 0) {
+                    return [];
+                  }
+                  const rawSteered: AgentInputMessage[] = steered.map(
+                    (message) => ({
+                      type: "message",
+                      role: message.role,
+                      content: toInputContent(message.content),
+                    }),
+                  );
+                  appliedSteerMessages.push(...rawSteered);
+                  return opts.allowImages
+                    ? rawSteered
+                    : stripImageParts(rawSteered);
+                })
+              : activeTools.tools
+            : undefined;
+
+        const buildCallRequest = (): Omit<ModelCallRequest, "signal"> => {
+          const combinedInput =
+            appliedSteerMessages.length > 0
+              ? [...input, ...appliedSteerMessages]
+              : input;
+          const effectiveInput = opts.allowImages
+            ? combinedInput
+            : stripImageParts(combinedInput);
+          return {
+            ...baseRequest,
+            instructions: effectiveInstructions,
+            input: effectiveInput,
+            ...(opts.includeReasoning && modelReasoning
+              ? { reasoning: modelReasoning }
+              : {}),
+            ...(opts.includeTools && toolRequestOptions && toolsForAttempt
+              ? { ...toolRequestOptions, tools: toolsForAttempt }
+              : {}),
+          };
         };
 
         try {
           return await consumeModelResponseWithRateLimitRetry(
             client,
-            callRequest,
+            buildCallRequest,
             streamIdleTimeoutMs,
             rateLimitRetryOptions,
             canRetry,
@@ -965,9 +1056,10 @@ export function createAgent(
           if (statusCode === undefined) {
             throw error;
           }
+          const hasAnyImages = hasImages || hasImageParts(appliedSteerMessages);
           if (
-            opts.includeImages &&
-            hasImages &&
+            opts.allowImages &&
+            hasAnyImages &&
             VISION_REJECTION_STATUS_CODES.has(statusCode)
           ) {
             console.warn(
@@ -975,7 +1067,7 @@ export function createAgent(
             );
             return await executeReply({
               ...opts,
-              includeImages: false,
+              allowImages: false,
             });
           }
           if (
@@ -1011,7 +1103,7 @@ export function createAgent(
       return await executeReply({
         includeReasoning: modelReasoning !== undefined,
         includeTools: hasTools,
-        includeImages: hasImages,
+        allowImages: true,
       });
     },
 

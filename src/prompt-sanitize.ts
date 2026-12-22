@@ -4,7 +4,7 @@ const WHITESPACE_RUN_RE = /\s+/g;
 const HORIZONTAL_WHITESPACE_RUN_RE = /[^\S\n]+/g;
 const EXCESSIVE_NEWLINES_RE = /\n{3,}/g;
 const RESERVED_SECTION_HEADER_RE =
-  /^([\p{Zs}\t\p{Cf}]*)(\[(?:Background group chat|Triggering message|Conversation memory[^\r\n\]]*|End of conversation memory|Earlier background|Recent episodes[^\r\n\]]*|Internal guidance[^\r\n\]]*)\])/gimu;
+  /^([\p{Zs}\t\p{Cf}]*)(\[(?:Background group chat|Triggering message|Follow-up message|Conversation memory[^\r\n\]]*|End of conversation memory|Earlier background|Recent episodes[^\r\n\]]*|Internal guidance[^\r\n\]]*)\])/gimu;
 
 function clampByCodePoints(value: string, maxCodePoints: number): string {
   if (maxCodePoints <= 0) {
