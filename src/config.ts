@@ -32,6 +32,7 @@ export interface Config {
   logFormat: LogFormat;
   http: HttpConfig;
   admin?: AdminConfig | undefined;
+  proactiveTriggerUrl?: string | undefined;
 }
 
 function readRequiredEnv(
@@ -121,6 +122,34 @@ function parseAdminWebAppUrl(raw: string): string {
     : normalized;
 }
 
+function parseProactiveTriggerUrl(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(
+      `Invalid PROACTIVE_TRIGGER_URL: expected a valid http:// or https:// URL, got "${raw}".`,
+    );
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Invalid PROACTIVE_TRIGGER_URL: expected an http:// or https:// URL, got "${raw}".`,
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error(
+      "Invalid PROACTIVE_TRIGGER_URL: URL must not include embedded credentials.",
+    );
+  }
+
+  const normalized = parsed.toString();
+  return normalized.endsWith("/") && parsed.pathname !== "/"
+    ? normalized.slice(0, -1)
+    : normalized;
+}
+
 function loadHttpConfig(env: Record<string, string | undefined>): HttpConfig {
   const host = env.ADMIN_HOST?.trim() || env.HOST?.trim() || DEFAULT_ADMIN_HOST;
   const rawAdminPort = env.ADMIN_PORT?.trim();
@@ -198,6 +227,10 @@ export function loadConfig(
   const logFormat = resolveLogFormat(env);
   const http = loadHttpConfig(env);
   const admin = loadAdminConfig(env, http);
+  const rawProactiveTriggerUrl = env.PROACTIVE_TRIGGER_URL?.trim();
+  const proactiveTriggerUrl = rawProactiveTriggerUrl
+    ? parseProactiveTriggerUrl(rawProactiveTriggerUrl)
+    : undefined;
 
   const config: Config = {
     telegramBotToken,
@@ -219,6 +252,9 @@ export function loadConfig(
   }
   if (admin !== undefined) {
     config.admin = admin;
+  }
+  if (proactiveTriggerUrl !== undefined) {
+    config.proactiveTriggerUrl = proactiveTriggerUrl;
   }
 
   return config;

@@ -117,6 +117,26 @@ function createTestHarness(options?: {
     mcpBusy: false,
     mcpTestingId: null,
     reminderBusyId: null,
+    proactiveSummary: {
+      configured: false,
+      totalEvaluated: 0,
+      triggeredCount: 0,
+      errorCount: 0,
+      lastEvaluatedAt: null,
+      byAction: {
+        react: 0,
+        reply_world: 0,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    },
+    proactiveHealth: null,
+    proactiveTriggers: [],
+    proactiveFilter: "all",
+    proactiveLoaded: false,
+    proactiveLoading: false,
+    proactiveError: null,
+    proactiveBusy: false,
   };
 
   let serverErrors: Record<string, string> = {};

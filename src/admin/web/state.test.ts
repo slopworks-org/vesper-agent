@@ -6,6 +6,7 @@ import {
   cloneRuntimeSettings,
   computeSettingsDiff,
   computeToolsSummary,
+  createDefaultProactiveSummary,
   filterEndpointSuggestions,
   filterModelSuggestions,
   formatLatencyMs,
@@ -779,5 +780,64 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
     expect(formatRelativeFutureTime(now + 26 * 3_600_000, now)).toBe(
       "Tomorrow",
     );
+  });
+
+  test("diffs and validates proactive mode settings and default proactive summary", () => {
+    const saved = makeDraft();
+    const draft = cloneRuntimeSettings(saved);
+    draft.proactiveMode = "shadow";
+    draft.proactiveReactEnabled = false;
+    draft.proactiveReactThreshold = 55;
+    draft.proactiveWorldEnabled = false;
+    draft.proactiveWorldThreshold = 60;
+    draft.proactiveMemoryEnabled = false;
+    draft.proactiveMemoryThreshold = 45;
+    draft.proactiveSocialEnabled = false;
+    draft.proactiveSocialThreshold = 50;
+    draft.proactiveLogSilent = true;
+
+    const diff = computeSettingsDiff(saved, draft);
+    expect(Object.keys(diff).toSorted()).toEqual([
+      "proactiveLogSilent",
+      "proactiveMemoryEnabled",
+      "proactiveMemoryThreshold",
+      "proactiveMode",
+      "proactiveReactEnabled",
+      "proactiveReactThreshold",
+      "proactiveSocialEnabled",
+      "proactiveSocialThreshold",
+      "proactiveWorldEnabled",
+      "proactiveWorldThreshold",
+    ]);
+    expect(validateDraftSettings(draft)).toEqual({});
+
+    // Out-of-range thresholds and invalid mode
+    const invalid = makeDraft();
+    (invalid as unknown as Record<string, unknown>).proactiveMode = "live";
+    invalid.proactiveReactThreshold = 4;
+    invalid.proactiveWorldThreshold = 100;
+    invalid.proactiveMemoryThreshold = 40.5;
+    invalid.proactiveSocialThreshold = Number.NaN;
+
+    const errors = validateDraftSettings(invalid);
+    expect(errors.proactiveMode).toBeDefined();
+    expect(errors.proactiveReactThreshold).toBeDefined();
+    expect(errors.proactiveWorldThreshold).toBeDefined();
+    expect(errors.proactiveMemoryThreshold).toBeDefined();
+    expect(errors.proactiveSocialThreshold).toBeDefined();
+
+    expect(createDefaultProactiveSummary()).toEqual({
+      configured: false,
+      totalEvaluated: 0,
+      triggeredCount: 0,
+      errorCount: 0,
+      lastEvaluatedAt: null,
+      byAction: {
+        react: 0,
+        reply_world: 0,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    });
   });
 });

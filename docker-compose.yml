@@ -16,5 +16,30 @@ services:
     volumes:
       - vesper_data:/data
 
+  chat-trigger:
+    profiles: ["proactive"]
+    image: ghcr.io/slopworks-org/vesper-agent-chat-trigger:latest
+    build: ./sidecar/chat-trigger
+    restart: unless-stopped
+    environment:
+      TRIGGER_MODEL_VARIANT: ${TRIGGER_MODEL_VARIANT:-rumodernbert-base}
+      TRIGGER_CPU_THREADS: ${TRIGGER_CPU_THREADS:-2}
+      HF_HOME: /cache/hf
+    volumes:
+      - chat_trigger_cache:/cache
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8788/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
 volumes:
   vesper_data:
+  chat_trigger_cache:

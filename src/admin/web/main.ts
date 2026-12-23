@@ -45,6 +45,7 @@ import {
 } from "./screens/mcp-server.ts";
 import { cleanupMediaScreen, renderMediaScreen } from "./screens/media.ts";
 import { cleanupModelScreen, renderModelScreen } from "./screens/model.ts";
+import { renderProactiveScreen } from "./screens/proactive.ts";
 import { renderPromptScreen } from "./screens/prompt.ts";
 import {
   renderProviderScreen,
@@ -61,8 +62,10 @@ import {
   type AppData,
   cloneRuntimeSettings,
   computeToolsSummary,
+  createDefaultProactiveSummary,
   createDefaultToolsSummary,
   getValidTranscriptionModelIds as resolveValidTranscriptionModelIds,
+  type ProactiveTriggerFilter,
   type Route,
   validateDraftSettings,
 } from "./state.ts";
@@ -97,6 +100,10 @@ let karmaUsersPromise: Promise<void> | null = null;
 let decisionModelsPromise: Promise<void> | null = null;
 let mcpServersPromise: Promise<void> | null = null;
 let remindersPromise: Promise<void> | null = null;
+let proactiveTriggersPromise: Promise<void> | null = null;
+let proactiveRequestId = 0;
+let proactiveInFlightFilter: ProactiveTriggerFilter | null = null;
+let proactiveLoadedFilter: ProactiveTriggerFilter | null = null;
 const modelEndpointsPromises = new Map<string, Promise<void>>();
 let isResetting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -265,6 +272,9 @@ function syncScreenResets(fromRoute: Route | undefined, toRoute: Route): void {
   }
   if (fromRoute?.name === "tools" && toRoute.name !== "tools") {
     resetToolsScreenState();
+  }
+  if (fromRoute?.name === "proactive" && toRoute.name !== "proactive") {
+    resetProactiveFilterState();
   }
   if (
     fromRoute?.name === "mcp-server" &&
@@ -658,6 +668,7 @@ async function handleResetAllSettings(): Promise<void> {
     resetKarmaScreenState();
     resetToolsScreenState();
     resetMcpServerScreenState();
+    resetProactiveFilterState();
     data.toolsSummary = computeToolsSummary(
       data.draft,
       data.toolsSummary,
@@ -1834,6 +1845,172 @@ async function handleCancelReminder(id: number): Promise<boolean> {
   }
 }
 
+function resetProactiveFilterState(): void {
+  if (!data) {
+    return;
+  }
+  const wasNonDefault =
+    data.proactiveFilter !== "all" || proactiveInFlightFilter === "triggered";
+  data.proactiveFilter = "all";
+  if (wasNonDefault) {
+    proactiveRequestId += 1;
+    proactiveTriggersPromise = null;
+    proactiveInFlightFilter = null;
+    data.proactiveLoading = false;
+  }
+}
+
+function rerenderProactivePreservingScroll(): void {
+  const active = currentRoute();
+  if (active.name === "proactive" || active.name === "home") {
+    const scrollY = getScrollY();
+    renderCurrentScreen("none");
+    applyScrollTop(scrollY);
+  }
+}
+
+async function handleLoadProactiveTriggers(
+  force = false,
+  options?: { filter?: ProactiveTriggerFilter | undefined },
+): Promise<void> {
+  if (!data) {
+    return;
+  }
+  const currentData = data;
+  const nextFilter = options?.filter ?? currentData.proactiveFilter;
+  const filterChanged =
+    nextFilter !== proactiveLoadedFilter ||
+    nextFilter !== currentData.proactiveFilter;
+
+  if (
+    proactiveTriggersPromise &&
+    !force &&
+    proactiveInFlightFilter === nextFilter
+  ) {
+    return proactiveTriggersPromise;
+  }
+  if (
+    !force &&
+    !filterChanged &&
+    currentData.proactiveLoaded &&
+    currentData.proactiveError === null
+  ) {
+    return;
+  }
+
+  const requestId = ++proactiveRequestId;
+  const wasLoaded = currentData.proactiveLoaded;
+  currentData.proactiveFilter = nextFilter;
+  currentData.proactiveLoading = true;
+  currentData.proactiveError = null;
+  proactiveInFlightFilter = nextFilter;
+  if (currentRoute().name === "proactive") {
+    rerenderProactivePreservingScroll();
+  }
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await adminApi.getProactiveTriggers({
+        limit: 50,
+        triggeredOnly: nextFilter === "triggered",
+      });
+      if (data !== currentData || requestId !== proactiveRequestId) {
+        return;
+      }
+      currentData.proactiveSummary = res.summary;
+      currentData.proactiveHealth = res.health;
+      currentData.proactiveTriggers = res.triggers;
+      currentData.proactiveLoaded = true;
+      currentData.proactiveError = null;
+      proactiveLoadedFilter = nextFilter;
+      if (force) {
+        showToast("Trigger log refreshed");
+      }
+    } catch (error) {
+      if (data !== currentData || requestId !== proactiveRequestId) {
+        return;
+      }
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Failed to load proactive trigger log.";
+      currentData.proactiveError = message;
+      if ((force || filterChanged) && wasLoaded) {
+        haptics.error();
+        showToast(message);
+      }
+    } finally {
+      if (proactiveTriggersPromise === request) {
+        proactiveTriggersPromise = null;
+        proactiveInFlightFilter = null;
+      }
+      if (data === currentData && requestId === proactiveRequestId) {
+        currentData.proactiveLoading = false;
+        rerenderProactivePreservingScroll();
+      }
+    }
+  })();
+
+  proactiveTriggersPromise = request;
+  return request;
+}
+
+async function handleClearProactiveTriggers(): Promise<boolean> {
+  if (!data || data.proactiveBusy) {
+    return false;
+  }
+  const confirmed = await showDestructiveConfirm({
+    title: "Clear Trigger Log?",
+    message:
+      "Delete all logged proactive trigger evaluations? This cannot be undone.",
+    confirmText: "Clear",
+  });
+  if (!confirmed || !data || data.proactiveBusy) {
+    return false;
+  }
+
+  const currentData = data;
+  const clearRequestId = ++proactiveRequestId;
+  proactiveTriggersPromise = null;
+  proactiveInFlightFilter = null;
+  currentData.proactiveLoading = false;
+  currentData.proactiveBusy = true;
+  rerenderProactivePreservingScroll();
+
+  try {
+    const res = await adminApi.clearProactiveTriggers();
+    if (data !== currentData) {
+      return false;
+    }
+    if (clearRequestId === proactiveRequestId) {
+      currentData.proactiveTriggers = [];
+      currentData.proactiveSummary = res.summary;
+      currentData.proactiveLoaded = true;
+      currentData.proactiveError = null;
+      proactiveLoadedFilter = currentData.proactiveFilter;
+    }
+    haptics.success();
+    showToast(
+      res.cleared === 1
+        ? "Cleared 1 trigger log entry"
+        : `Cleared ${res.cleared} trigger log entries`,
+    );
+    return true;
+  } catch (error) {
+    haptics.error();
+    await showNativeAlert(
+      error instanceof Error ? error.message : "Failed to clear trigger log.",
+    );
+    return false;
+  } finally {
+    if (data === currentData) {
+      currentData.proactiveBusy = false;
+      rerenderProactivePreservingScroll();
+    }
+  }
+}
+
 function prefetchEndpointsForRoute(route: Route): void {
   if (!data) {
     return;
@@ -1869,6 +2046,8 @@ function prefetchEndpointsForRoute(route: Route): void {
     if (route.serverId !== "new") {
       void handleLoadMcpServers();
     }
+  } else if (route.name === "proactive") {
+    void handleLoadProactiveTriggers();
   }
 }
 
@@ -2132,6 +2311,8 @@ function createScreenContext(): ScreenContext {
     testMcpServer: handleTestMcpServer,
     loadReminders: handleLoadReminders,
     cancelReminder: handleCancelReminder,
+    loadProactiveTriggers: handleLoadProactiveTriggers,
+    clearProactiveTriggers: handleClearProactiveTriggers,
   };
 }
 
@@ -2194,6 +2375,9 @@ function renderCurrentScreen(
       break;
     case "mcp-server":
       content = renderMcpServerScreen(ctx, route.serverId);
+      break;
+    case "proactive":
+      content = renderProactiveScreen(ctx);
       break;
     case "diagnostics":
       content = renderDiagnosticsScreen(ctx);
@@ -2270,6 +2454,14 @@ async function boot(): Promise<void> {
       mcpBusy: false,
       mcpTestingId: null,
       reminderBusyId: null,
+      proactiveSummary: res.proactiveSummary ?? createDefaultProactiveSummary(),
+      proactiveHealth: null,
+      proactiveTriggers: [],
+      proactiveFilter: "all",
+      proactiveLoaded: false,
+      proactiveLoading: false,
+      proactiveError: null,
+      proactiveBusy: false,
     };
     serverErrors = {};
     validModelIds = null;
@@ -2280,6 +2472,10 @@ async function boot(): Promise<void> {
     decisionModelsPromise = null;
     mcpServersPromise = null;
     remindersPromise = null;
+    proactiveTriggersPromise = null;
+    proactiveRequestId += 1;
+    proactiveInFlightFilter = null;
+    proactiveLoadedFilter = null;
     modelEndpointsPromises.clear();
     const initialRoute = applyInitialRouteFromQuery();
     if (initialRoute.name === "access") {

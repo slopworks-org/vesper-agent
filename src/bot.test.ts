@@ -28,6 +28,13 @@ import type {
 } from "./karma-evaluator.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "./karma-store.ts";
 import type { LogFields, Logger } from "./log.ts";
+import { ProactiveTriggerStore } from "./proactive-store.ts";
+import type {
+  ProactivePredictResult,
+  ProactiveThresholds,
+  ProactiveTriggerClient,
+  ProactiveWindowMessage,
+} from "./proactive-trigger.ts";
 import type { StoredReminder } from "./reminder-store.ts";
 import { TELEGRAM_STANDARD_API_MAX_FILE_BYTES } from "./telegram-media.ts";
 import {
@@ -11401,6 +11408,752 @@ describe("background context compaction", () => {
         "media downloader crash",
       );
     } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+});
+
+function createShadowHarness(options?: {
+  predictFn?: (
+    messages: readonly ProactiveWindowMessage[],
+    thresholds: ProactiveThresholds,
+  ) => Promise<ProactivePredictResult>;
+  replyFn?: (req: AgentReplyRequest) => Promise<string>;
+  karmaStore?: boolean;
+  settingsPatch?: Record<string, unknown>;
+  logger?: Logger;
+  maxConcurrentProactiveEvals?: number;
+}) {
+  const store = new ChatThreadStore(":memory:");
+  const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+  settingsStore.update({
+    proactiveMode: "shadow",
+    ...options?.settingsPatch,
+  });
+  const proactiveStore = new ProactiveTriggerStore(store.getDatabase());
+  const karmaStore = options?.karmaStore
+    ? new KarmaStore(store.getDatabase())
+    : undefined;
+
+  const predictCalls: Array<{
+    messages: ProactiveWindowMessage[];
+    thresholds: ProactiveThresholds;
+  }> = [];
+  const proactiveTriggerClient: ProactiveTriggerClient = {
+    async predict(messages, thresholds) {
+      predictCalls.push({
+        messages: messages.map((m) => ({ ...m })),
+        thresholds: { ...thresholds },
+      });
+      if (options?.predictFn) {
+        return options.predictFn(messages, thresholds);
+      }
+      return {
+        action: "reply_social",
+        probabilities: {
+          react: 0.1,
+          reply_world: 0.08,
+          reply_memory: 0.12,
+          reply_social: 0.71,
+        },
+        skippedReason: null,
+        latencyMs: 14,
+        variant: "tiny-v1",
+      };
+    },
+    async checkHealth() {
+      return {
+        configured: true,
+        available: true,
+        variant: "tiny-v1",
+        latencyMs: 5,
+        error: null,
+      };
+    },
+  };
+
+  const calls: Array<{ method: string; payload: Record<string, unknown> }> = [];
+  const agent: Agent = {
+    reply: options?.replyFn ?? (async () => "Bot reply!"),
+    summarize: async () => "- summary",
+  };
+
+  const bot = createBot(
+    "test-token-proactive",
+    agent,
+    store,
+    { botInfo: BOT_INFO },
+    {
+      settingsStore,
+      karmaStore,
+      proactiveStore,
+      proactiveTriggerClient,
+      maxConcurrentProactiveEvals: options?.maxConcurrentProactiveEvals,
+      mediaGroupDebounceMs: 10,
+      mediaGroupMaxWaitMs: 50,
+      logger: options?.logger,
+    },
+  );
+
+  let nextSentId = 900;
+  bot.api.config.use(async (_prev, method, payload) => {
+    const p = payload as Record<string, unknown>;
+    calls.push({ method, payload: p });
+    if (method === "sendRichMessage" || method === "sendMessage") {
+      return {
+        ok: true,
+        result: {
+          message_id: nextSentId++,
+          date: 1_700_000_050,
+          chat: { id: p.chat_id, type: "supergroup", title: "Test Group" },
+          text: String(p.text ?? ""),
+        },
+      } as unknown as Awaited<ReturnType<typeof _prev>>;
+    }
+    return { ok: true, result: true } as Awaited<ReturnType<typeof _prev>>;
+  });
+
+  return {
+    bot,
+    store,
+    settingsStore,
+    proactiveStore,
+    karmaStore,
+    predictCalls,
+    calls,
+  };
+}
+
+describe("proactive shadow mode", () => {
+  test("evaluates passive group messages with chronological window including edits and bot replies, sends zero Telegram actions", async () => {
+    const infoLogs: Array<{ msg: string; fields?: LogFields | undefined }> = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: (msg, fields) => infoLogs.push({ msg, fields }),
+      warn: () => {},
+      error: () => {},
+    };
+    const { bot, store, proactiveStore, predictCalls, calls } =
+      createShadowHarness({
+        logger,
+        predictFn: async (messages) => {
+          const last = messages.at(-1);
+          if (last?.msgId === 3) {
+            return {
+              action: "reply_social",
+              probabilities: {
+                react: 0.12,
+                reply_world: 0.05,
+                reply_memory: 0.09,
+                reply_social: 0.68,
+              },
+              skippedReason: null,
+              latencyMs: 16,
+              variant: "tiny-v1",
+            };
+          }
+          return {
+            action: "silent",
+            probabilities: {
+              react: 0.05,
+              reply_world: 0.05,
+              reply_memory: 0.05,
+              reply_social: 0.05,
+            },
+            skippedReason: null,
+            latencyMs: 8,
+            variant: "tiny-v1",
+          };
+        },
+      });
+
+    try {
+      // 1. Passive message 1 (silent, not stored since proactiveLogSilent is false)
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 101, first_name: "Alice" },
+          text: "First draft message",
+        }),
+      );
+
+      // 2. Edit message 1 — updates window in-place, does NOT schedule prediction
+      await bot.handleUpdate({
+        update_id: 2,
+        edited_message: {
+          message_id: 1,
+          date: 1_700_000_000,
+          edit_date: 1_700_000_005,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          text: "Edited first message",
+        },
+      });
+
+      // 3. Explicit @bot trigger — triggers normal reply, NEVER evaluated as proactive
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 2,
+          from: { id: 102, first_name: "Bob" },
+          text: "@vesper_agent_bot hey there",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      const callsAfterExplicit = calls.length;
+      const eventsBeforePassive3 =
+        store.getThreadDetail("-1001")?.recentEvents.length ?? 0;
+
+      // 4. Passive message 3 — triggers shadow decision
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 3,
+          from: { id: 103, first_name: "Cara" },
+          text: "Haha that was hilarious!",
+        }),
+      );
+
+      await bot.stop();
+
+      // Zero Telegram API calls for passive message 3 (no replies, no reactions)
+      expect(calls.length).toBe(callsAfterExplicit);
+      // chat_events only increased by the single passive user message (no assistant event added)
+      expect(store.getThreadDetail("-1001")?.recentEvents.length).toBe(
+        eventsBeforePassive3 + 1,
+      );
+
+      // Predict was called for msg 1 and msg 3 only (NOT edit, NOT explicit @bot msg 2)
+      expect(predictCalls).toHaveLength(2);
+      const windowForMsg3 = predictCalls[1]!.messages;
+      expect(windowForMsg3.map((m) => [m.msgId, m.isBot, m.text])).toEqual([
+        [1, false, "Edited first message"],
+        [2, false, "@vesper_agent_bot hey there"],
+        [900, true, "Bot reply!"],
+        [3, false, "Haha that was hilarious!"],
+      ]);
+
+      // Only the triggered shadow decision was stored (msg 1 was silent & proactiveLogSilent=false)
+      const records = proactiveStore.listRecent();
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        threadKey: "-1001",
+        chatId: -1001,
+        telegramMessageId: 3,
+        senderId: 103,
+        senderName: "Cara",
+        messageExcerpt: "Haha that was hilarious!",
+        action: "reply_social",
+        outcome: "shadow",
+        modelVariant: "tiny-v1",
+      });
+      expect(
+        infoLogs.filter((l) => l.msg === "proactive_shadow_evaluated"),
+      ).toHaveLength(1);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("respects proactiveMode=off, repliesEnabled=false, allowlists, karma block, pre-filters, and explicit triggers", async () => {
+    const { bot, store, settingsStore, karmaStore, predictCalls } =
+      createShadowHarness({ karmaStore: true });
+
+    try {
+      // 1. proactiveMode = off
+      settingsStore.update({ proactiveMode: "off" });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 101, first_name: "Alice" },
+          text: "mode off",
+        }),
+      );
+
+      // 2. repliesEnabled = false
+      settingsStore.update({ proactiveMode: "shadow", repliesEnabled: false });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 101, first_name: "Alice" },
+          text: "replies disabled",
+        }),
+      );
+
+      // 3. allowedChatIds mismatch
+      settingsStore.update({
+        repliesEnabled: true,
+        allowedChatIds: [-2002],
+      });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "chat not allowed",
+        }),
+      );
+
+      // 4. allowedUserIds mismatch
+      settingsStore.update({
+        allowedChatIds: [],
+        allowedUserIds: [555],
+      });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 4,
+          from: { id: 101, first_name: "Alice" },
+          text: "user not allowed",
+        }),
+      );
+
+      // 5. Karma blocked user
+      settingsStore.update({ allowedUserIds: [] });
+      karmaStore!.adjustUser(
+        { userId: 202, score: 0 },
+        DEFAULT_KARMA_POLICY,
+        Date.now(),
+      );
+      // Record cliff/block via severe offenses
+      karmaStore!.recordOffense(
+        {
+          userId: 202,
+          senderName: "BlockedUser",
+          threadKey: "-1001",
+          severity: "severe",
+          category: "harassment",
+          confidence: 95,
+          excerpt: "bad",
+        },
+        DEFAULT_KARMA_POLICY,
+        Date.now(),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 5,
+          from: { id: 202, first_name: "BlockedUser" },
+          text: "should be skipped by karma",
+        }),
+      );
+
+      // 6. Bot sender
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 6,
+          messageId: 6,
+          from: { id: 303, is_bot: true, first_name: "OtherBot" },
+          text: "hello from bot",
+        }),
+      );
+
+      // 7. Slash command
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 7,
+          messageId: 7,
+          from: { id: 101, first_name: "Alice" },
+          text: "/status",
+        }),
+      );
+
+      // 8. Textless photo (enters window buffer as context, does NOT trigger predict)
+      await bot.handleUpdate({
+        update_id: 8,
+        message: {
+          message_id: 8,
+          date: 1_700_000_008,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "photo-1",
+              file_unique_id: "u-photo-1",
+              width: 200,
+              height: 200,
+              file_size: 1200,
+            },
+          ],
+        },
+      });
+
+      await bot.stop();
+      expect(predictCalls).toHaveLength(0);
+
+      // 9. Follow-up text message DOES trigger predict and sees prior photo in window!
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 9,
+          messageId: 9,
+          from: { id: 101, first_name: "Alice" },
+          text: "Look at what I just posted!",
+        }),
+      );
+      await bot.stop();
+
+      expect(predictCalls).toHaveLength(1);
+      const photoInWindow = predictCalls[0]!.messages.find(
+        (m) => m.msgId === 8,
+      );
+      expect(photoInWindow).toBeDefined();
+      expect(photoInWindow?.media).toBe("photo");
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("respects per-head enabled flags, thresholds, and proactiveLogSilent toggle", async () => {
+    const { bot, store, settingsStore, proactiveStore } = createShadowHarness({
+      settingsPatch: {
+        proactiveSocialEnabled: false,
+        proactiveReactThreshold: 60,
+        proactiveLogSilent: true,
+      },
+      predictFn: async () => ({
+        action: "reply_social",
+        probabilities: {
+          react: 0.55, // below 0.60 threshold
+          reply_world: 0.1,
+          reply_memory: 0.1,
+          reply_social: 0.85, // disabled!
+        },
+        skippedReason: null,
+        latencyMs: 11,
+        variant: "tiny-v1",
+      }),
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 101, first_name: "Alice" },
+          text: "Social message while social head disabled",
+        }),
+      );
+      await bot.stop();
+
+      // Stored because proactiveLogSilent=true, effective action is silent, raw probabilities preserved
+      const records = proactiveStore.listRecent();
+      expect(records).toHaveLength(1);
+      expect(records[0]!.action).toBe("silent");
+      expect(records[0]!.outcome).toBe("silent");
+      expect(records[0]!.probabilities.reply_social).toBe(0.85);
+
+      // Lower react threshold below 55% -> now react triggers as shadow
+      settingsStore.update({ proactiveReactThreshold: 50 });
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 101, first_name: "Alice" },
+          text: "Now react qualifies",
+        }),
+      );
+      await bot.stop();
+
+      const updated = proactiveStore.listRecent();
+      expect(updated).toHaveLength(2);
+      expect(updated[0]!.action).toBe("react");
+      expect(updated[0]!.outcome).toBe("shadow");
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("records sidecar error without crashing or blocking message ingestion", async () => {
+    const warnLogs: Array<{ msg: string; fields?: LogFields | undefined }> = [];
+    const logger: Logger = {
+      debug: () => {},
+      info: () => {},
+      warn: (msg, fields) => warnLogs.push({ msg, fields }),
+      error: () => {},
+    };
+    const { bot, store, proactiveStore } = createShadowHarness({
+      logger,
+      predictFn: async () => {
+        throw new Error("Sidecar connection refused");
+      },
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 101, first_name: "Alice" },
+          text: "Message during sidecar outage",
+        }),
+      );
+      await bot.stop();
+
+      // Message was still ingested normally
+      expect(store.getThreadDetail("-1001")?.recentEvents).toHaveLength(1);
+
+      // Error recorded in proactiveStore with zeroed probabilities
+      const records = proactiveStore.listRecent();
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        telegramMessageId: 1,
+        action: "silent",
+        outcome: "error",
+        probabilities: {
+          react: 0,
+          reply_world: 0,
+          reply_memory: 0,
+          reply_social: 0,
+        },
+        latencyMs: null,
+        modelVariant: null,
+      });
+      expect(records[0]!.reason).toContain("Sidecar connection refused");
+      expect(
+        warnLogs.filter((l) => l.msg === "proactive_shadow_failed"),
+      ).toHaveLength(1);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("evaluates passive media group once with joined captions and sends zero Telegram replies", async () => {
+    const { bot, store, proactiveStore, predictCalls, calls } =
+      createShadowHarness();
+
+    try {
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 10,
+          date: 1_700_000_010,
+          media_group_id: "album-shadow-1",
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "p1",
+              file_unique_id: "u1",
+              width: 100,
+              height: 100,
+              file_size: 500,
+            },
+          ],
+          caption: "Check out this sunset!",
+        },
+      });
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 11,
+          date: 1_700_000_011,
+          media_group_id: "album-shadow-1",
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          photo: [
+            {
+              file_id: "p2",
+              file_unique_id: "u2",
+              width: 100,
+              height: 100,
+              file_size: 500,
+            },
+          ],
+        },
+      });
+      await bot.stop();
+
+      expect(calls).toHaveLength(0);
+      expect(predictCalls).toHaveLength(1);
+      expect(predictCalls[0]!.messages).toHaveLength(1);
+      expect(predictCalls[0]!.messages[0]!).toMatchObject({
+        msgId: 10,
+        text: "Check out this sunset!",
+        media: "photo",
+      });
+      expect(proactiveStore.listRecent()).toHaveLength(1);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("excludes pre-clear messages from the shadow prediction window after store.clearThread", async () => {
+    const { bot, store, predictCalls } = createShadowHarness();
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 101, first_name: "Alice" },
+          text: "Secret message before clear",
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 102, first_name: "Bob" },
+          text: "Another pre-clear message",
+        }),
+      );
+
+      // Clear thread history (increments thread epoch)
+      store.clearThread("-1001");
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          from: { id: 103, first_name: "Cara" },
+          text: "Fresh message after clear",
+        }),
+      );
+      await bot.stop();
+
+      expect(predictCalls).toHaveLength(3);
+      expect(predictCalls[2]!.messages.map((m) => [m.msgId, m.text])).toEqual([
+        [3, "Fresh message after clear"],
+      ]);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("does not classify anonymous group admin messages (sender_chat) as bot senders", async () => {
+    const { bot, store, proactiveStore, predictCalls } = createShadowHarness();
+
+    try {
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 15,
+          date: 1_700_000_015,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          sender_chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: {
+            id: 1_087_968_824,
+            is_bot: true,
+            first_name: "Group",
+            username: "GroupAnonymousBot",
+          },
+          text: "Anyone know how to fix this?",
+        },
+      });
+      await bot.stop();
+
+      expect(predictCalls).toHaveLength(1);
+      expect(predictCalls[0]!.messages).toHaveLength(1);
+      expect(predictCalls[0]!.messages[0]!).toMatchObject({
+        msgId: 15,
+        senderId: "-1001",
+        text: "Anyone know how to fix this?",
+        isBot: false,
+      });
+      expect(proactiveStore.listRecent()).toHaveLength(1);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("caps concurrent in-flight shadow evaluations and drops excess cleanly without recording errors", async () => {
+    const debugLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: (msg, fields) => debugLogs.push({ msg, fields }),
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+
+    const resolvers: Array<() => void> = [];
+    const { bot, store, proactiveStore, predictCalls } = createShadowHarness({
+      logger,
+      maxConcurrentProactiveEvals: 2,
+      predictFn: () =>
+        new Promise<ProactivePredictResult>((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              action: "reply_social",
+              probabilities: {
+                react: 0.1,
+                reply_world: 0.08,
+                reply_memory: 0.12,
+                reply_social: 0.71,
+              },
+              skippedReason: null,
+              latencyMs: 12,
+              variant: "tiny-v1",
+            }),
+          );
+        }),
+    });
+
+    try {
+      // Send 4 passive messages across distinct groups while cap is 2
+      for (let i = 1; i <= 4; i += 1) {
+        await bot.handleUpdate(
+          createGroupTextUpdate({
+            updateId: i,
+            messageId: i,
+            chatId: -1000 - i,
+            from: { id: 100 + i, first_name: `User${i}` },
+            text: `Burst message ${i}`,
+          }),
+        );
+      }
+
+      // Only 2 predict calls should be in flight; 2 dropped cleanly
+      expect(predictCalls).toHaveLength(2);
+      expect(
+        debugLogs.filter((l) => l.msg === "proactive_shadow_dropped_busy"),
+      ).toHaveLength(2);
+      expect(proactiveStore.getSummary().errorCount).toBe(0);
+
+      // Release the 2 in-flight evaluations
+      for (const resolve of resolvers.splice(0)) {
+        resolve();
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Capacity is freed: a subsequent message evaluates normally
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 5,
+          chatId: -1005,
+          from: { id: 105, first_name: "User5" },
+          text: "After burst finishes",
+        }),
+      );
+      expect(predictCalls).toHaveLength(3);
+      for (const resolve of resolvers.splice(0)) {
+        resolve();
+      }
+
+      await bot.stop();
+
+      const summary = proactiveStore.getSummary();
+      expect(summary.errorCount).toBe(0);
+      expect(summary.triggeredCount).toBe(3);
+    } finally {
+      for (const resolve of resolvers.splice(0)) {
+        resolve();
+      }
       await bot.stop();
       store.close();
     }

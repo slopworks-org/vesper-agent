@@ -330,4 +330,45 @@ describe("loadConfig", () => {
       ).toThrow("TOOLS_ENABLED");
     }
   });
+
+  test("parses optional PROACTIVE_TRIGGER_URL and rejects invalid values", () => {
+    const blank = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      PROACTIVE_TRIGGER_URL: "   ",
+    });
+    expect("proactiveTriggerUrl" in blank).toBe(false);
+
+    const httpRoot = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      PROACTIVE_TRIGGER_URL: "  http://trigger-sidecar:8090/  ",
+    });
+    expect(httpRoot.proactiveTriggerUrl).toBe("http://trigger-sidecar:8090/");
+
+    const httpsPath = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      PROACTIVE_TRIGGER_URL: "https://trigger.example.com/v1/",
+    });
+    expect(httpsPath.proactiveTriggerUrl).toBe(
+      "https://trigger.example.com/v1",
+    );
+
+    for (const invalid of [
+      "not-a-url",
+      "ftp://trigger.example.com",
+      "ws://trigger.example.com",
+      "http://user:pass@trigger.example.com",
+      "https://secret@trigger.example.com",
+    ]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          PROACTIVE_TRIGGER_URL: invalid,
+        }),
+      ).toThrow("PROACTIVE_TRIGGER_URL");
+    }
+  });
 });

@@ -6,6 +6,11 @@ import type {
   KarmaUserState,
 } from "../karma-store.ts";
 import type {
+  ProactiveLogSummary,
+  ProactiveTriggerRecord,
+} from "../proactive-store.ts";
+import type { ProactiveHealthStatus } from "../proactive-trigger.ts";
+import type {
   KnownUserSummary,
   StoreStats,
   ThreadDetail,
@@ -52,6 +57,25 @@ export interface AdminStateResponse {
   knownUsers: KnownUserSummary[];
   karmaSummary: KarmaSummary;
   toolsSummary?: AdminToolsSummary | undefined;
+  proactiveSummary?: AdminProactiveSummary | undefined;
+}
+
+export interface AdminProactiveSummary extends ProactiveLogSummary {
+  configured: boolean;
+}
+
+export type AdminProactiveTriggerRecord = ProactiveTriggerRecord;
+
+export interface AdminProactiveTriggersResponse {
+  configured: boolean;
+  health: ProactiveHealthStatus;
+  summary: AdminProactiveSummary;
+  triggers: AdminProactiveTriggerRecord[];
+}
+
+export interface AdminClearProactiveTriggersResponse {
+  cleared: number;
+  summary: AdminProactiveSummary;
 }
 
 export type AdminMcpToolAccessMode = "all" | "allowlist" | "blocklist";

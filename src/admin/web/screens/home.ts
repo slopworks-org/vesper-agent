@@ -25,7 +25,14 @@ function getBotInitials(name: string): string {
 
 export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
   const container = el("div", "screen-inner");
-  const { status, draft, threads, overriddenKeys, karmaSummary } = ctx.data;
+  const {
+    status,
+    draft,
+    threads,
+    overriddenKeys,
+    karmaSummary,
+    proactiveSummary,
+  } = ctx.data;
 
   // Compact native Telegram Settings profile header
   const header = el("header", "tg-profile-header");
@@ -93,6 +100,27 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         ? "ok"
         : "warn";
 
+  const proactiveValue =
+    draft.proactiveMode === "off"
+      ? "Off"
+      : !proactiveSummary.configured
+        ? "No Sidecar"
+        : proactiveSummary.errorCount > 0 &&
+            proactiveSummary.triggeredCount === 0
+          ? "Error"
+          : proactiveSummary.triggeredCount > 0
+            ? `Shadow · ${proactiveSummary.triggeredCount}`
+            : "Shadow";
+  const proactiveTone: ValueTone =
+    draft.proactiveMode === "off"
+      ? "default"
+      : !proactiveSummary.configured
+        ? "warn"
+        : proactiveSummary.errorCount > 0 &&
+            proactiveSummary.triggeredCount === 0
+          ? "destructive"
+          : "accent";
+
   container.appendChild(
     createSection({
       header: "Agent",
@@ -117,6 +145,13 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
           value: toolsValue,
           valueTone: toolsTone,
           onClick: () => ctx.navigate({ name: "tools" }),
+        }),
+        createNavRow({
+          icon: { name: "proactive", tone: "indigo" },
+          label: "Proactive Mode",
+          value: proactiveValue,
+          valueTone: proactiveTone,
+          onClick: () => ctx.navigate({ name: "proactive" }),
         }),
         createToggleRow({
           icon: { name: "power", tone: "green" },

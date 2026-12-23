@@ -32,6 +32,7 @@ describe("parseRouteFromSearch", () => {
       "threads",
       "karma",
       "tools",
+      "proactive",
       "diagnostics",
     ];
     for (const screen of screens) {
@@ -412,6 +413,9 @@ describe("routesEqual", () => {
     ).toBe(false);
     expect(routesEqual({ name: "karma" }, { name: "karma" })).toBe(true);
     expect(routesEqual({ name: "tools" }, { name: "tools" })).toBe(true);
+    expect(routesEqual({ name: "proactive" }, { name: "proactive" })).toBe(
+      true,
+    );
     expect(
       routesEqual(
         { name: "mcp-server", serverId: "a" },

@@ -14,6 +14,7 @@ const NESTED_SCREENS = new Set<
   "threads",
   "karma",
   "tools",
+  "proactive",
   "diagnostics",
 ]);
 

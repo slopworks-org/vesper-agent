@@ -3,6 +3,8 @@ import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "../karma-store.ts";
 import { McpServerStore, type StoredMcpServer } from "../mcp-store.ts";
+import { ProactiveTriggerStore } from "../proactive-store.ts";
+import type { ProactiveTriggerClient } from "../proactive-trigger.ts";
 import { ReminderStore } from "../reminder-store.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import { signInitData } from "./auth.test.ts";
@@ -18,6 +20,7 @@ import {
   RuntimeSettingsStore,
 } from "./settings-store.ts";
 import type {
+  AdminClearProactiveTriggersResponse,
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminKarmaListResponse,
@@ -28,6 +31,7 @@ import type {
   AdminModelEndpointsResponse,
   AdminModelInfo,
   AdminModelsResponse,
+  AdminProactiveTriggersResponse,
   AdminReapplyGroupSettingsResponse,
   AdminRemindersResponse,
   AdminSettingsResponse,
@@ -149,6 +153,8 @@ async function startTestAdminServer(options?: {
   transcriptionModelCatalog?: OpenRouterModelCatalog;
   nowMs?: () => number;
   withToolsStores?: boolean;
+  withProactiveStore?: boolean;
+  proactiveTriggerClient?: ProactiveTriggerClient;
   testMcpServer?: (serverId: string) => Promise<StoredMcpServer | null>;
 }) {
   let settingsStore: RuntimeSettingsStore | undefined;
@@ -173,6 +179,12 @@ async function startTestAdminServer(options?: {
     options?.withToolsStores === false
       ? undefined
       : new ReminderStore(store.getDatabase(), options?.nowMs);
+  const proactiveStore =
+    options?.withProactiveStore === false
+      ? undefined
+      : new ProactiveTriggerStore(store.getDatabase(), {
+          nowMs: options?.nowMs,
+        });
 
   const agent: Agent = {
     async reply() {
@@ -196,6 +208,8 @@ async function startTestAdminServer(options?: {
     karmaStore,
     mcpStore,
     reminderStore,
+    proactiveStore,
+    proactiveTriggerClient: options?.proactiveTriggerClient,
     testMcpServer: options?.testMcpServer,
     decisionModelCatalog: options?.decisionModelCatalog ?? {
       async getCatalog() {
@@ -283,6 +297,7 @@ async function startTestAdminServer(options?: {
     karmaStore,
     mcpStore,
     reminderStore,
+    proactiveStore,
     ownerAuth,
     otherUserAuth,
     getReapplyCalls: () => reapplyCalls,
@@ -1538,5 +1553,259 @@ describe("createAdminServer", () => {
     expect(settingsStore.get().transcriptionModel).toBe(
       "custom/fallback-stt-model",
     );
+  });
+
+  test("serves proactive summary in /api/state, filters and clears /api/proactive/triggers, and validates proactive settings", async () => {
+    let now = 1_750_000_000_000;
+    const proactiveTriggerClient: ProactiveTriggerClient = {
+      async predict() {
+        throw new Error("not used");
+      },
+      async checkHealth() {
+        return {
+          configured: true,
+          available: true,
+          variant: "tiny-v1",
+          latencyMs: 7,
+          error: null,
+        };
+      },
+    };
+
+    const { handle, proactiveStore, ownerAuth, otherUserAuth } =
+      await startTestAdminServer({
+        nowMs: () => now,
+        proactiveTriggerClient,
+      });
+
+    // Unauthenticated & non-owner rejected
+    const unauth = await fetch(`${handle.url}/api/proactive/triggers`);
+    expect(unauth.status).toBe(401);
+
+    const forbidden = await fetch(`${handle.url}/api/proactive/triggers`, {
+      headers: { Authorization: otherUserAuth },
+    });
+    expect(forbidden.status).toBe(403);
+
+    // Seed trigger records
+    proactiveStore!.record({
+      threadKey: "-1001",
+      chatId: -1001,
+      telegramMessageId: 1,
+      senderId: 10,
+      senderName: "Alice",
+      messageExcerpt: "silent chatter",
+      action: "silent",
+      outcome: "silent",
+      probabilities: {
+        react: 0.1,
+        reply_world: 0.1,
+        reply_memory: 0.1,
+        reply_social: 0.1,
+      },
+      latencyMs: 12,
+      modelVariant: "tiny-v1",
+    });
+    now += 1_000;
+    proactiveStore!.record({
+      threadKey: "-1001",
+      chatId: -1001,
+      telegramMessageId: 2,
+      senderId: 11,
+      senderName: "Bob",
+      messageExcerpt: "who knows when the next release drops?",
+      action: "reply_world",
+      outcome: "shadow",
+      probabilities: {
+        react: 0.1,
+        reply_world: 0.75,
+        reply_memory: 0.12,
+        reply_social: 0.2,
+      },
+      latencyMs: 15,
+      modelVariant: "tiny-v1",
+    });
+    now += 1_000;
+    proactiveStore!.record({
+      threadKey: "-1002",
+      chatId: -1002,
+      telegramMessageId: 3,
+      senderId: 12,
+      senderName: "Cara",
+      messageExcerpt: "error case",
+      action: "silent",
+      outcome: "error",
+      reason: "timeout",
+      probabilities: {
+        react: 0,
+        reply_world: 0,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    });
+
+    // GET /api/state includes proactiveSummary
+    const stateRes = await fetch(`${handle.url}/api/state`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(stateRes.status).toBe(200);
+    const state = (await stateRes.json()) as AdminStateResponse;
+    expect(state.proactiveSummary).toEqual({
+      configured: true,
+      totalEvaluated: 3,
+      triggeredCount: 1,
+      errorCount: 1,
+      lastEvaluatedAt: now,
+      byAction: {
+        react: 0,
+        reply_world: 1,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    });
+
+    // GET /api/proactive/triggers with filters
+    const allRes = await fetch(`${handle.url}/api/proactive/triggers`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(allRes.status).toBe(200);
+    const allBody = (await allRes.json()) as AdminProactiveTriggersResponse;
+    expect(allBody.configured).toBe(true);
+    expect(allBody.health).toEqual({
+      configured: true,
+      available: true,
+      variant: "tiny-v1",
+      latencyMs: 7,
+      error: null,
+    });
+    expect(allBody.triggers.map((t) => t.telegramMessageId)).toEqual([3, 2, 1]);
+
+    const triggeredRes = await fetch(
+      `${handle.url}/api/proactive/triggers?triggeredOnly=1&limit=10`,
+      { headers: { Authorization: ownerAuth } },
+    );
+    const triggeredBody =
+      (await triggeredRes.json()) as AdminProactiveTriggersResponse;
+    expect(triggeredBody.triggers.map((t) => t.telegramMessageId)).toEqual([
+      3, 2,
+    ]);
+
+    const threadRes = await fetch(
+      `${handle.url}/api/proactive/triggers?threadKey=-1001&limit=1`,
+      { headers: { Authorization: ownerAuth } },
+    );
+    const threadBody =
+      (await threadRes.json()) as AdminProactiveTriggersResponse;
+    expect(threadBody.triggers.map((t) => t.telegramMessageId)).toEqual([2]);
+
+    // PATCH /api/settings validates proactive keys
+    const badPatch = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        proactiveMode: "active",
+        proactiveReactThreshold: 3,
+      }),
+    });
+    expect(badPatch.status).toBe(400);
+    const badPatchBody = (await badPatch.json()) as {
+      fieldErrors?: Record<string, string>;
+    };
+    expect(badPatchBody.fieldErrors?.proactiveMode).toBeDefined();
+    expect(badPatchBody.fieldErrors?.proactiveReactThreshold).toBeDefined();
+
+    const goodPatch = await fetch(`${handle.url}/api/settings`, {
+      method: "PATCH",
+      headers: {
+        Authorization: ownerAuth,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        proactiveMode: "shadow",
+        proactiveSocialThreshold: 42,
+        proactiveLogSilent: true,
+      }),
+    });
+    expect(goodPatch.status).toBe(200);
+    const goodPatchBody = (await goodPatch.json()) as AdminSettingsResponse;
+    expect(goodPatchBody.settings.proactiveMode).toBe("shadow");
+    expect(goodPatchBody.settings.proactiveSocialThreshold).toBe(42);
+    expect(goodPatchBody.settings.proactiveLogSilent).toBe(true);
+
+    // DELETE /api/proactive/triggers clears log
+    const clearRes = await fetch(`${handle.url}/api/proactive/triggers`, {
+      method: "DELETE",
+      headers: { Authorization: ownerAuth },
+    });
+    expect(clearRes.status).toBe(200);
+    const clearBody =
+      (await clearRes.json()) as AdminClearProactiveTriggersResponse;
+    expect(clearBody.cleared).toBe(3);
+    expect(clearBody.summary.totalEvaluated).toBe(0);
+    expect(clearBody.summary.configured).toBe(true);
+  });
+
+  test("handles omitted proactiveStore and proactiveTriggerClient gracefully", async () => {
+    const { handle, ownerAuth } = await startTestAdminServer({
+      withProactiveStore: false,
+    });
+
+    const stateRes = await fetch(`${handle.url}/api/state`, {
+      headers: { Authorization: ownerAuth },
+    });
+    const state = (await stateRes.json()) as AdminStateResponse;
+    expect(state.proactiveSummary).toEqual({
+      configured: false,
+      totalEvaluated: 0,
+      triggeredCount: 0,
+      errorCount: 0,
+      lastEvaluatedAt: null,
+      byAction: {
+        react: 0,
+        reply_world: 0,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    });
+
+    const listRes = await fetch(`${handle.url}/api/proactive/triggers`, {
+      headers: { Authorization: ownerAuth },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as AdminProactiveTriggersResponse;
+    expect(listBody.configured).toBe(false);
+    expect(listBody.health).toEqual({
+      configured: false,
+      available: false,
+      variant: null,
+      latencyMs: null,
+      error: null,
+    });
+    expect(listBody.triggers).toEqual([]);
+
+    const clearRes = await fetch(`${handle.url}/api/proactive/triggers`, {
+      method: "DELETE",
+      headers: { Authorization: ownerAuth },
+    });
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toEqual({
+      cleared: 0,
+      summary: {
+        configured: false,
+        totalEvaluated: 0,
+        triggeredCount: 0,
+        errorCount: 0,
+        lastEvaluatedAt: null,
+        byAction: {
+          react: 0,
+          reply_world: 0,
+          reply_memory: 0,
+          reply_social: 0,
+        },
+      },
+    });
   });
 });

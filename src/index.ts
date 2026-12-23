@@ -32,6 +32,8 @@ import { createKarmaEvaluator } from "./karma-evaluator.ts";
 import { KarmaStore } from "./karma-store.ts";
 import { createLogger, resolveLogFormat, serializeError } from "./log.ts";
 import { McpServerStore } from "./mcp-store.ts";
+import { ProactiveTriggerStore } from "./proactive-store.ts";
+import { createHttpProactiveTriggerClient } from "./proactive-trigger.ts";
 import { PromptPrefixGuard } from "./prompt-prefix-guard.ts";
 import { ReminderStore } from "./reminder-store.ts";
 import { ChatThreadStore } from "./thread-store.ts";
@@ -79,6 +81,7 @@ async function main(): Promise<void> {
     model: config.openRouterModel,
     compactionModel: config.openRouterCompactionModel,
     adminEnabled: Boolean(config.admin),
+    proactiveTriggerConfigured: Boolean(config.proactiveTriggerUrl),
     httpHost: config.http.host,
     httpPort: config.http.port,
     updateMode: "long-polling",
@@ -108,6 +111,10 @@ async function main(): Promise<void> {
 
   const reminderStore = new ReminderStore(store.getDatabase());
   const mcpStore = new McpServerStore(store.getDatabase());
+  const proactiveStore = new ProactiveTriggerStore(store.getDatabase());
+  const proactiveTriggerClient = config.proactiveTriggerUrl
+    ? createHttpProactiveTriggerClient({ baseUrl: config.proactiveTriggerUrl })
+    : undefined;
   const toolRegistry = createToolRegistry({
     getPolicy: () => toToolsRuntimePolicy(settingsStore.get()),
     reminderStore,
@@ -187,6 +194,8 @@ async function main(): Promise<void> {
     prefixGuard,
     karmaStore,
     karmaEvaluator,
+    proactiveStore,
+    proactiveTriggerClient,
   });
 
   const reminderScheduler = createReminderScheduler({
@@ -275,6 +284,8 @@ async function main(): Promise<void> {
         karmaStore,
         mcpStore,
         reminderStore,
+        proactiveStore,
+        proactiveTriggerClient,
         testMcpServer: (serverId) => toolRegistry.testMcpServer(serverId),
         decisionModelCatalog: createOpenRouterDecisionModelCatalog({ logger }),
         transcriptionModelCatalog,

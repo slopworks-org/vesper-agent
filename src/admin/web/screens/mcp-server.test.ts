@@ -307,6 +307,16 @@ function makeDefaultSettings(): RuntimeSettings {
     toolUrlFetchBlockedDomains: [],
     toolRemindersEnabled: true,
     toolRemindersMaxPerChat: 10,
+    proactiveMode: "off",
+    proactiveReactEnabled: true,
+    proactiveReactThreshold: 40,
+    proactiveWorldEnabled: true,
+    proactiveWorldThreshold: 50,
+    proactiveMemoryEnabled: true,
+    proactiveMemoryThreshold: 40,
+    proactiveSocialEnabled: true,
+    proactiveSocialThreshold: 35,
+    proactiveLogSilent: false,
   };
 }
 
@@ -433,6 +443,26 @@ function createHarness(options: {
       mcpBusy: false,
       mcpTestingId: null,
       reminderBusyId: null,
+      proactiveSummary: {
+        configured: false,
+        totalEvaluated: 0,
+        triggeredCount: 0,
+        errorCount: 0,
+        lastEvaluatedAt: null,
+        byAction: {
+          react: 0,
+          reply_world: 0,
+          reply_memory: 0,
+          reply_social: 0,
+        },
+      },
+      proactiveHealth: null,
+      proactiveTriggers: [],
+      proactiveFilter: "all",
+      proactiveLoaded: false,
+      proactiveLoading: false,
+      proactiveError: null,
+      proactiveBusy: false,
     },
     errors: {},
     navigate: (route) => {
@@ -508,6 +538,8 @@ function createHarness(options: {
     },
     loadReminders: async () => {},
     cancelReminder: async () => true,
+    loadProactiveTriggers: async () => {},
+    clearProactiveTriggers: async () => false,
   };
 
   root = renderMcpServerScreen(ctx, options.serverId) as unknown as MockElement;
