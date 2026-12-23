@@ -29,6 +29,10 @@ data/
 .cache
 *.tsbuildinfo
 
+# python
+__pycache__/
+*.py[cod]
+
 # editors
 .idea/
 .vscode/*

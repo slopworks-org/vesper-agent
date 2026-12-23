@@ -4,12 +4,18 @@ import type {
   KarmaSummary,
   KarmaUserState,
 } from "../../karma-store.ts";
+import type {
+  ProactiveHealthStatus,
+  ProactiveMode,
+} from "../../proactive-trigger.ts";
 import type { KnownUserSummary } from "../../thread-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
   AdminMcpServer,
   AdminModelEndpointInfo,
   AdminModelInfo,
+  AdminProactiveSummary,
+  AdminProactiveTriggerRecord,
   AdminReminder,
   AdminStatus,
   AdminThreadDetail,
@@ -18,6 +24,8 @@ import type {
 } from "../types.ts";
 
 export type ProviderTarget = "primary" | "compaction";
+
+export type ProactiveTriggerFilter = "all" | "triggered";
 
 export type Route =
   | { name: "home" }
@@ -33,6 +41,7 @@ export type Route =
   | { name: "karma-user"; userId: number }
   | { name: "tools" }
   | { name: "mcp-server"; serverId: string }
+  | { name: "proactive" }
   | { name: "diagnostics" };
 
 export interface ModelEndpointsEntry {
@@ -82,6 +91,14 @@ export interface AppData {
   mcpBusy: boolean;
   mcpTestingId: string | null;
   reminderBusyId: number | null;
+  proactiveSummary: AdminProactiveSummary;
+  proactiveHealth: ProactiveHealthStatus | null;
+  proactiveTriggers: AdminProactiveTriggerRecord[];
+  proactiveFilter: ProactiveTriggerFilter;
+  proactiveLoaded: boolean;
+  proactiveLoading: boolean;
+  proactiveError: string | null;
+  proactiveBusy: boolean;
 }
 
 const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
@@ -141,6 +158,16 @@ const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
   "toolUrlFetchBlockedDomains",
   "toolRemindersEnabled",
   "toolRemindersMaxPerChat",
+  "proactiveMode",
+  "proactiveReactEnabled",
+  "proactiveReactThreshold",
+  "proactiveWorldEnabled",
+  "proactiveWorldThreshold",
+  "proactiveMemoryEnabled",
+  "proactiveMemoryThreshold",
+  "proactiveSocialEnabled",
+  "proactiveSocialThreshold",
+  "proactiveLogSilent",
 ];
 
 export function cloneRuntimeSettings(
@@ -232,6 +259,8 @@ const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
   "ultrafast",
 ]);
 
+const VALID_PROACTIVE_MODES = new Set<ProactiveMode>(["off", "shadow"]);
+
 const MAX_DOMAIN_LIST_ITEMS = 100;
 const MAX_DOMAIN_LENGTH = 253;
 const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -276,6 +305,22 @@ function validateDomainList(
     }
   }
   return undefined;
+}
+
+export function createDefaultProactiveSummary(): AdminProactiveSummary {
+  return {
+    configured: false,
+    totalEvaluated: 0,
+    triggeredCount: 0,
+    errorCount: 0,
+    lastEvaluatedAt: null,
+    byAction: {
+      react: 0,
+      reply_world: 0,
+      reply_memory: 0,
+      reply_social: 0,
+    },
+  };
 }
 
 export function createDefaultToolsSummary(
@@ -854,6 +899,57 @@ export function validateDraftSettings(
   );
   if (blockedDomainsError) {
     errors.toolUrlFetchBlockedDomains = blockedDomainsError;
+  }
+
+  if (
+    typeof draft.proactiveMode !== "string" ||
+    !VALID_PROACTIVE_MODES.has(draft.proactiveMode)
+  ) {
+    errors.proactiveMode = "Proactive mode must be one of: off, shadow.";
+  }
+
+  const proactiveBooleanKeys = [
+    "proactiveReactEnabled",
+    "proactiveWorldEnabled",
+    "proactiveMemoryEnabled",
+    "proactiveSocialEnabled",
+    "proactiveLogSilent",
+  ] as const;
+  for (const key of proactiveBooleanKeys) {
+    if (typeof draft[key] !== "boolean") {
+      errors[key] = "Must be true or false.";
+    }
+  }
+
+  const proactiveThresholdSpecs: ReadonlyArray<{
+    key:
+      | "proactiveReactThreshold"
+      | "proactiveWorldThreshold"
+      | "proactiveMemoryThreshold"
+      | "proactiveSocialThreshold";
+    label: string;
+  }> = [
+    { key: "proactiveReactThreshold", label: "Proactive react threshold" },
+    {
+      key: "proactiveWorldThreshold",
+      label: "Proactive world reply threshold",
+    },
+    {
+      key: "proactiveMemoryThreshold",
+      label: "Proactive memory reply threshold",
+    },
+    {
+      key: "proactiveSocialThreshold",
+      label: "Proactive social reply threshold",
+    },
+  ];
+  for (const spec of proactiveThresholdSpecs) {
+    const val = draft[spec.key];
+    if (!Number.isInteger(val)) {
+      errors[spec.key] = `${spec.label} must be a whole number.`;
+    } else if (val < 5 || val > 99) {
+      errors[spec.key] = `${spec.label} must be between 5 and 99.`;
+    }
   }
 
   return errors;

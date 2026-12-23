@@ -3,6 +3,8 @@ import type { Agent } from "../agent.ts";
 import { createThreadLockRunner } from "../bot.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "../karma-store.ts";
 import { McpServerStore } from "../mcp-store.ts";
+import { ProactiveTriggerStore } from "../proactive-store.ts";
+import type { ProactiveTriggerClient } from "../proactive-trigger.ts";
 import { ReminderStore } from "../reminder-store.ts";
 import { ChatThreadStore } from "../thread-store.ts";
 import type { OpenRouterModelEndpointsLoader } from "./openrouter-endpoints.ts";
@@ -409,6 +411,7 @@ export interface DemoAdminServerHandle {
   karmaStore: KarmaStore;
   mcpStore: McpServerStore;
   reminderStore: ReminderStore;
+  proactiveStore: ProactiveTriggerStore;
   stop: () => Promise<void>;
 }
 
@@ -579,6 +582,7 @@ function seedDemoData(
   karmaStore: KarmaStore,
   mcpStore: McpServerStore,
   reminderStore: ReminderStore,
+  proactiveStore: ProactiveTriggerStore,
   now = Date.now(),
 ): void {
   settingsStore.update({
@@ -587,6 +591,7 @@ function seedDemoData(
       "Keep replies crisp, direct, and grounded in what the group actually discussed. Use concise bullet points when summarizing action items.",
     allowedChatIds: [-1002145980112, -1002145980205],
     allowedUserIds: [201_100_001, 201_100_002, 201_100_003],
+    proactiveMode: "shadow",
   });
 
   const demoUserIds = {
@@ -1042,6 +1047,115 @@ function seedDemoData(
     message: "Follow up on design review notes",
     dueAt: now + 26 * HOUR_MS,
   });
+
+  // Seed realistic proactive trigger log records across all 5 actions
+  proactiveStore.record({
+    threadKey: engKey,
+    chatId: -1002145980112,
+    chatTitle: "Core Engineering",
+    telegramMessageId: 501,
+    senderId: demoUserIds.Maya,
+    senderName: "Maya",
+    messageExcerpt:
+      "Does SQLite WAL mode auto-checkpoint during long read transactions, or should we tune wal_autocheckpoint?",
+    action: "reply_world",
+    outcome: "shadow",
+    probabilities: {
+      react: 0.12,
+      reply_world: 0.78,
+      reply_memory: 0.18,
+      reply_social: 0.09,
+    },
+    latencyMs: 41,
+    modelVariant: "rumodernbert-base",
+    createdAt: now - 3 * MINUTE_MS,
+  });
+  proactiveStore.record({
+    threadKey: engKey,
+    chatId: -1002145980112,
+    chatTitle: "Core Engineering",
+    telegramMessageId: 502,
+    senderId: demoUserIds.Liam,
+    senderName: "Liam",
+    messageExcerpt:
+      "Wait, what prompt cache key format did we settle on last week for compacted threads?",
+    action: "reply_memory",
+    outcome: "shadow",
+    probabilities: {
+      react: 0.08,
+      reply_world: 0.22,
+      reply_memory: 0.71,
+      reply_social: 0.05,
+    },
+    latencyMs: 36,
+    modelVariant: "rumodernbert-base",
+    createdAt: now - 14 * MINUTE_MS,
+  });
+  proactiveStore.record({
+    threadKey: designKey,
+    chatId: -1002145980205,
+    topicId: 17,
+    chatTitle: "Product & Design",
+    telegramMessageId: 503,
+    senderId: demoUserIds.Elena,
+    senderName: "Elena",
+    messageExcerpt:
+      "Just hit zero layout shift across all 12 screens in dark mode!",
+    action: "react",
+    outcome: "shadow",
+    probabilities: {
+      react: 0.64,
+      reply_world: 0.06,
+      reply_memory: 0.04,
+      reply_social: 0.27,
+    },
+    latencyMs: 33,
+    modelVariant: "rumodernbert-base",
+    createdAt: now - 28 * MINUTE_MS,
+  });
+  proactiveStore.record({
+    threadKey: designKey,
+    chatId: -1002145980205,
+    topicId: 17,
+    chatTitle: "Product & Design",
+    telegramMessageId: 504,
+    senderId: demoUserIds.Noah,
+    senderName: "Noah",
+    messageExcerpt:
+      "Deploying on a Friday evening with zero coffee left, wish me luck",
+    action: "reply_social",
+    outcome: "shadow",
+    probabilities: {
+      react: 0.34,
+      reply_world: 0.09,
+      reply_memory: 0.03,
+      reply_social: 0.56,
+    },
+    latencyMs: 39,
+    modelVariant: "rumodernbert-base",
+    createdAt: now - 52 * MINUTE_MS,
+  });
+  proactiveStore.record({
+    threadKey: opsKey,
+    chatId: -1002145980112,
+    topicId: 88,
+    chatTitle: "Core Engineering",
+    telegramMessageId: 505,
+    senderId: demoUserIds.Maya,
+    senderName: "Maya",
+    messageExcerpt: "Sounds good, moving the ticket to Done.",
+    action: "silent",
+    outcome: "silent",
+    probabilities: {
+      react: 0.19,
+      reply_world: 0.04,
+      reply_memory: 0.07,
+      reply_social: 0.11,
+    },
+    latencyMs: 29,
+    modelVariant: "rumodernbert-base",
+    createdAt: now - 95 * MINUTE_MS,
+  });
 }
 
 export async function startDemoAdminServer(options?: {
@@ -1071,10 +1185,47 @@ export async function startDemoAdminServer(options?: {
   const karmaStore = new KarmaStore(store.getDatabase());
   const mcpStore = new McpServerStore(store.getDatabase());
   const reminderStore = new ReminderStore(store.getDatabase());
+  const proactiveStore = new ProactiveTriggerStore(store.getDatabase());
 
   if (!options?.empty) {
-    seedDemoData(store, settingsStore, karmaStore, mcpStore, reminderStore);
+    seedDemoData(
+      store,
+      settingsStore,
+      karmaStore,
+      mcpStore,
+      reminderStore,
+      proactiveStore,
+    );
   }
+
+  const proactiveTriggerClient: ProactiveTriggerClient | undefined =
+    options?.empty
+      ? undefined
+      : {
+          async predict() {
+            return {
+              action: "silent",
+              probabilities: {
+                react: 0.12,
+                reply_world: 0.08,
+                reply_memory: 0.05,
+                reply_social: 0.1,
+              },
+              skippedReason: null,
+              latencyMs: 38,
+              variant: "rumodernbert-base",
+            };
+          },
+          async checkHealth() {
+            return {
+              configured: true,
+              available: true,
+              variant: "rumodernbert-base",
+              latencyMs: 38,
+              error: null,
+            };
+          },
+        };
 
   const botInfo: AdminBotInfo = {
     id: 712_345_678,
@@ -1116,6 +1267,8 @@ export async function startDemoAdminServer(options?: {
     karmaStore,
     mcpStore,
     reminderStore,
+    proactiveStore,
+    proactiveTriggerClient,
     testMcpServer: async (serverId) => {
       const existing = mcpStore.getById(serverId);
       if (!existing) {
@@ -1173,6 +1326,7 @@ export async function startDemoAdminServer(options?: {
     karmaStore,
     mcpStore,
     reminderStore,
+    proactiveStore,
     async stop() {
       await server.stop();
       store.close();

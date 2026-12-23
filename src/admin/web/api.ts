@@ -1,5 +1,6 @@
 import type { RuntimeSettings } from "../settings-store.ts";
 import type {
+  AdminClearProactiveTriggersResponse,
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
@@ -11,6 +12,7 @@ import type {
   AdminMcpServerUpdateInput,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
+  AdminProactiveTriggersResponse,
   AdminReapplyGroupSettingsResponse,
   AdminRemindersResponse,
   AdminSettingsResponse,
@@ -254,5 +256,31 @@ export const adminApi = {
     return requestJson<{ cancelled: boolean }>(`./api/reminders/${id}`, {
       method: "DELETE",
     });
+  },
+
+  getProactiveTriggers(options?: {
+    limit?: number | undefined;
+    triggeredOnly?: boolean | undefined;
+  }): Promise<AdminProactiveTriggersResponse> {
+    const params = new URLSearchParams();
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    if (options?.triggeredOnly) {
+      params.set("triggeredOnly", "1");
+    }
+    const query = params.toString();
+    return requestJson<AdminProactiveTriggersResponse>(
+      `./api/proactive/triggers${query ? `?${query}` : ""}`,
+    );
+  },
+
+  clearProactiveTriggers(): Promise<AdminClearProactiveTriggersResponse> {
+    return requestJson<AdminClearProactiveTriggersResponse>(
+      "./api/proactive/triggers",
+      {
+        method: "DELETE",
+      },
+    );
   },
 };

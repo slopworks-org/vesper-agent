@@ -6,6 +6,7 @@ import {
   DEFAULT_MODEL,
 } from "../agent.ts";
 import { DEFAULT_TRANSCRIPTION_MODEL } from "../audio-transcriber.ts";
+import type { ProactiveMode } from "../proactive-trigger.ts";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_IMAGES_PER_REQUEST,
@@ -44,6 +45,11 @@ const DEFAULT_TOOLS_TIMEOUT_MS = 15_000;
 const DEFAULT_TOOLS_MAX_OUTPUT_CHARS = 8_000;
 const DEFAULT_TOOL_WEB_SEARCH_MAX_RESULTS = 5;
 const DEFAULT_TOOL_REMINDERS_MAX_PER_CHAT = 10;
+const DEFAULT_PROACTIVE_MODE: ProactiveMode = "off";
+const DEFAULT_PROACTIVE_REACT_THRESHOLD = 40;
+const DEFAULT_PROACTIVE_WORLD_THRESHOLD = 50;
+const DEFAULT_PROACTIVE_MEMORY_THRESHOLD = 40;
+const DEFAULT_PROACTIVE_SOCIAL_THRESHOLD = 35;
 const MAX_DOMAIN_LIST_ITEMS = 100;
 const MAX_DOMAIN_LENGTH = 253;
 const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -118,6 +124,18 @@ export interface RuntimeSettings {
   toolUrlFetchBlockedDomains: string[];
   toolRemindersEnabled: boolean;
   toolRemindersMaxPerChat: number;
+
+  // Proactive Mode
+  proactiveMode: ProactiveMode;
+  proactiveReactEnabled: boolean;
+  proactiveReactThreshold: number;
+  proactiveWorldEnabled: boolean;
+  proactiveWorldThreshold: number;
+  proactiveMemoryEnabled: boolean;
+  proactiveMemoryThreshold: number;
+  proactiveSocialEnabled: boolean;
+  proactiveSocialThreshold: number;
+  proactiveLogSilent: boolean;
 }
 
 export type RuntimeSettingKey = keyof RuntimeSettings;
@@ -172,6 +190,8 @@ const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
   "priority",
   "ultrafast",
 ]);
+
+const VALID_PROACTIVE_MODES = new Set<ProactiveMode>(["off", "shadow"]);
 
 const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "model",
@@ -230,6 +250,16 @@ const SETTING_KEYS: readonly RuntimeSettingKey[] = [
   "toolUrlFetchBlockedDomains",
   "toolRemindersEnabled",
   "toolRemindersMaxPerChat",
+  "proactiveMode",
+  "proactiveReactEnabled",
+  "proactiveReactThreshold",
+  "proactiveWorldEnabled",
+  "proactiveWorldThreshold",
+  "proactiveMemoryEnabled",
+  "proactiveMemoryThreshold",
+  "proactiveSocialEnabled",
+  "proactiveSocialThreshold",
+  "proactiveLogSilent",
 ];
 
 type ToolBooleanSettingKey =
@@ -273,6 +303,45 @@ const TOOL_INTEGER_SPECS: Record<
     min: 1,
     max: 100,
     label: "Max reminders per chat",
+  },
+};
+
+type ProactiveBooleanSettingKey =
+  | "proactiveReactEnabled"
+  | "proactiveWorldEnabled"
+  | "proactiveMemoryEnabled"
+  | "proactiveSocialEnabled"
+  | "proactiveLogSilent";
+
+type ProactiveIntegerSettingKey =
+  | "proactiveReactThreshold"
+  | "proactiveWorldThreshold"
+  | "proactiveMemoryThreshold"
+  | "proactiveSocialThreshold";
+
+const PROACTIVE_INTEGER_SPECS: Record<
+  ProactiveIntegerSettingKey,
+  { min: number; max: number; label: string }
+> = {
+  proactiveReactThreshold: {
+    min: 5,
+    max: 99,
+    label: "Proactive react threshold",
+  },
+  proactiveWorldThreshold: {
+    min: 5,
+    max: 99,
+    label: "Proactive world reply threshold",
+  },
+  proactiveMemoryThreshold: {
+    min: 5,
+    max: 99,
+    label: "Proactive memory reply threshold",
+  },
+  proactiveSocialThreshold: {
+    min: 5,
+    max: 99,
+    label: "Proactive social reply threshold",
   },
 };
 
@@ -433,6 +502,16 @@ function buildDefaults(input: RuntimeSettingsDefaultsInput): RuntimeSettings {
     toolUrlFetchBlockedDomains: [],
     toolRemindersEnabled: true,
     toolRemindersMaxPerChat: DEFAULT_TOOL_REMINDERS_MAX_PER_CHAT,
+    proactiveMode: DEFAULT_PROACTIVE_MODE,
+    proactiveReactEnabled: true,
+    proactiveReactThreshold: DEFAULT_PROACTIVE_REACT_THRESHOLD,
+    proactiveWorldEnabled: true,
+    proactiveWorldThreshold: DEFAULT_PROACTIVE_WORLD_THRESHOLD,
+    proactiveMemoryEnabled: true,
+    proactiveMemoryThreshold: DEFAULT_PROACTIVE_MEMORY_THRESHOLD,
+    proactiveSocialEnabled: true,
+    proactiveSocialThreshold: DEFAULT_PROACTIVE_SOCIAL_THRESHOLD,
+    proactiveLogSilent: false,
   };
 }
 
@@ -1140,6 +1219,53 @@ function validateRuntimeSettingsPatch(
           fieldErrors.toolUrlFetchBlockedDomains = result.error;
         } else if (result.values) {
           next.toolUrlFetchBlockedDomains = result.values;
+        }
+        break;
+      }
+
+      case "proactiveMode": {
+        if (
+          typeof rawValue !== "string" ||
+          !VALID_PROACTIVE_MODES.has(rawValue as ProactiveMode)
+        ) {
+          fieldErrors.proactiveMode =
+            "Proactive mode must be one of: off, shadow.";
+        } else {
+          next.proactiveMode = rawValue as ProactiveMode;
+        }
+        break;
+      }
+
+      case "proactiveReactEnabled":
+      case "proactiveWorldEnabled":
+      case "proactiveMemoryEnabled":
+      case "proactiveSocialEnabled":
+      case "proactiveLogSilent": {
+        const typedKey = key as ProactiveBooleanSettingKey;
+        if (typeof rawValue !== "boolean") {
+          fieldErrors[typedKey] = "Must be true or false.";
+        } else {
+          next[typedKey] = rawValue;
+        }
+        break;
+      }
+
+      case "proactiveReactThreshold":
+      case "proactiveWorldThreshold":
+      case "proactiveMemoryThreshold":
+      case "proactiveSocialThreshold": {
+        const typedKey = key as ProactiveIntegerSettingKey;
+        const spec = PROACTIVE_INTEGER_SPECS[typedKey];
+        const error = validateIntegerRange(
+          rawValue,
+          spec.min,
+          spec.max,
+          spec.label,
+        );
+        if (error) {
+          fieldErrors[typedKey] = error;
+        } else {
+          next[typedKey] = rawValue as number;
         }
         break;
       }

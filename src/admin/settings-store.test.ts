@@ -990,6 +990,111 @@ describe("RuntimeSettingsStore", () => {
     expect(reset.settings.passiveAudioLookbackCount).toBe(2);
     db.close();
   });
+
+  test("provides proactive mode defaults, validates bounds, persists overrides, and resets cleanly", () => {
+    const db = new Database(":memory:");
+    const store = new RuntimeSettingsStore(db);
+
+    expect(DEFAULT_RUNTIME_SETTINGS).toMatchObject({
+      proactiveMode: "off",
+      proactiveReactEnabled: true,
+      proactiveReactThreshold: 40,
+      proactiveWorldEnabled: true,
+      proactiveWorldThreshold: 50,
+      proactiveMemoryEnabled: true,
+      proactiveMemoryThreshold: 40,
+      proactiveSocialEnabled: true,
+      proactiveSocialThreshold: 35,
+      proactiveLogSilent: false,
+    });
+    expect(store.getSnapshot().overriddenKeys).toEqual([]);
+
+    const invalidCases: Array<{
+      patch: Record<string, unknown>;
+      errorKey: string;
+    }> = [
+      { patch: { proactiveMode: "active" }, errorKey: "proactiveMode" },
+      { patch: { proactiveMode: true }, errorKey: "proactiveMode" },
+      {
+        patch: { proactiveReactEnabled: "yes" },
+        errorKey: "proactiveReactEnabled",
+      },
+      {
+        patch: { proactiveWorldEnabled: 1 },
+        errorKey: "proactiveWorldEnabled",
+      },
+      {
+        patch: { proactiveMemoryEnabled: null },
+        errorKey: "proactiveMemoryEnabled",
+      },
+      {
+        patch: { proactiveSocialEnabled: "false" },
+        errorKey: "proactiveSocialEnabled",
+      },
+      {
+        patch: { proactiveLogSilent: "true" },
+        errorKey: "proactiveLogSilent",
+      },
+      {
+        patch: { proactiveReactThreshold: 4 },
+        errorKey: "proactiveReactThreshold",
+      },
+      {
+        patch: { proactiveReactThreshold: 100 },
+        errorKey: "proactiveReactThreshold",
+      },
+      {
+        patch: { proactiveWorldThreshold: 50.5 },
+        errorKey: "proactiveWorldThreshold",
+      },
+      {
+        patch: { proactiveMemoryThreshold: 0 },
+        errorKey: "proactiveMemoryThreshold",
+      },
+      {
+        patch: { proactiveSocialThreshold: "35" },
+        errorKey: "proactiveSocialThreshold",
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const result = store.validatePatch(tc.patch);
+      expect(result.fieldErrors[tc.errorKey]).toBeDefined();
+    }
+
+    const updated = store.update({
+      proactiveMode: "shadow",
+      proactiveReactEnabled: false,
+      proactiveReactThreshold: 5,
+      proactiveWorldEnabled: false,
+      proactiveWorldThreshold: 99,
+      proactiveMemoryEnabled: false,
+      proactiveMemoryThreshold: 55,
+      proactiveSocialEnabled: false,
+      proactiveSocialThreshold: 60,
+      proactiveLogSilent: true,
+    });
+    expect(updated.overriddenKeys).toHaveLength(10);
+
+    const reloaded = new RuntimeSettingsStore(db);
+    expect(reloaded.get()).toEqual(updated.settings);
+    expect(reloaded.getSnapshot().overriddenKeys).toEqual(
+      updated.overriddenKeys,
+    );
+
+    const partial = reloaded.reset([
+      "proactiveMode",
+      "proactiveSocialThreshold",
+    ]);
+    expect(partial.settings.proactiveMode).toBe("off");
+    expect(partial.settings.proactiveSocialThreshold).toBe(35);
+    expect(partial.overriddenKeys).not.toContain("proactiveMode");
+    expect(partial.overriddenKeys).toContain("proactiveLogSilent");
+
+    const full = reloaded.reset();
+    expect(full.overriddenKeys).toEqual([]);
+    db.close();
+  });
 });
 
 describe("admin web state helpers", () => {

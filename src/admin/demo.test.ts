@@ -15,6 +15,8 @@ import type {
   AdminMcpServersResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
+  AdminProactiveSummary,
+  AdminProactiveTriggersResponse,
   AdminRemindersResponse,
   AdminToolsSummary,
 } from "./types.ts";
@@ -64,6 +66,7 @@ describe("startDemoAdminServer", () => {
       settings: {
         allowedChatIds: number[];
         allowedUserIds: number[];
+        proactiveMode: string;
       };
       overriddenKeys: string[];
       karmaSummary: {
@@ -73,6 +76,7 @@ describe("startDemoAdminServer", () => {
         blockedCount: number;
       };
       toolsSummary?: AdminToolsSummary;
+      proactiveSummary?: AdminProactiveSummary;
     };
     expect(state.threads.length).toBe(4);
     expect(
@@ -253,6 +257,44 @@ describe("startDemoAdminServer", () => {
     expect(remindersRes.status).toBe(200);
     const remindersBody = (await remindersRes.json()) as AdminRemindersResponse;
     expect(remindersBody.reminders).toHaveLength(2);
+
+    // Seeded proactive mode, health, and trigger log across all 5 actions
+    expect(state.settings.proactiveMode).toBe("shadow");
+    expect(state.proactiveSummary).toMatchObject({
+      configured: true,
+      totalEvaluated: 5,
+      triggeredCount: 4,
+      errorCount: 0,
+      byAction: {
+        react: 1,
+        reply_world: 1,
+        reply_memory: 1,
+        reply_social: 1,
+      },
+    });
+
+    const proactiveRes = await fetch(`${baseUrl}/api/proactive/triggers`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(proactiveRes.status).toBe(200);
+    const proactiveBody =
+      (await proactiveRes.json()) as AdminProactiveTriggersResponse;
+    expect(proactiveBody.configured).toBe(true);
+    expect(proactiveBody.health).toEqual({
+      configured: true,
+      available: true,
+      variant: "rumodernbert-base",
+      latencyMs: 38,
+      error: null,
+    });
+    expect(proactiveBody.triggers).toHaveLength(5);
+    expect(proactiveBody.triggers.map((t) => t.action)).toEqual([
+      "reply_world",
+      "reply_memory",
+      "react",
+      "reply_social",
+      "silent",
+    ]);
   });
 
   test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {
@@ -276,6 +318,7 @@ describe("startDemoAdminServer", () => {
       settings: {
         allowedChatIds: number[];
         allowedUserIds: number[];
+        proactiveMode: string;
       };
       overriddenKeys: string[];
       karmaSummary: {
@@ -285,6 +328,7 @@ describe("startDemoAdminServer", () => {
         blockedCount: number;
       };
       toolsSummary?: AdminToolsSummary;
+      proactiveSummary?: AdminProactiveSummary;
     };
     expect(state.threads).toEqual([]);
     expect(state.knownUsers).toEqual([]);
@@ -323,5 +367,36 @@ describe("startDemoAdminServer", () => {
     });
     expect(emptyRemRes.status).toBe(200);
     expect(await emptyRemRes.json()).toEqual({ reminders: [] });
+
+    expect(state.settings.proactiveMode).toBe("off");
+    expect(state.proactiveSummary).toEqual({
+      configured: false,
+      totalEvaluated: 0,
+      triggeredCount: 0,
+      errorCount: 0,
+      lastEvaluatedAt: null,
+      byAction: {
+        react: 0,
+        reply_world: 0,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    });
+
+    const emptyProactiveRes = await fetch(`${baseUrl}/api/proactive/triggers`, {
+      headers: { Authorization: `tma ${demoInitData}` },
+    });
+    expect(emptyProactiveRes.status).toBe(200);
+    const emptyProactiveBody =
+      (await emptyProactiveRes.json()) as AdminProactiveTriggersResponse;
+    expect(emptyProactiveBody.configured).toBe(false);
+    expect(emptyProactiveBody.health).toEqual({
+      configured: false,
+      available: false,
+      variant: null,
+      latencyMs: null,
+      error: null,
+    });
+    expect(emptyProactiveBody.triggers).toEqual([]);
   });
 });

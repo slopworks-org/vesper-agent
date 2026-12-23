@@ -14,6 +14,7 @@ import {
 } from "./access-control.ts";
 import {
   DEFAULT_PASSIVE_AUDIO_LOOKBACK_COUNT,
+  DEFAULT_RUNTIME_SETTINGS,
   type RuntimeSettings,
   RuntimeSettingsStore,
 } from "./admin/settings-store.ts";
@@ -34,6 +35,16 @@ import {
 } from "./karma-store.ts";
 import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
+import type { ProactiveTriggerStore } from "./proactive-store.ts";
+import {
+  getProactivePreFilterSkipReason,
+  type ProactiveActiveAction,
+  type ProactiveThresholds,
+  type ProactiveTriggerClient,
+  ProactiveWindowBuffer,
+  type ProactiveWindowMessage,
+  selectProactiveAction,
+} from "./proactive-trigger.ts";
 import {
   type PromptPrefixGuard,
   PromptPrefixMutationError,
@@ -149,7 +160,12 @@ export interface CreateBotOptions {
   karmaEvaluator?: KarmaEvaluator | undefined;
   karmaNowMs?: (() => number) | undefined;
   replyMetrics?: ReplyMetricsSink | undefined;
+  proactiveTriggerClient?: ProactiveTriggerClient | undefined;
+  proactiveStore?: ProactiveTriggerStore | undefined;
+  maxConcurrentProactiveEvals?: number | undefined;
 }
+
+const DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS = 4;
 
 export type VesperBot = Bot & {
   deliverReminder(reminder: StoredReminder): Promise<void>;
@@ -525,6 +541,9 @@ interface BotRuntime {
   trackTask: (promise: Promise<void>) => Promise<void>;
   backgroundCompaction: BackgroundCompactionCoordinator;
   mediaGroupBuffer: MediaGroupBuffer<BufferedMediaGroupItem>;
+  proactiveWindowBuffer: ProactiveWindowBuffer;
+  inFlightProactiveEvaluations: number;
+  maxConcurrentProactiveEvals: number;
   threadCoordinator: ThreadSteeringCoordinator<ThreadQueueItem>;
   shouldDetachUpdates: () => boolean;
 }
@@ -1170,10 +1189,15 @@ async function sendReminderPlainChunks(
 async function deliverReminderToThread(
   runtime: Pick<
     BotRuntime,
-    "store" | "options" | "withThreadLock" | "trackTask"
+    | "store"
+    | "options"
+    | "withThreadLock"
+    | "trackTask"
+    | "proactiveWindowBuffer"
   >,
   api: Bot["api"],
   reminder: StoredReminder,
+  botId?: number | undefined,
 ): Promise<void> {
   await runtime.trackTask(
     runtime.withThreadLock(reminder.threadKey, async () => {
@@ -1266,7 +1290,7 @@ async function deliverReminderToThread(
         }
       }
 
-      runtime.store.appendEvent({
+      const reminderEvent = runtime.store.appendEvent({
         threadKey: reminder.threadKey,
         kind: "assistant",
         role: "assistant",
@@ -1277,6 +1301,30 @@ async function deliverReminderToThread(
             : undefined,
         replyToMessageId: reminder.replyToMessageId ?? undefined,
       });
+      if (reminderEvent.inserted) {
+        runtime.proactiveWindowBuffer.push(
+          reminder.threadKey,
+          {
+            msgId:
+              typeof firstSentMessage?.message_id === "number"
+                ? firstSentMessage.message_id
+                : -(reminderEvent.seq ?? Date.now()),
+            ts:
+              typeof firstSentMessage?.date === "number"
+                ? firstSentMessage.date
+                : Math.floor(Date.now() / 1000),
+            senderId: botId !== undefined ? String(botId) : "bot",
+            text: formatted,
+            isBot: true,
+            replyToId: reminder.replyToMessageId ?? null,
+            replyToText: null,
+            media: null,
+            stickerEmoji: null,
+            forwarded: false,
+          },
+          runtime.store.getThreadEpoch(reminder.threadKey),
+        );
+      }
     }),
   );
 }
@@ -2095,8 +2143,354 @@ function classifyThreadQueueItem(
   return { kind: "trigger", senderId };
 }
 
+function detectProactiveMediaKind(message: Message): string | null {
+  if (message.photo && message.photo.length > 0) {
+    return "photo";
+  }
+  if ("live_photo" in message && message.live_photo) {
+    return "photo";
+  }
+  if (message.sticker) {
+    return "sticker";
+  }
+  if (message.voice) {
+    return "voice_message";
+  }
+  if (message.animation) {
+    return "animation";
+  }
+  if (message.video_note) {
+    return "video_message";
+  }
+  if (message.video) {
+    return "video_file";
+  }
+  if (message.audio) {
+    return "audio_file";
+  }
+  if (message.document) {
+    return "file";
+  }
+  if (message.poll) {
+    return "poll";
+  }
+  if (message.location) {
+    return "location";
+  }
+  return null;
+}
+
+function toProactiveWindowMessage(
+  message: Message,
+  text: string,
+  senderName: string,
+): ProactiveWindowMessage {
+  const verifiedUserId = resolveVerifiedSenderUserId(message);
+  const senderId =
+    verifiedUserId !== undefined
+      ? String(verifiedUserId)
+      : message.sender_chat?.id !== undefined
+        ? String(message.sender_chat.id)
+        : senderName;
+  const replyTo = getValidReplyTarget(message);
+  const replyToTextRaw = replyTo ? getMessageText(replyTo).trim() : "";
+  return {
+    msgId: message.message_id,
+    ts: message.date,
+    senderId,
+    text,
+    isBot: message.sender_chat === undefined && Boolean(message.from?.is_bot),
+    replyToId: replyTo?.message_id ?? null,
+    replyToText: replyToTextRaw.length > 0 ? replyToTextRaw : null,
+    media: detectProactiveMediaKind(message),
+    stickerEmoji: message.sticker?.emoji ?? null,
+    forwarded: message.forward_origin !== undefined,
+  };
+}
+
+async function runProactiveShadowEvaluation(
+  runtime: Pick<BotRuntime, "options" | "botToken">,
+  params: {
+    threadKey: string;
+    chatId: number;
+    topicId: number | null;
+    chatTitle: string | undefined;
+    senderId: number | undefined;
+    senderName: string;
+    targetMessage: ProactiveWindowMessage;
+    windowSnapshot: ProactiveWindowMessage[];
+    settings: RuntimeSettings;
+  },
+): Promise<void> {
+  const client = runtime.options.proactiveTriggerClient;
+  const proactiveStore = runtime.options.proactiveStore;
+  if (!client || !proactiveStore) {
+    return;
+  }
+
+  const thresholds: ProactiveThresholds = {
+    react: params.settings.proactiveReactThreshold / 100,
+    reply_world: params.settings.proactiveWorldThreshold / 100,
+    reply_memory: params.settings.proactiveMemoryThreshold / 100,
+    reply_social: params.settings.proactiveSocialThreshold / 100,
+  };
+  const enabledFlags: Record<ProactiveActiveAction, boolean> = {
+    react: params.settings.proactiveReactEnabled,
+    reply_world: params.settings.proactiveWorldEnabled,
+    reply_memory: params.settings.proactiveMemoryEnabled,
+    reply_social: params.settings.proactiveSocialEnabled,
+  };
+
+  try {
+    const result = await client.predict(params.windowSnapshot, thresholds);
+    const effectiveAction = result.skippedReason
+      ? "silent"
+      : selectProactiveAction(result.probabilities, thresholds, enabledFlags);
+    const outcome = result.skippedReason
+      ? "skipped"
+      : effectiveAction === "silent"
+        ? "silent"
+        : "shadow";
+
+    if (outcome === "shadow" || params.settings.proactiveLogSilent) {
+      proactiveStore.record({
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        chatTitle: params.chatTitle ?? null,
+        telegramMessageId: params.targetMessage.msgId,
+        senderId: params.senderId ?? null,
+        senderName: params.senderName,
+        messageExcerpt: params.targetMessage.text,
+        action: effectiveAction,
+        outcome,
+        reason: result.skippedReason,
+        probabilities: result.probabilities,
+        latencyMs: Math.round(result.latencyMs),
+        modelVariant: result.variant,
+      });
+    }
+
+    if (outcome === "shadow") {
+      runtime.options.logger?.info("proactive_shadow_evaluated", {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        messageId: params.targetMessage.msgId,
+        action: effectiveAction,
+        outcome,
+        latencyMs: Math.round(result.latencyMs),
+        variant: result.variant,
+        probabilities: result.probabilities,
+      });
+    } else {
+      runtime.options.logger?.debug("proactive_shadow_evaluated", {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        messageId: params.targetMessage.msgId,
+        action: effectiveAction,
+        outcome,
+        reason: result.skippedReason,
+        latencyMs: Math.round(result.latencyMs),
+        variant: result.variant,
+      });
+    }
+  } catch (error) {
+    const safeReason = sanitizeReplyErrorMessage(error, [
+      runtime.botToken,
+    ]).slice(0, 200);
+    if (runtime.options.logger) {
+      runtime.options.logger.warn("proactive_shadow_failed", {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        messageId: params.targetMessage.msgId,
+        ...serializeError(error),
+      });
+    } else {
+      console.warn("Proactive shadow evaluation failed:", error);
+    }
+
+    try {
+      proactiveStore.record({
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        chatTitle: params.chatTitle ?? null,
+        telegramMessageId: params.targetMessage.msgId,
+        senderId: params.senderId ?? null,
+        senderName: params.senderName,
+        messageExcerpt: params.targetMessage.text,
+        action: "silent",
+        outcome: "error",
+        reason: safeReason,
+        probabilities: {
+          react: 0,
+          reply_world: 0,
+          reply_memory: 0,
+          reply_social: 0,
+        },
+        latencyMs: null,
+        modelVariant: null,
+      });
+    } catch {
+      // Never let error-log persistence failures escape background task handling.
+    }
+  }
+}
+
+function scheduleProactiveShadowEvaluation(
+  runtime: Pick<
+    BotRuntime,
+    | "options"
+    | "botToken"
+    | "store"
+    | "trackTask"
+    | "proactiveWindowBuffer"
+    | "inFlightProactiveEvaluations"
+    | "maxConcurrentProactiveEvals"
+  >,
+  threadKey: string,
+  item: ThreadQueueItem,
+): void {
+  if (item.kind !== "message" && item.kind !== "media_group") {
+    return;
+  }
+
+  if (
+    !runtime.options.proactiveTriggerClient ||
+    !runtime.options.proactiveStore
+  ) {
+    return;
+  }
+
+  const settings =
+    runtime.options.settingsStore?.get() ?? DEFAULT_RUNTIME_SETTINGS;
+  if (settings.proactiveMode !== "shadow") {
+    return;
+  }
+
+  if (!areRepliesEnabled(runtime.options)) {
+    return;
+  }
+
+  let repMessage: Message;
+  let repText: string;
+  let repSenderName: string;
+  let repChatTitle: string | undefined;
+
+  if (item.kind === "message") {
+    if (item.triggered) {
+      return;
+    }
+    if (
+      !isChatIngestAllowed(runtime.options, item.message) ||
+      !isMessageReplyAllowed(runtime.options, item.message)
+    ) {
+      return;
+    }
+    repMessage = item.message;
+    repText = item.text;
+    repSenderName = item.senderName;
+    repChatTitle = item.chatTitle;
+  } else {
+    const allowedItems = item.items.filter((entry) =>
+      isChatIngestAllowed(runtime.options, entry.message),
+    );
+    if (allowedItems.length === 0) {
+      return;
+    }
+    if (allowedItems.some((entry) => entry.triggered)) {
+      return;
+    }
+    const rep =
+      allowedItems.find((entry) => entry.text.trim().length > 0) ??
+      allowedItems[0]!;
+    if (!isMessageReplyAllowed(runtime.options, rep.message)) {
+      return;
+    }
+    repMessage = rep.message;
+    repText = allowedItems
+      .map((entry) => entry.text.trim())
+      .filter(Boolean)
+      .join("\n");
+    repSenderName = rep.senderName;
+    repChatTitle = getChatTitle(rep.message.chat);
+  }
+
+  const senderId = resolveVerifiedSenderUserId(repMessage);
+  const karmaGate = evaluateKarmaGate(runtime, {
+    threadKey,
+    senderId,
+    senderName: repSenderName,
+    silent: true,
+  });
+  if (!karmaGate.allowed) {
+    return;
+  }
+
+  const targetMessage = toProactiveWindowMessage(
+    repMessage,
+    repText,
+    repSenderName,
+  );
+  if (getProactivePreFilterSkipReason(targetMessage) !== null) {
+    return;
+  }
+
+  const windowSnapshot = runtime.proactiveWindowBuffer.getWindow(
+    threadKey,
+    runtime.store.getThreadEpoch(threadKey),
+  );
+  if (windowSnapshot.length === 0) {
+    return;
+  }
+
+  const { chatId, topicId } = parseThreadKey(threadKey);
+  if (
+    runtime.inFlightProactiveEvaluations >= runtime.maxConcurrentProactiveEvals
+  ) {
+    runtime.options.logger?.debug("proactive_shadow_dropped_busy", {
+      threadKey,
+      chatId,
+      topicId,
+      messageId: targetMessage.msgId,
+      inFlight: runtime.inFlightProactiveEvaluations,
+      maxConcurrent: runtime.maxConcurrentProactiveEvals,
+    });
+    return;
+  }
+
+  runtime.inFlightProactiveEvaluations += 1;
+  void runtime.trackTask(
+    (async () => {
+      try {
+        await runProactiveShadowEvaluation(runtime, {
+          threadKey,
+          chatId,
+          topicId,
+          chatTitle: repChatTitle,
+          senderId,
+          senderName: repSenderName,
+          targetMessage,
+          windowSnapshot,
+          settings,
+        });
+      } finally {
+        runtime.inFlightProactiveEvaluations = Math.max(
+          0,
+          runtime.inFlightProactiveEvaluations - 1,
+        );
+      }
+    })(),
+  );
+}
+
 function ingestThreadQueueItem(
-  runtime: Pick<BotRuntime, "store" | "voiceTranscriptCache" | "options">,
+  runtime: Pick<
+    BotRuntime,
+    "store" | "voiceTranscriptCache" | "options" | "proactiveWindowBuffer"
+  >,
   threadKey: string,
   item: ThreadQueueItem,
   options: { asTrigger: boolean; triggerGroup?: string | undefined },
@@ -2182,6 +2576,15 @@ function ingestThreadQueueItem(
       supersedePriorMessageVoices,
     });
 
+    if (inserted && seq !== null) {
+      runtime.proactiveWindowBuffer.updateMessageText(
+        threadKey,
+        message.message_id,
+        text,
+        runtime.store.getThreadEpoch(threadKey),
+      );
+    }
+
     return { insertedSeqs: inserted && seq !== null ? [seq] : [] };
   }
 
@@ -2241,6 +2644,13 @@ function ingestThreadQueueItem(
       createdAt: message.date * 1000,
       attachments: [...primaryAttachments, ...ref.attachments],
     });
+    if (inserted && seq !== null) {
+      runtime.proactiveWindowBuffer.push(
+        threadKey,
+        toProactiveWindowMessage(message, text, senderName),
+        runtime.store.getThreadEpoch(threadKey),
+      );
+    }
     return { insertedSeqs: inserted && seq !== null ? [seq] : [] };
   }
 
@@ -2341,6 +2751,12 @@ function ingestThreadQueueItem(
     if (!inserted || seq === null) {
       return { insertedSeqs: [] };
     }
+
+    runtime.proactiveWindowBuffer.push(
+      threadKey,
+      toProactiveWindowMessage(message, text, senderName),
+      runtime.store.getThreadEpoch(threadKey),
+    );
 
     if (!effectiveTrigger) {
       return { insertedSeqs: [seq] };
@@ -2492,6 +2908,21 @@ function ingestThreadQueueItem(
         };
       }
     }
+  }
+
+  if (insertedSeqs.length > 0) {
+    const joinedText = allowedItems
+      .map((entry) => entry.text.trim())
+      .filter(Boolean)
+      .join("\n");
+    const rep =
+      allowedItems.find((entry) => entry.text.trim().length > 0) ??
+      allowedItems[0]!;
+    runtime.proactiveWindowBuffer.push(
+      threadKey,
+      toProactiveWindowMessage(rep.message, joinedText, rep.senderName),
+      runtime.store.getThreadEpoch(threadKey),
+    );
   }
 
   if (!triggerTarget || !albumTriggersReply) {
@@ -2657,6 +3088,7 @@ async function runThreadTurn(
     | "options"
     | "trackTask"
     | "backgroundCompaction"
+    | "proactiveWindowBuffer"
   >,
   threadKey: string,
   initialBatch: readonly BatchEntry<ThreadQueueItem>[],
@@ -3403,6 +3835,30 @@ async function runThreadTurn(
       replyToMessageId: replyTargetMessageId,
     });
     assistantPersisted = true;
+    if (assistantEvent.inserted) {
+      runtime.proactiveWindowBuffer.push(
+        threadKey,
+        {
+          msgId:
+            typeof firstSentMessage?.message_id === "number"
+              ? firstSentMessage.message_id
+              : -(assistantEvent.seq ?? Date.now()),
+          ts:
+            typeof firstSentMessage?.date === "number"
+              ? firstSentMessage.date
+              : Math.floor(Date.now() / 1000),
+          senderId: String(latestCtx.me.id),
+          text: answer,
+          isBot: true,
+          replyToId: replyTargetMessageId ?? null,
+          replyToText: null,
+          media: null,
+          stickerEmoji: null,
+          forwarded: false,
+        },
+        runtime.store.getThreadEpoch(threadKey),
+      );
+    }
 
     if (
       runtime.options.karmaStore &&
@@ -3762,6 +4218,7 @@ export function createBot(
   });
   const imagePrefixCache =
     options.imagePrefixCache ?? new ImagePromptPrefixCache();
+  const proactiveWindowBuffer = new ProactiveWindowBuffer();
 
   const threadCoordinator = new ThreadSteeringCoordinator<ThreadQueueItem>({
     withThreadLock,
@@ -3769,7 +4226,12 @@ export function createBot(
     classify: (threadKey, item) =>
       classifyThreadQueueItem(runtime, threadKey, item),
     onPassive: (threadKey, item) => {
-      ingestThreadQueueItem(runtime, threadKey, item, { asTrigger: false });
+      const result = ingestThreadQueueItem(runtime, threadKey, item, {
+        asTrigger: false,
+      });
+      if (result.insertedSeqs.length > 0) {
+        scheduleProactiveShadowEvaluation(runtime, threadKey, item);
+      }
     },
     onTurn: (threadKey, initialBatch, handle) =>
       runThreadTurn(runtime, threadKey, initialBatch, handle),
@@ -3832,6 +4294,15 @@ export function createBot(
     trackTask,
     backgroundCompaction,
     mediaGroupBuffer,
+    proactiveWindowBuffer,
+    inFlightProactiveEvaluations: 0,
+    maxConcurrentProactiveEvals: Math.max(
+      1,
+      Math.trunc(
+        options.maxConcurrentProactiveEvals ??
+          DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS,
+      ),
+    ),
     threadCoordinator,
     shouldDetachUpdates,
   };
@@ -3927,7 +4398,12 @@ export function createBot(
 
   const vesperBot = bot as VesperBot;
   vesperBot.deliverReminder = (reminder: StoredReminder): Promise<void> =>
-    deliverReminderToThread(runtime, bot.api, reminder);
+    deliverReminderToThread(
+      runtime,
+      bot.api,
+      reminder,
+      bot.isInited() ? bot.botInfo.id : undefined,
+    );
 
   return vesperBot;
 }

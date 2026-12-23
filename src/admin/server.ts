@@ -17,6 +17,11 @@ import {
   type UpdateMcpServerInput,
 } from "../mcp-store.ts";
 import { ReminderStore, type StoredReminder } from "../reminder-store.ts";
+import type { ProactiveTriggerStore } from "../proactive-store.ts";
+import type {
+  ProactiveHealthStatus,
+  ProactiveTriggerClient,
+} from "../proactive-trigger.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { discoverMcpTools, isMcpToolAllowed } from "../tools/mcp-client.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
@@ -42,6 +47,7 @@ import {
 } from "./settings-store.ts";
 import type {
   AdminBotInfo,
+  AdminClearProactiveTriggersResponse,
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
   AdminErrorResponse,
@@ -52,6 +58,8 @@ import type {
   AdminMcpServersResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
+  AdminProactiveSummary,
+  AdminProactiveTriggersResponse,
   AdminReapplyGroupSettingsResponse,
   AdminReminder,
   AdminRemindersResponse,
@@ -99,6 +107,8 @@ export interface AdminServerOptions {
   karmaStore?: KarmaStore | undefined;
   mcpStore?: McpServerStore | undefined;
   reminderStore?: ReminderStore | undefined;
+  proactiveStore?: ProactiveTriggerStore | undefined;
+  proactiveTriggerClient?: ProactiveTriggerClient | undefined;
   testMcpServer?:
     ((serverId: string) => Promise<StoredMcpServer | null>) | undefined;
   decisionModelCatalog?: OpenRouterModelCatalog | undefined;
@@ -573,6 +583,25 @@ export async function createAdminServer(
     };
   };
 
+  const buildProactiveSummary = (): AdminProactiveSummary => {
+    const base = options.proactiveStore?.getSummary() ?? {
+      totalEvaluated: 0,
+      triggeredCount: 0,
+      errorCount: 0,
+      lastEvaluatedAt: null,
+      byAction: {
+        react: 0,
+        reply_world: 0,
+        reply_memory: 0,
+        reply_social: 0,
+      },
+    };
+    return {
+      configured: options.proactiveTriggerClient !== undefined,
+      ...base,
+    };
+  };
+
   const handleApiRequest = async (
     request: Request,
     pathname: string,
@@ -621,6 +650,7 @@ export async function createAdminServer(
           options.nowMs?.(),
         ),
         toolsSummary: buildToolsSummary(snapshot.settings),
+        proactiveSummary: buildProactiveSummary(),
       };
       return jsonResponse(payload);
     }
@@ -1285,6 +1315,56 @@ export async function createAdminServer(
         return errorResponse(404, "Pending reminder not found.");
       }
       return jsonResponse({ cancelled: true });
+    }
+
+    if (pathname === "/api/proactive/triggers") {
+      if (method === "GET") {
+        const rawLimit = searchParams.get("limit")?.trim();
+        const parsedLimit =
+          rawLimit !== undefined && rawLimit.length > 0
+            ? Number(rawLimit)
+            : undefined;
+        const rawTriggeredOnly = searchParams
+          .get("triggeredOnly")
+          ?.trim()
+          .toLowerCase();
+        const triggeredOnly =
+          rawTriggeredOnly === "1" || rawTriggeredOnly === "true";
+        const threadKey = searchParams.get("threadKey")?.trim() || undefined;
+
+        const configured = options.proactiveTriggerClient !== undefined;
+        const health: ProactiveHealthStatus = options.proactiveTriggerClient
+          ? await options.proactiveTriggerClient.checkHealth()
+          : {
+              configured: false,
+              available: false,
+              variant: null,
+              latencyMs: null,
+              error: null,
+            };
+        const triggers =
+          options.proactiveStore?.listRecent({
+            limit: parsedLimit,
+            triggeredOnly,
+            threadKey,
+          }) ?? [];
+        const payload: AdminProactiveTriggersResponse = {
+          configured,
+          health,
+          summary: buildProactiveSummary(),
+          triggers,
+        };
+        return jsonResponse(payload);
+      }
+
+      if (method === "DELETE") {
+        const cleared = options.proactiveStore?.clear() ?? 0;
+        const payload: AdminClearProactiveTriggersResponse = {
+          cleared,
+          summary: buildProactiveSummary(),
+        };
+        return jsonResponse(payload);
+      }
     }
 
     return errorResponse(404, "Endpoint not found.");

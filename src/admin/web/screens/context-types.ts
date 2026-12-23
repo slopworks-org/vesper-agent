@@ -4,7 +4,7 @@ import type {
   AdminMcpServerCreateInput,
   AdminMcpServerUpdateInput,
 } from "../../types.ts";
-import type { AppData, Route } from "../state.ts";
+import type { AppData, ProactiveTriggerFilter, Route } from "../state.ts";
 
 export type McpServerMutationResult =
   | { ok: true; server: AdminMcpServer }
@@ -68,4 +68,9 @@ export interface ScreenContext {
   testMcpServer: (id: string) => Promise<AdminMcpServer | null>;
   loadReminders: (force?: boolean) => Promise<void>;
   cancelReminder: (id: number) => Promise<boolean>;
+  loadProactiveTriggers: (
+    force?: boolean,
+    options?: { filter?: ProactiveTriggerFilter | undefined },
+  ) => Promise<void>;
+  clearProactiveTriggers: () => Promise<boolean>;
 }
