@@ -10,9 +10,9 @@ export interface TypingIndicator {
   stop: () => void;
 }
 
-export async function startTypingIndicator(
+export function startTypingIndicator(
   options: TypingIndicatorOptions,
-): Promise<TypingIndicator> {
+): TypingIndicator {
   const intervalMs = options.intervalMs ?? DEFAULT_TYPING_REFRESH_INTERVAL_MS;
   const shouldRefresh = Number.isFinite(intervalMs) && intervalMs > 0;
 
@@ -66,8 +66,7 @@ export async function startTypingIndicator(
     scheduleNext();
   };
 
-  await runSend();
-  scheduleNext();
+  void tick();
 
   return {
     stop(): void {

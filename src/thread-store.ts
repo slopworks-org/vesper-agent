@@ -545,6 +545,10 @@ export class ChatThreadStore {
     { max_seq: number | null },
     [string, number]
   >;
+  private readonly selectLastAssistantTimestampStmt: Statement<
+    { created_at: number },
+    [string]
+  >;
   private readonly selectAllThreadsStmt: Statement<ThreadListRow, []>;
   private readonly selectThreadMetaStmt: Statement<ThreadListRow, [string]>;
   private readonly selectEventsStmt: Statement<EventRow, [string, number]>;
@@ -1000,6 +1004,14 @@ export class ChatThreadStore {
       SELECT MAX(seq) AS max_seq
       FROM chat_events
       WHERE thread_key = ? AND seq >= ? AND role = 'assistant'
+    `);
+
+    this.selectLastAssistantTimestampStmt = this.db.prepare(`
+      SELECT created_at
+      FROM chat_events
+      WHERE thread_key = ? AND role = 'assistant'
+      ORDER BY seq DESC
+      LIMIT 1
     `);
 
     this.selectAllThreadsStmt = this.db.prepare(`
@@ -1846,6 +1858,11 @@ export class ChatThreadStore {
     })();
   }
 
+  getLastAssistantTimestamp(threadKey: string): number | null {
+    const row = this.selectLastAssistantTimestampStmt.get(threadKey);
+    return row?.created_at ?? null;
+  }
+
   hasActiveEventWithVoice(
     threadKey: string,
     telegramMessageId: number,
@@ -2236,6 +2253,8 @@ export class ChatThreadStore {
     const ratio = options?.thresholdRatio;
     const useSoftThreshold =
       ratio !== undefined && Number.isFinite(ratio) && ratio > 0 && ratio < 1;
+    const useEmergencyThreshold =
+      ratio !== undefined && Number.isFinite(ratio) && ratio > 1;
     return this.db.transaction(() => {
       const thread = this.selectThreadStmt.get(threadKey);
       if (!thread) {
@@ -2297,12 +2316,23 @@ export class ChatThreadStore {
             Math.max(2, Math.ceil(budgets.maxActiveImages * ratio)),
           )
         : null;
+      const emergencyCharThreshold = useEmergencyThreshold
+        ? Math.floor(budgets.maxContextChars * ratio)
+        : null;
+      const emergencyImageThreshold =
+        useEmergencyThreshold && budgets.maxActiveImages > 0
+          ? Math.ceil(budgets.maxActiveImages * ratio)
+          : null;
       const exceedsRawThreshold =
         softCharThreshold !== null && softImageThreshold !== null
           ? totalChars >= softCharThreshold ||
             totalActiveImages >= softImageThreshold
-          : totalChars > budgets.maxContextChars ||
-            totalActiveImages > budgets.maxActiveImages;
+          : emergencyCharThreshold !== null
+            ? totalChars > emergencyCharThreshold ||
+              (emergencyImageThreshold !== null &&
+                totalActiveImages > emergencyImageThreshold)
+            : totalChars > budgets.maxContextChars ||
+              totalActiveImages > budgets.maxActiveImages;
       const needsRawCompaction = exceedsRawThreshold && rows.length > 1;
       const canFoldArchive =
         activeEpisodes.length >= 2 ||

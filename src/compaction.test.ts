@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentSummarizeRequest } from "./agent.ts";
-import { compactThreadIfNeeded } from "./compaction.ts";
+import {
+  compactThreadIfNeeded,
+  DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO,
+} from "./compaction.ts";
 import { ChatThreadStore } from "./thread-store.ts";
 
 function appendTestImage(
@@ -1584,6 +1587,138 @@ describe("compactThreadIfNeeded", () => {
       ).toBeNull();
     } finally {
       noSummaryStore.close();
+    }
+  });
+
+  test("supports emergency thresholdRatio > 1 for chars and images while compacting back to normal budget", async () => {
+    expect(DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO).toBe(2);
+
+    const charStore = new ChatThreadStore(":memory:", {
+      maxContextChars: 500,
+      retainContextChars: 200,
+      maxSummaryChars: 100,
+    });
+    try {
+      // Total rendered chars: 500 + "\n" (1) + 499 = 1000 (exactly 200% of 500).
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "A".repeat(500),
+        telegramMessageId: 1,
+      });
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "B".repeat(499),
+        telegramMessageId: 2,
+      });
+      // Soft (0.8) and hard (undefined / 1) trigger, but emergency (2.0) is strict >.
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).not.toBeNull();
+      expect(charStore.planCompaction("-1001")).not.toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 1 }),
+      ).not.toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 2 }),
+      ).toBeNull();
+
+      // Bump to 1002 (> 1000): emergency compaction triggers and compacts back to normal retainContextChars.
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "!",
+        telegramMessageId: 3,
+      });
+      charStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "tail",
+        telegramMessageId: 4,
+      });
+      const plan = charStore.planCompaction("-1001", { thresholdRatio: 2 });
+      expect(plan).not.toBeNull();
+      // Ratio 2.5 is still above total chars (~1007 <= 1250), so it does not trigger.
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 2.5 }),
+      ).toBeNull();
+
+      const result = await compactThreadIfNeeded(
+        charStore,
+        {
+          async summarize() {
+            return "- Compacted emergency overflow";
+          },
+        },
+        "-1001",
+        { thresholdRatio: 2 },
+      );
+      expect(result).toEqual({
+        compacted: true,
+        reason: "compacted",
+        epoch: 2,
+      });
+      const snap = charStore.getPromptSnapshot("-1001");
+      const totalChars = snap.messages.reduce(
+        (sum, msg) => sum + msg.content.length,
+        0,
+      );
+      // Must compact down to normal healthy budget (<= maxContextChars, well below 2x).
+      expect(totalChars).toBeLessThanOrEqual(500);
+      expect(charStore.planCompaction("-1001")).toBeNull();
+      expect(
+        charStore.planCompaction("-1001", { thresholdRatio: 0.8 }),
+      ).toBeNull();
+    } finally {
+      charStore.close();
+    }
+
+    // Emergency threshold for active images: maxActiveImages = 3, ratio = 2 -> triggers at > 6 (i.e. 7).
+    const imgStore = new ChatThreadStore(":memory:", {
+      maxContextChars: 100_000,
+      retainContextChars: 50_000,
+      maxSummaryChars: 10_000,
+      maxActiveImages: 3,
+      imageContextCharWeight: 10,
+    });
+    try {
+      for (let i = 1; i <= 6; i += 1) {
+        appendTestImage(imgStore, "-1002", i);
+      }
+      expect(imgStore.planCompaction("-1002")).not.toBeNull();
+      expect(
+        imgStore.planCompaction("-1002", { thresholdRatio: 2 }),
+      ).toBeNull();
+
+      appendTestImage(imgStore, "-1002", 7);
+      expect(
+        imgStore.planCompaction("-1002", { thresholdRatio: 2 }),
+      ).not.toBeNull();
+
+      const imgResult = await compactThreadIfNeeded(
+        imgStore,
+        {
+          async summarize() {
+            return "- Compacted image burst";
+          },
+        },
+        "-1002",
+        { thresholdRatio: 2 },
+      );
+      expect(imgResult).toEqual({
+        compacted: true,
+        reason: "compacted",
+        epoch: 2,
+      });
+      // Retains baseRetainImageTarget = max(1, floor(3 * 0.5)) = 1, not multiplied by ratio.
+      expect(imgStore.getThreadDetail("-1002")?.activeImages).toBe(1);
+    } finally {
+      imgStore.close();
     }
   });
 });
