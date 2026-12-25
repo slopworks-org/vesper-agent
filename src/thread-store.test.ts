@@ -2461,4 +2461,69 @@ describe("ChatThreadStore", () => {
       store.close();
     }
   });
+
+  test("getLastAssistantTimestamp returns latest assistant createdAt and survives compaction", () => {
+    const store = new ChatThreadStore(":memory:");
+    try {
+      // Empty thread
+      expect(store.getLastAssistantTimestamp("-1001")).toBeNull();
+
+      // User-only thread
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: hi",
+        telegramMessageId: 1,
+        createdAt: 1_000,
+      });
+      expect(store.getLastAssistantTimestamp("-1001")).toBeNull();
+
+      // Assistant reply recorded
+      const a1 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Hello Alice!",
+        telegramMessageId: 2,
+        createdAt: 2_500,
+      });
+      expect(store.getLastAssistantTimestamp("-1001")).toBe(2_500);
+
+      // Newer user message does not change assistant timestamp
+      const u2 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Bob: follow-up",
+        telegramMessageId: 3,
+        createdAt: 5_000,
+      });
+      expect(store.getLastAssistantTimestamp("-1001")).toBe(2_500);
+
+      // Survives compaction even when assistant event is older than start_seq
+      store.commitCompaction({
+        threadKey: "-1001",
+        expectedEpoch: 1,
+        expectedStartSeq: 1,
+        nextStartSeq: u2.seq!,
+        supersedeIds: [],
+        insertSummaries: [
+          {
+            tier: 1,
+            seqFrom: 1,
+            seqTo: a1.seq!,
+            content: "- Earlier greeting",
+          },
+        ],
+      });
+      expect(store.getLastAssistantSeqInEpoch("-1001")).toBeNull();
+      expect(store.getLastAssistantTimestamp("-1001")).toBe(2_500);
+
+      // Another thread remains isolated
+      expect(store.getLastAssistantTimestamp("-1002")).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
 });

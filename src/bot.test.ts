@@ -906,19 +906,19 @@ describe("createBot", () => {
     );
 
     try {
-      // Passive messages exceeding maxContextChars must NOT trigger summarize or reply
+      // Passive messages exceeding 200% emergency ceiling must NOT trigger summarize or reply
       await bot.handleUpdate(
         createGroupTextUpdate({
           messageId: 1,
           from: { id: 10, first_name: "Alice" },
-          text: `Topic A ${"X".repeat(220)}`,
+          text: `Topic A ${"X".repeat(550)}`,
         }),
       );
       await bot.handleUpdate(
         createGroupTextUpdate({
           messageId: 2,
           from: { id: 11, first_name: "Bob" },
-          text: `More details ${"Y".repeat(200)}`,
+          text: `More details ${"Y".repeat(550)}`,
         }),
       );
       await bot.handleUpdate({
@@ -947,8 +947,10 @@ describe("createBot", () => {
         }),
       );
 
-      expect(summarizeRequests).toHaveLength(1);
-      expect(summarizeRequests[0]?.mode).toBe("episode");
+      expect(summarizeRequests.length).toBeGreaterThanOrEqual(1);
+      expect(summarizeRequests.every((req) => req.mode === "episode")).toBe(
+        true,
+      );
       expect(replyRequests).toHaveLength(1);
       expect(replyRequests[0]?.cacheKey).toBe("tg:-1001:e2");
       expect(replyRequests[0]?.messages[0]?.content).toContain(
@@ -1834,13 +1836,13 @@ describe("createBot", () => {
       });
       expect(store.hasActiveEventWithAttachments("-1001", 10)).toBe(true);
 
-      // 2. Large passive message pushing context past compaction threshold
+      // 2. Large passive message pushing context past 200% emergency compaction threshold
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 2,
           messageId: 11,
           from: { id: 11, first_name: "Bob" },
-          text: `Topic details ${"B".repeat(440)}`,
+          text: `Topic details ${"B".repeat(1000)}`,
         }),
       );
 
@@ -1870,7 +1872,9 @@ describe("createBot", () => {
         }),
       );
 
-      expect(summarizeRequests).toHaveLength(1);
+      // Emergency compaction (>200% of maxContextChars=500) chunks evicted events into <=500-char batches.
+      expect(summarizeRequests.length).toBeGreaterThanOrEqual(1);
+      expect(store.getThreadEpoch("-1001")).toBe(2);
       expect(store.hasActiveEventWithAttachments("-1001", 10)).toBe(false);
       // Message 12 only carries a re-attached reply image (not a primary attachment).
       expect(store.hasActiveEventWithAttachments("-1001", 12)).toBe(false);
@@ -3324,7 +3328,7 @@ describe("createBot", () => {
         createGroupTextUpdate({
           messageId: 1,
           from: { id: 10, first_name: "Alice" },
-          text: `Topic A ${"X".repeat(220)}`,
+          text: `Topic A ${"X".repeat(450)}`,
           isTopicMessage: true,
           messageThreadId: 777,
         }),
@@ -3333,7 +3337,7 @@ describe("createBot", () => {
         createGroupTextUpdate({
           messageId: 2,
           from: { id: 10, first_name: "Alice" },
-          text: `Topic B ${"Y".repeat(220)}`,
+          text: `Topic B ${"Y".repeat(450)}`,
           isTopicMessage: true,
           messageThreadId: 777,
         }),
@@ -3361,7 +3365,7 @@ describe("createBot", () => {
         });
       }
 
-      // Initial typing must complete before summarize starts, and no typing may occur after sendRichMessage.
+      // Initial typing must be dispatched before summarize starts, and no typing may occur after sendRichMessage.
       const firstTypingIdx = timeline.indexOf("api:sendChatAction");
       const summarizeStartIdx = timeline.indexOf("summarize:start");
       const sendReplyIdx = timeline.indexOf("api:sendRichMessage");
@@ -7638,9 +7642,9 @@ describe("voice messages lazy transcription", () => {
       expect(store.hasActiveEventWithVoice("-1001", 1)).toBe(true);
       expect(downloadCalls).toBe(0);
 
-      // 2. Trigger reply to active voice #1 with enough text to trigger compaction
+      // 2. Trigger reply to active voice #1 with enough text to trigger 200% emergency compaction
       //    and evict message #1 after voice #1 resolves as failed_permanent.
-      const longPromptText = `@vesper_agent_bot ${"explain this voice note please ".repeat(7).trim()}`;
+      const longPromptText = `@vesper_agent_bot ${"explain this voice note please ".repeat(16).trim()}`;
       await bot.handleUpdate({
         update_id: 2,
         message: {
@@ -7731,7 +7735,7 @@ describe("voice messages lazy transcription", () => {
           date: t + 40,
           chat: { id: -1001, type: "supergroup", title: "Test Group" },
           from: { id: 102, is_bot: false, first_name: "Bob" },
-          text: `@vesper_agent_bot ${"summarize this long voice note ".repeat(7).trim()}`,
+          text: `@vesper_agent_bot ${"summarize this long voice note ".repeat(16).trim()}`,
           entities: [{ type: "mention", offset: 0, length: 17 }],
           reply_to_message: {
             message_id: 4,
@@ -8925,7 +8929,7 @@ describe("same-author message coalescing and mid-tool-loop steering", () => {
           updateId: 2,
           messageId: 2,
           from: { id: 20, first_name: "Bob" },
-          text: "B".repeat(380),
+          text: "B".repeat(900),
         }),
       );
       await bot.stop();
@@ -9962,7 +9966,7 @@ describe("background context compaction", () => {
         createGroupTextUpdate({
           updateId: 1,
           messageId: 1,
-          text: `Alice: ${"A".repeat(420)}`,
+          text: `Alice: ${"A".repeat(850)}`,
         }),
       );
       await bot.handleUpdate(
@@ -11024,12 +11028,13 @@ describe("background context compaction", () => {
     );
 
     try {
-      // Seed enough passive context so post-reply background compaction schedules.
+      // Seed enough passive context (>200% of maxContextChars=600) so sync emergency compaction
+      // compacts during the turn AND post-reply background compaction schedules.
       await bot.handleUpdate(
         createGroupTextUpdate({
           updateId: 1,
           messageId: 10,
-          text: `History ${"x".repeat(520)}`,
+          text: `History ${"x".repeat(1300)}`,
         }),
       );
       await bot.handleUpdate({
@@ -12384,6 +12389,360 @@ describe("proactive shadow mode", () => {
       expect(predictCalls[0]!.messages.map((m) => m.msgId)).toEqual([
         10, 11, 12,
       ]);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+});
+
+function makePrefetchPhotoMsg(
+  updateId: number,
+  chatId: number,
+  messageId: number,
+  fileUniqueId: string,
+  mediaGroupId?: string,
+): Update {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: messageId,
+      date: 1_700_000_000 + messageId,
+      chat: { id: chatId, type: "supergroup", title: `Group ${chatId}` },
+      from: { id: 10, is_bot: false, first_name: "Alice" },
+      ...(mediaGroupId ? { media_group_id: mediaGroupId } : {}),
+      photo: [
+        {
+          file_id: `f-${fileUniqueId}`,
+          file_unique_id: fileUniqueId,
+          width: 100,
+          height: 100,
+        },
+      ],
+    },
+  };
+}
+
+describe("reply hot-path latency optimizations", () => {
+  test("skips sync compaction on 100-199% overflow, delivers intact context, and compacts in background post-reply", async () => {
+    const replyRequests: AgentReplyRequest[] = [];
+    const summarizeStarted = createDeferred<void>();
+    const summarizeGate = createDeferred<string>();
+    let summarizeCalls = 0;
+
+    const { bot, store } = setupTestBot(
+      {
+        async reply(req) {
+          replyRequests.push(req);
+          // Summarize must NOT have started before agent.reply() runs.
+          expect(summarizeCalls).toBe(0);
+          return "Full context reply";
+        },
+        async summarize() {
+          summarizeCalls += 1;
+          summarizeStarted.resolve();
+          return summarizeGate.promise;
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 120,
+          maxSummaryChars: 100,
+        },
+      },
+    );
+
+    try {
+      // Seed ~750 chars (150% of 500): above 100% hard limit, strictly below 200% emergency ceiling.
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: `PartOne ${"A".repeat(360)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 11, first_name: "Bob" },
+          text: `PartTwo ${"B".repeat(360)}`,
+        }),
+      );
+      expect(store.planCompaction("-1001")).not.toBeNull();
+      expect(store.planCompaction("-1001", { thresholdRatio: 2 })).toBeNull();
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot summarize this",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      // Reply succeeded on epoch 1 with full uncompacted context intact.
+      expect(replyRequests).toHaveLength(1);
+      expect(replyRequests[0]?.cacheKey).toBe("tg:-1001:e1");
+      const sentContent = String(replyRequests[0]?.messages[0]?.content ?? "");
+      expect(sentContent).toContain("PartOne");
+      expect(sentContent).toContain("PartTwo");
+      expect(sentContent).not.toContain("[Conversation memory");
+
+      // Post-reply background compaction started automatically.
+      await summarizeStarted.promise;
+      expect(summarizeCalls).toBe(1);
+      summarizeGate.resolve("- Post-reply background summary");
+      await bot.stop();
+
+      expect(store.getThreadEpoch("-1001")).toBe(2);
+      expect(store.planCompaction("-1001", { thresholdRatio: 0.8 })).toBeNull();
+    } finally {
+      summarizeGate.resolve("- Cleanup");
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("triggers emergency sync compaction before reply when context exceeds 200%", async () => {
+    const events: string[] = [];
+    const replyRequests: AgentReplyRequest[] = [];
+
+    const { bot, store } = setupTestBot(
+      {
+        async summarize() {
+          events.push("summarize");
+          return "- Emergency summary";
+        },
+        async reply(req) {
+          events.push("reply");
+          replyRequests.push(req);
+          return "Emergency reply";
+        },
+      },
+      {
+        storeOptions: {
+          maxContextChars: 500,
+          retainContextChars: 120,
+          maxSummaryChars: 100,
+        },
+      },
+    );
+
+    try {
+      // Seed ~1050 chars (> 200% of 500).
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: `HugeA ${"A".repeat(520)}`,
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          from: { id: 11, first_name: "Bob" },
+          text: `HugeB ${"B".repeat(520)}`,
+        }),
+      );
+      expect(events).toEqual([]);
+
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          from: { id: 12, first_name: "Cara" },
+          text: "@vesper_agent_bot help",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await bot.stop();
+
+      // Emergency compaction (>200% of maxContextChars=500) chunks evicted events into <=500-char batches before reply.
+      expect(events.at(-1)).toBe("reply");
+      expect(events.length).toBeGreaterThanOrEqual(2);
+      expect(events.slice(0, -1).every((event) => event === "summarize")).toBe(
+        true,
+      );
+      expect(replyRequests[0]?.cacheKey).toBe("tg:-1001:e2");
+      expect(String(replyRequests[0]?.messages[0]?.content ?? "")).toContain(
+        "- Emergency summary",
+      );
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("does not delay agent.reply() when sendChatAction hangs and aborts it when reply finishes", async () => {
+    let typingAborted = false;
+    let typingStarted!: () => void;
+    const typingStartedPromise = new Promise<void>((resolve) => {
+      typingStarted = resolve;
+    });
+
+    const store = new ChatThreadStore(":memory:");
+    const bot = createBot(
+      "test-token",
+      {
+        async reply() {
+          return "Fast reply despite hanging typing action";
+        },
+        async summarize() {
+          return "- unused";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        typingRefreshIntervalMs: 15,
+      },
+    );
+    bot.api.config.use(async (_prev, method, _payload, signal) => {
+      if (method === "sendChatAction") {
+        typingStarted();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              typingAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        }) as never;
+      }
+      return { ok: true, result: { message_id: 777 } } as never;
+    });
+
+    try {
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          from: { id: 10, first_name: "Alice" },
+          text: "@vesper_agent_bot ping",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await typingStartedPromise;
+      expect(typingAborted).toBe(true);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("prefetches passive photos and media groups only for recently active threads, respects settings and caps, and swallows errors", async () => {
+    const downloadedIds: string[] = [];
+    let shouldFailDownload = false;
+    let nowMs = 10_000_000;
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ maxImagesPerRequest: 2 });
+
+    const bot = createBot(
+      "test-token",
+      {
+        async reply() {
+          return "ok";
+        },
+        async summarize() {
+          return "- unused";
+        },
+      },
+      store,
+      { botInfo: BOT_INFO },
+      {
+        settingsStore,
+        mediaGroupDebounceMs: 10,
+        mediaGroupMaxWaitMs: 30,
+        imagePrefetchActiveWindowMs: 24 * 60 * 60 * 1000,
+        imagePrefetchNowMs: () => nowMs,
+        async downloadImage(att) {
+          downloadedIds.push(att.fileUniqueId);
+          if (shouldFailDownload) {
+            throw new Error("network down");
+          }
+          return {
+            ok: true,
+            mimeType: "image/jpeg",
+            byteLength: 100,
+            dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          };
+        },
+      },
+    );
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "sendChatAction") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: { message_id: 800 } } as never;
+    });
+
+    try {
+      // 1. Thread with NO assistant reply -> skipped.
+      await bot.handleUpdate(makePrefetchPhotoMsg(1, -1001, 1, "no-reply-1"));
+      await bot.stop();
+      expect(downloadedIds).toEqual([]);
+
+      // 2. Thread with stale (>24h) assistant reply -> skipped.
+      store.appendEvent({
+        threadKey: "-1002",
+        kind: "assistant",
+        role: "assistant",
+        content: "Old reply",
+        telegramMessageId: 1,
+        createdAt: nowMs - 24 * 60 * 60 * 1000 - 1,
+      });
+      await bot.handleUpdate(makePrefetchPhotoMsg(2, -1002, 2, "stale-1"));
+      await bot.stop();
+      expect(downloadedIds).toEqual([]);
+
+      // 3. Thread with recent (<24h) assistant reply -> prefetched!
+      store.appendEvent({
+        threadKey: "-1003",
+        kind: "assistant",
+        role: "assistant",
+        content: "Recent reply",
+        telegramMessageId: 1,
+        createdAt: nowMs - 60_000,
+      });
+      await bot.handleUpdate(makePrefetchPhotoMsg(3, -1003, 2, "active-1"));
+      await bot.stop();
+      expect(downloadedIds).toEqual(["active-1"]);
+
+      // 4. Media group with 3 photos when maxImagesPerRequest = 2 -> prefers latest 2.
+      await bot.handleUpdate(
+        makePrefetchPhotoMsg(4, -1003, 3, "grp-1", "album-1"),
+      );
+      await bot.handleUpdate(
+        makePrefetchPhotoMsg(5, -1003, 4, "grp-2", "album-1"),
+      );
+      await bot.handleUpdate(
+        makePrefetchPhotoMsg(6, -1003, 5, "grp-3", "album-1"),
+      );
+      await bot.stop();
+      expect(downloadedIds).toEqual(["active-1", "grp-2", "grp-3"]);
+
+      // 5. imagesEnabled: false -> skipped.
+      settingsStore.update({ imagesEnabled: false });
+      await bot.handleUpdate(makePrefetchPhotoMsg(7, -1003, 6, "disabled-1"));
+      await bot.stop();
+      expect(downloadedIds).toEqual(["active-1", "grp-2", "grp-3"]);
+
+      // 6. Downloader throws -> swallowed safely without breaking ingestion.
+      settingsStore.update({ imagesEnabled: true });
+      shouldFailDownload = true;
+      await bot.handleUpdate(makePrefetchPhotoMsg(8, -1003, 7, "boom-1"));
+      await bot.stop();
+      expect(downloadedIds).toEqual(["active-1", "grp-2", "grp-3", "boom-1"]);
+      expect(store.hasActiveEventWithAttachments("-1003", 7)).toBe(true);
     } finally {
       await bot.stop();
       store.close();

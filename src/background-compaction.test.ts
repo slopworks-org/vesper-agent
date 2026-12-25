@@ -471,4 +471,62 @@ describe("BackgroundCompactionCoordinator", () => {
       store.close();
     }
   });
+
+  test("schedules post-reply compaction for 110-190% moderate overflow that bypasses 200% emergency threshold", async () => {
+    const store = new ChatThreadStore(":memory:", {
+      maxContextChars: 500,
+      retainContextChars: 120,
+      maxSummaryChars: 100,
+    });
+    const collector = createTaskCollector();
+    let summarizeCalls = 0;
+
+    const coordinator = new BackgroundCompactionCoordinator({
+      store,
+      summarizer: {
+        async summarize() {
+          summarizeCalls += 1;
+          return "- Moderate overflow compacted in background";
+        },
+      },
+      trackTask: collector.trackTask,
+      thresholdRatio: 0.8,
+    });
+
+    try {
+      // Seed ~750 chars (150% of 500): above 100%, strictly below 200% emergency ceiling.
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Alice: ${"A".repeat(360)}`,
+        telegramMessageId: 1,
+      });
+      store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: `Bob: ${"B".repeat(360)}`,
+        telegramMessageId: 2,
+      });
+      const assistant = store.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Bot reply",
+        telegramMessageId: 3,
+      });
+
+      expect(store.planCompaction("-1001", { thresholdRatio: 2 })).toBeNull();
+      expect(coordinator.schedule("-1001", assistant.seq!)).toBe(true);
+      await collector.drain();
+
+      // Evicted ~730 chars chunks into 2 <=500-char episodes in a single compaction pass (epoch 2).
+      expect(summarizeCalls).toBe(2);
+      expect(store.getThreadEpoch("-1001")).toBe(2);
+      expect(store.planCompaction("-1001", { thresholdRatio: 0.8 })).toBeNull();
+    } finally {
+      store.close();
+    }
+  });
 });

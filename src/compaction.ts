@@ -10,6 +10,7 @@ import type {
 export type ContextSummarizer = Pick<Agent, "summarize">;
 
 export const DEFAULT_SOFT_COMPACTION_THRESHOLD_RATIO = 0.8;
+export const DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO = 2;
 
 export interface CompactThreadOptions {
   maxChunkChars?: number | undefined;

@@ -26,7 +26,10 @@ import {
   VoiceTranscriptLruCache,
 } from "./audio-transcriber.ts";
 import { BackgroundCompactionCoordinator } from "./background-compaction.ts";
-import { compactThreadIfNeeded } from "./compaction.ts";
+import {
+  compactThreadIfNeeded,
+  DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO,
+} from "./compaction.ts";
 import type { KarmaEvaluator } from "./karma-evaluator.ts";
 import {
   DEFAULT_KARMA_POLICY,
@@ -84,6 +87,7 @@ import {
 import {
   createSemaphore,
   createTelegramImageDownloader,
+  DEFAULT_MAX_IMAGES_PER_REQUEST,
   type ExtractedImageAttachment,
   type ExtractedMediaResult,
   extractMessageMedia,
@@ -108,6 +112,7 @@ import {
   type TriggerClassification,
 } from "./thread-steering.ts";
 import {
+  type AppendChatAttachmentInput,
   type AppendChatVoiceInput,
   type AttachmentSourceRole,
   type ChatThreadStore,
@@ -149,6 +154,8 @@ export interface CreateBotOptions {
   passiveAudioLookbackWindowMs?: number | undefined;
   voiceTranscriptCache?: VoiceTranscriptLruCache | undefined;
   imagePrefixCache?: ImagePromptPrefixCache | undefined;
+  imagePrefetchActiveWindowMs?: number | undefined;
+  imagePrefetchNowMs?: (() => number) | undefined;
   prefixGuard?: PromptPrefixGuard | undefined;
   settingsStore?: RuntimeSettingsStore | undefined;
   ownerId?: number | undefined;
@@ -166,6 +173,8 @@ export interface CreateBotOptions {
 }
 
 const DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS = 2;
+const DEFAULT_IMAGE_PREFETCH_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_IMAGE_PREFETCH_CONCURRENCY = 2;
 
 export type VesperBot = Bot & {
   deliverReminder(reminder: StoredReminder): Promise<void>;
@@ -547,6 +556,7 @@ interface BotRuntime {
   audioTranscriber: AudioTranscriber | undefined;
   voiceTranscriptCache: VoiceTranscriptLruCache;
   imagePrefixCache: ImagePromptPrefixCache;
+  imagePrefetchSemaphore: ReturnType<typeof createSemaphore>;
   isStandardTelegramApi: boolean;
   botToken: string;
   options: CreateBotOptions;
@@ -1828,6 +1838,7 @@ interface IngestedTriggerInfo {
 
 interface IngestedItemResult {
   insertedSeqs: number[];
+  insertedAttachments?: AppendChatAttachmentInput[] | undefined;
   triggerInfo?: IngestedTriggerInfo | undefined;
 }
 
@@ -2637,6 +2648,7 @@ function ingestThreadQueueItem(
       trailingColonWhenEmpty: voiceInputs.length > 0,
     });
 
+    const attachmentsToStore = isSameMedia ? [] : taggedAttachments;
     const { inserted, seq } = runtime.store.appendEvent({
       threadKey,
       kind: "edit",
@@ -2648,7 +2660,7 @@ function ingestThreadQueueItem(
       senderName,
       chatTitle,
       createdAt: (message.edit_date ?? message.date) * 1000,
-      attachments: isSameMedia ? [] : taggedAttachments,
+      attachments: attachmentsToStore,
       supersedePriorMessageAttachments:
         !isSameMedia && existingAttachments.length > 0,
       voices: voiceInputs.length > 0 ? voiceInputs : undefined,
@@ -2664,7 +2676,10 @@ function ingestThreadQueueItem(
       );
     }
 
-    return { insertedSeqs: inserted && seq !== null ? [seq] : [] };
+    return {
+      insertedSeqs: inserted && seq !== null ? [seq] : [],
+      insertedAttachments: inserted && seq !== null ? attachmentsToStore : [],
+    };
   }
 
   if (item.kind === "late_media_group") {
@@ -2710,6 +2725,7 @@ function ingestThreadQueueItem(
       return { insertedSeqs: [] };
     }
     const content = formatIncomingContent(message, body, senderName, ctx.me);
+    const attachmentsToStore = [...primaryAttachments, ...ref.attachments];
     const { inserted, seq } = runtime.store.appendEvent({
       threadKey,
       kind: "message",
@@ -2721,7 +2737,7 @@ function ingestThreadQueueItem(
       senderName,
       chatTitle,
       createdAt: message.date * 1000,
-      attachments: [...primaryAttachments, ...ref.attachments],
+      attachments: attachmentsToStore,
     });
     if (inserted && seq !== null) {
       runtime.proactiveWindowBuffer.push(
@@ -2730,7 +2746,10 @@ function ingestThreadQueueItem(
         runtime.store.getThreadEpoch(threadKey),
       );
     }
-    return { insertedSeqs: inserted && seq !== null ? [seq] : [] };
+    return {
+      insertedSeqs: inserted && seq !== null ? [seq] : [],
+      insertedAttachments: inserted && seq !== null ? attachmentsToStore : [],
+    };
   }
 
   if (item.kind === "message") {
@@ -2810,6 +2829,7 @@ function ingestThreadQueueItem(
       message.message_id,
     );
 
+    const attachmentsToStore = [...primaryAttachments, ...ref.attachments];
     const { inserted, seq } = runtime.store.appendEvent({
       threadKey,
       kind: "message",
@@ -2823,7 +2843,7 @@ function ingestThreadQueueItem(
       createdAt: message.date * 1000,
       isTrigger: effectiveTrigger,
       triggerGroup: effectiveTrigger ? options.triggerGroup : undefined,
-      attachments: [...primaryAttachments, ...ref.attachments],
+      attachments: attachmentsToStore,
       voices: voices.length > 0 ? voices : undefined,
     });
 
@@ -2838,7 +2858,7 @@ function ingestThreadQueueItem(
     );
 
     if (!effectiveTrigger) {
-      return { insertedSeqs: [seq] };
+      return { insertedSeqs: [seq], insertedAttachments: attachmentsToStore };
     }
 
     const replyToMessageIds =
@@ -2895,6 +2915,7 @@ function ingestThreadQueueItem(
     options.asTrigger && triggeringItem !== undefined && karmaGate.allowed;
   const seenRefKeys = new Set<string>();
   const insertedSeqs: number[] = [];
+  const insertedAttachments: AppendChatAttachmentInput[] = [];
   const deferredReplies: PendingDeferredReply[] = [];
   const deferredVoiceReplies: PendingDeferredVoiceReply[] = [];
   let triggerTarget:
@@ -2945,6 +2966,7 @@ function ingestThreadQueueItem(
       entry.message.message_id,
     );
 
+    const attachmentsToStore = [...primaryAttachments, ...ref.attachments];
     const { inserted, seq } = runtime.store.appendEvent({
       threadKey,
       kind: "message",
@@ -2960,12 +2982,13 @@ function ingestThreadQueueItem(
       triggerGroup: albumTriggersReply
         ? (options.triggerGroup ?? entry.message.media_group_id)
         : undefined,
-      attachments: [...primaryAttachments, ...ref.attachments],
+      attachments: attachmentsToStore,
       voices: refVoices.voices.length > 0 ? refVoices.voices : undefined,
     });
 
     if (inserted && seq !== null) {
       insertedSeqs.push(seq);
+      insertedAttachments.push(...attachmentsToStore);
       if (ref.deferredReply) {
         deferredReplies.push({ eventSeq: seq, ...ref.deferredReply });
       }
@@ -3005,7 +3028,7 @@ function ingestThreadQueueItem(
   }
 
   if (!triggerTarget || !albumTriggersReply) {
-    return { insertedSeqs };
+    return { insertedSeqs, insertedAttachments };
   }
 
   const replyToMessageIds: number[] = [];
@@ -3203,7 +3226,7 @@ async function runThreadTurn(
         continue;
       }
       // Snapshot active replied-to voices synchronously right after ingestion so
-      // concurrent background compaction during sendChatAction or any later await
+      // concurrent background compaction during typing or any later await
       // cannot lose terminal statuses.
       if (info.deferredVoiceReplies.length > 0) {
         snapshotActiveDeferredVoices(
@@ -3271,7 +3294,7 @@ async function runThreadTurn(
 
   let answer: string | undefined;
   let replyFailed = false;
-  const typing = await startTypingIndicator({
+  const typing = startTypingIndicator({
     intervalMs: runtime.options.typingRefreshIntervalMs,
     sendTyping: async (signal) => {
       await latestCtx!.replyWithChatAction(
@@ -3386,8 +3409,8 @@ async function runThreadTurn(
           // Schedule background karma evaluation AFTER voice resolution so spoken transcripts are evaluated.
           scheduleBatchKarmaEvaluation(runtime, threadKey, pendingPrep);
 
-          // Hard-overflow safety net (100% threshold): returns immediately when
-          // background compaction has kept the thread below the hard limit.
+          // Emergency-overflow safety net (200% threshold): moderate overflows
+          // (100%-200%) are sent intact and compacted asynchronously post-reply.
           currentStage = "compaction";
           const compactionStart = collector.now();
           try {
@@ -3395,6 +3418,7 @@ async function runThreadTurn(
               runtime.store,
               runtime.agent,
               threadKey,
+              { thresholdRatio: DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO },
             );
             const outcome: CompactionOutcome = compactionResult.reason;
             collector.recordCompaction({
@@ -4230,6 +4254,76 @@ async function handleEditedMessage(
   }
 }
 
+function schedulePassiveImagePrefetch(
+  runtime: Pick<
+    BotRuntime,
+    "store" | "downloader" | "imagePrefetchSemaphore" | "options" | "trackTask"
+  >,
+  threadKey: string,
+  attachments: readonly AppendChatAttachmentInput[],
+): void {
+  if (attachments.length === 0) {
+    return;
+  }
+  const activeWindowMs =
+    runtime.options.imagePrefetchActiveWindowMs ??
+    DEFAULT_IMAGE_PREFETCH_ACTIVE_WINDOW_MS;
+  if (!Number.isFinite(activeWindowMs) || activeWindowMs <= 0) {
+    return;
+  }
+  const mediaSettings = getEffectiveMediaSettings(runtime.options);
+  if (!mediaSettings.imagesEnabled) {
+    return;
+  }
+  const lastAssistantAt = runtime.store.getLastAssistantTimestamp(threadKey);
+  const nowMs = (runtime.options.imagePrefetchNowMs ?? Date.now)();
+  if (lastAssistantAt === null || nowMs - lastAssistantAt > activeWindowMs) {
+    return;
+  }
+  const maxImages =
+    mediaSettings.maxImagesPerRequest ?? DEFAULT_MAX_IMAGES_PER_REQUEST;
+  if (!Number.isFinite(maxImages) || maxImages <= 0) {
+    return;
+  }
+  const limit = Math.floor(maxImages);
+  const targets: AppendChatAttachmentInput[] = [];
+  const seenFileUniqueIds = new Set<string>();
+  for (let i = attachments.length - 1; i >= 0; i -= 1) {
+    const attachment = attachments[i]!;
+    if (seenFileUniqueIds.has(attachment.fileUniqueId)) {
+      continue;
+    }
+    seenFileUniqueIds.add(attachment.fileUniqueId);
+    targets.push(attachment);
+    if (targets.length >= limit) {
+      break;
+    }
+  }
+  targets.reverse();
+
+  for (const attachment of targets) {
+    void runtime.trackTask(
+      runtime.imagePrefetchSemaphore
+        .run(async () => {
+          await runtime.downloader({
+            fileId: attachment.fileId,
+            fileUniqueId: attachment.fileUniqueId,
+            fileSize: attachment.fileSize,
+          });
+        })
+        .catch((error) => {
+          if (runtime.options.logger) {
+            runtime.options.logger.debug("image_prefetch_failed", {
+              threadKey,
+              fileUniqueId: attachment.fileUniqueId,
+              ...serializeError(error),
+            });
+          }
+        }),
+    );
+  }
+}
+
 export function createBot(
   token: string,
   agent: Agent,
@@ -4297,6 +4391,9 @@ export function createBot(
   });
   const imagePrefixCache =
     options.imagePrefixCache ?? new ImagePromptPrefixCache();
+  const imagePrefetchSemaphore = createSemaphore(
+    DEFAULT_IMAGE_PREFETCH_CONCURRENCY,
+  );
   const proactiveWindowBuffer = new ProactiveWindowBuffer();
 
   const threadCoordinator = new ThreadSteeringCoordinator<ThreadQueueItem>({
@@ -4310,6 +4407,11 @@ export function createBot(
       });
       if (result.insertedSeqs.length > 0) {
         scheduleProactiveShadowEvaluation(runtime, threadKey, item);
+        schedulePassiveImagePrefetch(
+          runtime,
+          threadKey,
+          result.insertedAttachments ?? [],
+        );
       }
     },
     onTurn: (threadKey, initialBatch, handle) => {
@@ -4368,6 +4470,7 @@ export function createBot(
     audioTranscriber: options.audioTranscriber,
     voiceTranscriptCache,
     imagePrefixCache,
+    imagePrefetchSemaphore,
     isStandardTelegramApi: isStandardTelegramApiRoot(config?.client?.apiRoot),
     botToken: token,
     options,

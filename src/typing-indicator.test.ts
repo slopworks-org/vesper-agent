@@ -5,30 +5,66 @@ import {
 } from "./typing-indicator.ts";
 
 describe("startTypingIndicator", () => {
-  test("exports default 4000ms refresh interval and awaits initial send before returning", async () => {
+  test("exports default 4000ms refresh interval, returns synchronously without awaiting initial send, and aborts in-flight initial send on stop()", async () => {
     expect(DEFAULT_TYPING_REFRESH_INTERVAL_MS).toBe(4_000);
 
+    let sendCount = 0;
     let initialResolved = false;
-    let releaseInitial!: () => void;
-    const initialGate = new Promise<void>((resolve) => {
-      releaseInitial = resolve;
+    let initialSignal: AbortSignal | undefined;
+    const errors: unknown[] = [];
+
+    const indicator = startTypingIndicator({
+      intervalMs: 15,
+      sendTyping(signal) {
+        sendCount += 1;
+        initialSignal = signal;
+        return new Promise<void>((_resolve, reject) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        }).then(() => {
+          initialResolved = true;
+        });
+      },
+      onError(error) {
+        errors.push(error);
+      },
     });
 
-    const startPromise = startTypingIndicator({
-      intervalMs: 50,
-      async sendTyping() {
-        await initialGate;
-        initialResolved = true;
+    // Returned synchronously with sendTyping already invoked and in flight.
+    expect(sendCount).toBe(1);
+    expect(initialResolved).toBe(false);
+    expect(initialSignal?.aborted).toBe(false);
+
+    indicator.stop();
+    expect(initialSignal?.aborted).toBe(true);
+
+    // Must suppress abort error and never arm a refresh timer.
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    expect(sendCount).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test("catches synchronous throws from sendTyping and reports via onError without unhandled rejection", async () => {
+    const errors: unknown[] = [];
+    const indicator = startTypingIndicator({
+      intervalMs: 0,
+      sendTyping() {
+        throw new Error("sync boom");
+      },
+      onError(error) {
+        errors.push(error);
       },
     });
 
     await Promise.resolve();
-    expect(initialResolved).toBe(false);
-
-    releaseInitial();
-    const indicator = await startPromise;
-    expect(initialResolved).toBe(true);
     indicator.stop();
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("sync boom");
   });
 
   test("chains setTimeout refreshes without overlapping slow sendTyping calls and stops idempotently", async () => {
@@ -36,7 +72,7 @@ describe("startTypingIndicator", () => {
     let maxConcurrent = 0;
     let sendCount = 0;
 
-    const indicator = await startTypingIndicator({
+    const indicator = startTypingIndicator({
       intervalMs: 15,
       async sendTyping() {
         sendCount += 1;
@@ -69,7 +105,7 @@ describe("startTypingIndicator", () => {
       refreshStarted = resolve;
     });
 
-    const indicator = await startTypingIndicator({
+    const indicator = startTypingIndicator({
       intervalMs: 10,
       sendTyping(signal) {
         signals.push(signal);
@@ -111,7 +147,7 @@ describe("startTypingIndicator", () => {
       resolveThreeCalls = resolve;
     });
 
-    const indicator = await startTypingIndicator({
+    const indicator = startTypingIndicator({
       intervalMs: 10,
       async sendTyping() {
         calls += 1;
@@ -137,7 +173,7 @@ describe("startTypingIndicator", () => {
 
   test("sends initial typing only when intervalMs is non-positive", async () => {
     let calls = 0;
-    const indicator = await startTypingIndicator({
+    const indicator = startTypingIndicator({
       intervalMs: 0,
       async sendTyping() {
         calls += 1;

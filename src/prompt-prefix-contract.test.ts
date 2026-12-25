@@ -490,12 +490,12 @@ describe("end-to-end prompt prefix stability contract", () => {
       expect(harness.replyRequests[3]?.promptCacheKey).toBe("tg:-1001:e2");
       expect(harness.replyRequests[4]?.promptCacheKey).toBe("tg:-1001:e2");
 
-      // Legitimate epoch reset #2: compaction triggered by exceeding maxContextChars
+      // Legitimate epoch reset #2: emergency sync compaction (>200% of maxContextChars)
       await harness.bot.handleUpdate(
         makeTextUpdate({
           updateId: 10,
           messageId: 10,
-          text: `Long passive context ${"x".repeat(260)}`,
+          text: `Long passive context ${"x".repeat(860)}`,
         }),
       );
       await harness.bot.handleUpdate(
