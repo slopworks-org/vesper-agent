@@ -165,7 +165,7 @@ export interface CreateBotOptions {
   maxConcurrentProactiveEvals?: number | undefined;
 }
 
-const DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS = 4;
+const DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS = 2;
 
 export type VesperBot = Bot & {
   deliverReminder(reminder: StoredReminder): Promise<void>;
@@ -526,6 +526,19 @@ type ThreadQueueItem =
       media: ExtractedMediaResult;
     };
 
+interface PendingProactiveEvaluation {
+  threadKey: string;
+  epoch: number;
+  chatId: number;
+  topicId: number | null;
+  chatTitle: string | undefined;
+  senderId: number | undefined;
+  senderName: string;
+  targetMessage: ProactiveWindowMessage;
+  windowSnapshot: ProactiveWindowMessage[];
+  settings: RuntimeSettings;
+}
+
 interface BotRuntime {
   agent: Agent;
   store: ChatThreadStore;
@@ -543,6 +556,8 @@ interface BotRuntime {
   mediaGroupBuffer: MediaGroupBuffer<BufferedMediaGroupItem>;
   proactiveWindowBuffer: ProactiveWindowBuffer;
   inFlightProactiveEvaluations: number;
+  inFlightProactiveThreads: Set<string>;
+  pendingProactiveEvaluations: Map<string, PendingProactiveEvaluation>;
   maxConcurrentProactiveEvals: number;
   threadCoordinator: ThreadSteeringCoordinator<ThreadQueueItem>;
   shouldDetachUpdates: () => boolean;
@@ -2339,6 +2354,24 @@ async function runProactiveShadowEvaluation(
   }
 }
 
+function hasLeadingOtherUserTextMention(
+  message: Message,
+  text: string,
+  botId: number,
+): boolean {
+  const entities = message.entities ?? message.caption_entities ?? [];
+  if (entities.length === 0) {
+    return false;
+  }
+  const leadingWhitespaceLength = text.length - text.trimStart().length;
+  return entities.some(
+    (entity) =>
+      entity.type === "text_mention" &&
+      entity.offset === leadingWhitespaceLength &&
+      entity.user.id !== botId,
+  );
+}
+
 function scheduleProactiveShadowEvaluation(
   runtime: Pick<
     BotRuntime,
@@ -2348,6 +2381,8 @@ function scheduleProactiveShadowEvaluation(
     | "trackTask"
     | "proactiveWindowBuffer"
     | "inFlightProactiveEvaluations"
+    | "inFlightProactiveThreads"
+    | "pendingProactiveEvaluations"
     | "maxConcurrentProactiveEvals"
   >,
   threadKey: string,
@@ -2378,6 +2413,7 @@ function scheduleProactiveShadowEvaluation(
   let repText: string;
   let repSenderName: string;
   let repChatTitle: string | undefined;
+  let botId: number;
 
   if (item.kind === "message") {
     if (item.triggered) {
@@ -2393,6 +2429,7 @@ function scheduleProactiveShadowEvaluation(
     repText = item.text;
     repSenderName = item.senderName;
     repChatTitle = item.chatTitle;
+    botId = item.ctx.me.id;
   } else {
     const allowedItems = item.items.filter((entry) =>
       isChatIngestAllowed(runtime.options, entry.message),
@@ -2416,6 +2453,7 @@ function scheduleProactiveShadowEvaluation(
       .join("\n");
     repSenderName = rep.senderName;
     repChatTitle = getChatTitle(rep.message.chat);
+    botId = rep.ctx.me.id;
   }
 
   const senderId = resolveVerifiedSenderUserId(repMessage);
@@ -2434,19 +2472,51 @@ function scheduleProactiveShadowEvaluation(
     repText,
     repSenderName,
   );
-  if (getProactivePreFilterSkipReason(targetMessage) !== null) {
+  if (
+    getProactivePreFilterSkipReason(targetMessage) !== null ||
+    hasLeadingOtherUserTextMention(repMessage, repText, botId)
+  ) {
     return;
   }
 
+  const epoch = runtime.store.getThreadEpoch(threadKey);
   const windowSnapshot = runtime.proactiveWindowBuffer.getWindow(
     threadKey,
-    runtime.store.getThreadEpoch(threadKey),
+    epoch,
   );
   if (windowSnapshot.length === 0) {
     return;
   }
 
   const { chatId, topicId } = parseThreadKey(threadKey);
+  const evalParams: PendingProactiveEvaluation = {
+    threadKey,
+    epoch,
+    chatId,
+    topicId,
+    chatTitle: repChatTitle,
+    senderId,
+    senderName: repSenderName,
+    targetMessage,
+    windowSnapshot,
+    settings,
+  };
+
+  if (runtime.inFlightProactiveThreads.has(threadKey)) {
+    const previous = runtime.pendingProactiveEvaluations.get(threadKey);
+    runtime.pendingProactiveEvaluations.set(threadKey, evalParams);
+    if (previous) {
+      runtime.options.logger?.debug("proactive_shadow_superseded", {
+        threadKey,
+        chatId,
+        topicId,
+        supersededMessageId: previous.targetMessage.msgId,
+        messageId: targetMessage.msgId,
+      });
+    }
+    return;
+  }
+
   if (
     runtime.inFlightProactiveEvaluations >= runtime.maxConcurrentProactiveEvals
   ) {
@@ -2461,22 +2531,31 @@ function scheduleProactiveShadowEvaluation(
     return;
   }
 
+  runtime.inFlightProactiveThreads.add(threadKey);
   runtime.inFlightProactiveEvaluations += 1;
   void runtime.trackTask(
     (async () => {
+      let current: PendingProactiveEvaluation | undefined = evalParams;
       try {
-        await runProactiveShadowEvaluation(runtime, {
-          threadKey,
-          chatId,
-          topicId,
-          chatTitle: repChatTitle,
-          senderId,
-          senderName: repSenderName,
-          targetMessage,
-          windowSnapshot,
-          settings,
-        });
+        while (current) {
+          await runProactiveShadowEvaluation(runtime, current);
+          const next = runtime.pendingProactiveEvaluations.get(threadKey);
+          runtime.pendingProactiveEvaluations.delete(threadKey);
+          if (next && next.epoch === runtime.store.getThreadEpoch(threadKey)) {
+            const latestSettings =
+              runtime.options.settingsStore?.get() ?? DEFAULT_RUNTIME_SETTINGS;
+            current =
+              latestSettings.proactiveMode === "shadow" &&
+              areRepliesEnabled(runtime.options)
+                ? { ...next, settings: latestSettings }
+                : undefined;
+          } else {
+            current = undefined;
+          }
+        }
       } finally {
+        runtime.inFlightProactiveThreads.delete(threadKey);
+        runtime.pendingProactiveEvaluations.delete(threadKey);
         runtime.inFlightProactiveEvaluations = Math.max(
           0,
           runtime.inFlightProactiveEvaluations - 1,
@@ -4233,8 +4312,10 @@ export function createBot(
         scheduleProactiveShadowEvaluation(runtime, threadKey, item);
       }
     },
-    onTurn: (threadKey, initialBatch, handle) =>
-      runThreadTurn(runtime, threadKey, initialBatch, handle),
+    onTurn: (threadKey, initialBatch, handle) => {
+      runtime.pendingProactiveEvaluations.delete(threadKey);
+      return runThreadTurn(runtime, threadKey, initialBatch, handle);
+    },
     onDetachedError: (threadKey, error) => {
       if (options.logger) {
         options.logger.error("thread_update_failed", {
@@ -4296,6 +4377,8 @@ export function createBot(
     mediaGroupBuffer,
     proactiveWindowBuffer,
     inFlightProactiveEvaluations: 0,
+    inFlightProactiveThreads: new Set(),
+    pendingProactiveEvaluations: new Map(),
     maxConcurrentProactiveEvals: Math.max(
       1,
       Math.trunc(

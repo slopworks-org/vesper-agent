@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createHttpProactiveTriggerClient,
+  DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS,
   getProactivePreFilterSkipReason,
   HttpProactiveTriggerClient,
   type ProactiveActiveAction,
@@ -172,7 +173,23 @@ describe("getProactivePreFilterSkipReason", () => {
     ).toBe("no_text");
   });
 
-  test("returns null for normal human messages including non-command slashes", () => {
+  test("returns other_user_mention for messages starting with @username", () => {
+    expect(
+      getProactivePreFilterSkipReason(
+        makeMsg({ msgId: 1, text: "@alice куда идем?" }),
+      ),
+    ).toBe("other_user_mention");
+    expect(
+      getProactivePreFilterSkipReason(
+        makeMsg({ msgId: 2, text: "  @russia_putin_victory_1337, доту когда" }),
+      ),
+    ).toBe("other_user_mention");
+    expect(
+      getProactivePreFilterSkipReason(makeMsg({ msgId: 3, text: "@seaz96" })),
+    ).toBe("other_user_mention");
+  });
+
+  test("returns null for normal human messages including mid-sentence mentions, emails, and non-command slashes", () => {
     expect(
       getProactivePreFilterSkipReason(
         makeMsg({ msgId: 1, text: "Anyone up for coffee?" }),
@@ -180,6 +197,21 @@ describe("getProactivePreFilterSkipReason", () => {
     ).toBeNull();
     expect(
       getProactivePreFilterSkipReason(makeMsg({ msgId: 2, text: "/ shrugs" })),
+    ).toBeNull();
+    expect(
+      getProactivePreFilterSkipReason(
+        makeMsg({ msgId: 3, text: "Check out the post in @durov channel" }),
+      ),
+    ).toBeNull();
+    expect(
+      getProactivePreFilterSkipReason(
+        makeMsg({ msgId: 4, text: "contact alice@example.com for access" }),
+      ),
+    ).toBeNull();
+    expect(
+      getProactivePreFilterSkipReason(
+        makeMsg({ msgId: 5, text: "@ab too short to be a username" }),
+      ),
     ).toBeNull();
   });
 });
@@ -490,5 +522,9 @@ describe("HttpProactiveTriggerClient", () => {
       variant: null,
       error: "Connection refused",
     });
+  });
+
+  test("uses a 10-second default predict timeout to handle CPU-bound sidecars", () => {
+    expect(DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS).toBe(10_000);
   });
 });

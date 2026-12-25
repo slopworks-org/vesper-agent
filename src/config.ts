@@ -33,6 +33,7 @@ export interface Config {
   http: HttpConfig;
   admin?: AdminConfig | undefined;
   proactiveTriggerUrl?: string | undefined;
+  proactiveTriggerTimeoutMs?: number | undefined;
 }
 
 function readRequiredEnv(
@@ -231,6 +232,13 @@ export function loadConfig(
   const proactiveTriggerUrl = rawProactiveTriggerUrl
     ? parseProactiveTriggerUrl(rawProactiveTriggerUrl)
     : undefined;
+  const rawProactiveTriggerTimeoutMs = env.PROACTIVE_TRIGGER_TIMEOUT_MS?.trim();
+  const proactiveTriggerTimeoutMs = rawProactiveTriggerTimeoutMs
+    ? parsePositiveSafeInt(
+        rawProactiveTriggerTimeoutMs,
+        "PROACTIVE_TRIGGER_TIMEOUT_MS",
+      )
+    : undefined;
 
   const config: Config = {
     telegramBotToken,
@@ -255,6 +263,9 @@ export function loadConfig(
   }
   if (proactiveTriggerUrl !== undefined) {
     config.proactiveTriggerUrl = proactiveTriggerUrl;
+  }
+  if (proactiveTriggerTimeoutMs !== undefined) {
+    config.proactiveTriggerTimeoutMs = proactiveTriggerTimeoutMs;
   }
 
   return config;

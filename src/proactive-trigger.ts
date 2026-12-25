@@ -71,9 +71,10 @@ const VALID_PROACTIVE_ACTIONS = new Set<string>([
 
 const DEFAULT_MAX_MESSAGES_PER_THREAD = 9;
 const DEFAULT_MAX_THREADS = 500;
-const DEFAULT_PREDICT_TIMEOUT_MS = 2_500;
+export const DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS = 10_000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2_000;
 const SLASH_COMMAND_PATTERN = /^\/[a-zA-Z0-9_]+/;
+const LEADING_MENTION_PATTERN = /^@[a-zA-Z0-9_]{3,32}\b/;
 
 export function selectProactiveAction(
   probabilities: ProactiveProbabilities,
@@ -114,6 +115,9 @@ export function getProactivePreFilterSkipReason(
   }
   if (trimmed.length === 0) {
     return "no_text";
+  }
+  if (LEADING_MENTION_PATTERN.test(trimmed)) {
+    return "other_user_mention";
   }
   return null;
 }
@@ -383,7 +387,9 @@ export class HttpProactiveTriggerClient implements ProactiveTriggerClient {
     this.baseUrl = trimmed;
     this.predictTimeoutMs = Math.max(
       1,
-      Math.trunc(options.predictTimeoutMs ?? DEFAULT_PREDICT_TIMEOUT_MS),
+      Math.trunc(
+        options.predictTimeoutMs ?? DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS,
+      ),
     );
     this.healthTimeoutMs = Math.max(
       1,
