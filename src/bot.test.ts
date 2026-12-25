@@ -12158,4 +12158,235 @@ describe("proactive shadow mode", () => {
       store.close();
     }
   });
+
+  test("serializes same-thread bursts and coalesces intermediate messages into the latest window", async () => {
+    const debugLogs: Array<{ msg: string; fields?: LogFields | undefined }> =
+      [];
+    const logger: Logger = {
+      debug: (msg, fields) => debugLogs.push({ msg, fields }),
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    };
+
+    const resolvers: Array<() => void> = [];
+    const { bot, store, proactiveStore, predictCalls } = createShadowHarness({
+      logger,
+      maxConcurrentProactiveEvals: 2,
+      predictFn: () =>
+        new Promise<ProactivePredictResult>((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              action: "reply_social",
+              probabilities: {
+                react: 0.1,
+                reply_world: 0.08,
+                reply_memory: 0.12,
+                reply_social: 0.71,
+              },
+              skippedReason: null,
+              latencyMs: 15,
+              variant: "tiny-v1",
+            }),
+          );
+        }),
+    });
+
+    try {
+      // Send 4 rapid messages in the same group while eval #1 is in flight
+      for (let i = 1; i <= 4; i += 1) {
+        await bot.handleUpdate(
+          createGroupTextUpdate({
+            updateId: i,
+            messageId: i,
+            chatId: -1001,
+            from: { id: 100 + i, first_name: `User${i}` },
+            text: `Same-thread burst ${i}`,
+          }),
+        );
+      }
+
+      // Only 1 HTTP call in flight for this thread; intermediate #2 and #3 superseded
+      expect(predictCalls).toHaveLength(1);
+      expect(predictCalls[0]!.messages.map((m) => m.msgId)).toEqual([1]);
+      expect(
+        debugLogs.filter((l) => l.msg === "proactive_shadow_superseded"),
+      ).toHaveLength(2);
+      expect(
+        debugLogs.filter((l) => l.msg === "proactive_shadow_dropped_busy"),
+      ).toHaveLength(0);
+
+      // Finish eval #1 -> should immediately run the latest message (#4) with full window [1,2,3,4]
+      resolvers.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(predictCalls).toHaveLength(2);
+      expect(predictCalls[1]!.messages.map((m) => m.msgId)).toEqual([
+        1, 2, 3, 4,
+      ]);
+
+      resolvers.shift()!();
+      await bot.stop();
+
+      const summary = proactiveStore.getSummary();
+      expect(summary.errorCount).toBe(0);
+      expect(summary.triggeredCount).toBe(2);
+    } finally {
+      for (const resolve of resolvers.splice(0)) {
+        resolve();
+      }
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("discards a pending coalesced shadow evaluation when an explicit bot trigger or thread clear happens", async () => {
+    const resolvers: Array<() => void> = [];
+    const { bot, store, predictCalls } = createShadowHarness({
+      predictFn: () =>
+        new Promise<ProactivePredictResult>((resolve) => {
+          resolvers.push(() =>
+            resolve({
+              action: "silent",
+              probabilities: {
+                react: 0.05,
+                reply_world: 0.05,
+                reply_memory: 0.05,
+                reply_social: 0.05,
+              },
+              skippedReason: null,
+              latencyMs: 10,
+              variant: "tiny-v1",
+            }),
+          );
+        }),
+    });
+
+    try {
+      // Msg 1 starts in-flight eval; Msg 2 queues as pending
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 1,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "First passive message",
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 2,
+          chatId: -1001,
+          from: { id: 102, first_name: "Bob" },
+          text: "Queued passive message",
+        }),
+      );
+      expect(predictCalls).toHaveLength(1);
+
+      // Explicit bot trigger clears the pending shadow eval for this thread
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 3,
+          chatId: -1001,
+          from: { id: 103, first_name: "Cara" },
+          text: "@vesper_agent_bot help us out",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+
+      // Release eval #1 -> pending msg #2 should NOT run
+      resolvers.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(predictCalls).toHaveLength(1);
+
+      // Also verify clearThread discards pre-clear pending eval
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 4,
+          chatId: -1001,
+          from: { id: 101, first_name: "Alice" },
+          text: "Before clear in-flight",
+        }),
+      );
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 5,
+          messageId: 5,
+          chatId: -1001,
+          from: { id: 102, first_name: "Bob" },
+          text: "Before clear pending",
+        }),
+      );
+      store.clearThread("-1001");
+      resolvers.shift()!();
+      await bot.stop();
+
+      expect(predictCalls).toHaveLength(2);
+    } finally {
+      for (const resolve of resolvers.splice(0)) {
+        resolve();
+      }
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("skips messages starting with another user's @mention or text_mention as proactive targets while keeping them in context", async () => {
+    const { bot, store, predictCalls } = createShadowHarness();
+
+    try {
+      // Leading @username mention to another user -> skipped as target
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          from: { id: 101, first_name: "Alice" },
+          text: "@bob_dev when are you joining?",
+          entities: [{ type: "mention", offset: 0, length: 8 }],
+        }),
+      );
+
+      // Leading text_mention to another user -> skipped as target
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 2,
+          messageId: 11,
+          from: { id: 101, first_name: "Alice" },
+          text: "Bob did you see that?",
+          entities: [
+            {
+              type: "text_mention",
+              offset: 0,
+              length: 3,
+              user: { id: 102, is_bot: false, first_name: "Bob" },
+            },
+          ],
+        }),
+      );
+
+      // Mid-sentence @mention -> still evaluated, and sees both prior messages in context
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 12,
+          from: { id: 103, first_name: "Cara" },
+          text: "Did anyone check the update from @durov today?",
+          entities: [{ type: "mention", offset: 33, length: 6 }],
+        }),
+      );
+
+      await bot.stop();
+
+      expect(predictCalls).toHaveLength(1);
+      expect(predictCalls[0]!.messages.map((m) => m.msgId)).toEqual([
+        10, 11, 12,
+      ]);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
 });

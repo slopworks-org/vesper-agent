@@ -113,7 +113,10 @@ async function main(): Promise<void> {
   const mcpStore = new McpServerStore(store.getDatabase());
   const proactiveStore = new ProactiveTriggerStore(store.getDatabase());
   const proactiveTriggerClient = config.proactiveTriggerUrl
-    ? createHttpProactiveTriggerClient({ baseUrl: config.proactiveTriggerUrl })
+    ? createHttpProactiveTriggerClient({
+        baseUrl: config.proactiveTriggerUrl,
+        predictTimeoutMs: config.proactiveTriggerTimeoutMs,
+      })
     : undefined;
   const toolRegistry = createToolRegistry({
     getPolicy: () => toToolsRuntimePolicy(settingsStore.get()),

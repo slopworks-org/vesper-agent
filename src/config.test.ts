@@ -371,4 +371,30 @@ describe("loadConfig", () => {
       ).toThrow("PROACTIVE_TRIGGER_URL");
     }
   });
+
+  test("parses optional PROACTIVE_TRIGGER_TIMEOUT_MS and rejects invalid values", () => {
+    const blank = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      PROACTIVE_TRIGGER_TIMEOUT_MS: "   ",
+    });
+    expect("proactiveTriggerTimeoutMs" in blank).toBe(false);
+
+    const custom = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      PROACTIVE_TRIGGER_TIMEOUT_MS: " 15000 ",
+    });
+    expect(custom.proactiveTriggerTimeoutMs).toBe(15_000);
+
+    for (const invalid of ["0", "-100", "2.5", "abc"]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          PROACTIVE_TRIGGER_TIMEOUT_MS: invalid,
+        }),
+      ).toThrow("PROACTIVE_TRIGGER_TIMEOUT_MS");
+    }
+  });
 });
