@@ -82,6 +82,8 @@ async function main(): Promise<void> {
     compactionModel: config.openRouterCompactionModel,
     adminEnabled: Boolean(config.admin),
     proactiveTriggerConfigured: Boolean(config.proactiveTriggerUrl),
+    karmaSidecarConfigured: Boolean(config.karmaSidecarUrl),
+    karmaEvaluatorMode: config.karmaEvaluatorMode,
     httpHost: config.http.host,
     httpPort: config.http.port,
     updateMode: "long-polling",
@@ -157,6 +159,10 @@ async function main(): Promise<void> {
   const karmaStore = new KarmaStore(store.getDatabase());
   const karmaEvaluator = createKarmaEvaluator({
     apiKey: config.openRouterApiKey,
+    sidecarUrl: config.karmaSidecarUrl,
+    sidecarTimeoutMs: config.karmaSidecarTimeoutMs,
+    mode: config.karmaEvaluatorMode,
+    gateThreshold: config.karmaGateThreshold,
     getSettings: () => {
       const live = settingsStore.get();
       return {
