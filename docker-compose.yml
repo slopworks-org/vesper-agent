@@ -22,7 +22,7 @@ services:
     build: ./sidecar/chat-trigger
     restart: unless-stopped
     environment:
-      TRIGGER_MODEL_VARIANT: ${TRIGGER_MODEL_VARIANT:-rumodernbert-base}
+      TRIGGER_MODEL_VARIANT: ${TRIGGER_MODEL_VARIANT:-rubert-tiny2}
       TRIGGER_CPU_THREADS: ${TRIGGER_CPU_THREADS:-2}
       HF_HOME: /cache/hf
     volumes:

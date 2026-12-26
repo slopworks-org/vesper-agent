@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildHydratedProactiveWindowMessages,
   createHttpProactiveTriggerClient,
   DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS,
   getProactivePreFilterSkipReason,
   HttpProactiveTriggerClient,
+  mergeTextWithVoiceTranscript,
   type ProactiveActiveAction,
   type ProactiveProbabilities,
   type ProactiveThresholds,
@@ -11,6 +13,7 @@ import {
   type ProactiveWindowMessage,
   selectProactiveAction,
 } from "./proactive-trigger.ts";
+import type { StoredProactiveWindowEvent } from "./thread-store.ts";
 
 function makeMsg(
   overrides: Partial<ProactiveWindowMessage> & { msgId: number },
@@ -302,6 +305,449 @@ describe("ProactiveWindowBuffer", () => {
     buffer.updateMessageText("-1002", 10, "edited-after-clear", 4);
     expect(buffer.getWindow("-1002", 4)).toEqual([]);
     expect(buffer.getWindow("-1002", 3)).toEqual([]);
+  });
+
+  test("hydrates cold threads once per epoch, bounds entries, and merges voice transcripts idempotently", () => {
+    const buffer = new ProactiveWindowBuffer({
+      maxMessagesPerThread: 3,
+      maxThreads: 2,
+    });
+
+    expect(buffer.hasThread("-1001", 1)).toBe(false);
+    buffer.hydrate(
+      "-1001",
+      [
+        makeMsg({ msgId: 1, text: "m1" }),
+        makeMsg({ msgId: 2, text: "m2" }),
+        makeMsg({ msgId: 3, text: "", media: "voice_message" }),
+        makeMsg({ msgId: 4, text: "caption", media: "voice_message" }),
+      ],
+      1,
+    );
+    expect(buffer.hasThread("-1001", 1)).toBe(true);
+    expect(buffer.hasThread("-1001", 2)).toBe(false);
+    // Bounded to latest 3 messages
+    expect(buffer.getWindow("-1001", 1).map((m) => m.msgId)).toEqual([2, 3, 4]);
+
+    // Second hydrate at same epoch is a no-op
+    buffer.hydrate("-1001", [makeMsg({ msgId: 99, text: "ignored" })], 1);
+    expect(buffer.getWindow("-1001", 1).map((m) => m.msgId)).toEqual([2, 3, 4]);
+
+    // Merge voice transcripts into empty and captioned voice messages (idempotent)
+    buffer.mergeVoiceTranscript("-1001", 3, "hello from voice", 1);
+    buffer.mergeVoiceTranscript("-1001", 3, "hello from voice", 1);
+    buffer.mergeVoiceTranscript("-1001", 4, "spoken details", 1);
+    buffer.mergeVoiceTranscript("-1001", 4, "spoken details", 1);
+    expect(buffer.getWindow("-1001", 1).map((m) => [m.msgId, m.text])).toEqual([
+      [2, "m2"],
+      [3, "hello from voice"],
+      [4, "caption\nspoken details"],
+    ]);
+
+    // Hydrate at newer epoch replaces stale entries
+    buffer.hydrate("-1001", [makeMsg({ msgId: 50, text: "post-compact" })], 2);
+    expect(buffer.getWindow("-1001", 2).map((m) => m.msgId)).toEqual([50]);
+  });
+
+  test("drops stale thread on epoch mismatch in getWindow, updateMessageText, and mergeVoiceTranscript so re-hydration succeeds", () => {
+    const buffer = new ProactiveWindowBuffer({ maxMessagesPerThread: 5 });
+
+    // 1. getWindow on newer epoch deletes stale entry instead of marking new epoch as hydrated
+    buffer.push("-1001", makeMsg({ msgId: 1, text: "old-epoch" }), 1);
+    expect(buffer.getWindow("-1001", 2)).toEqual([]);
+    expect(buffer.hasThread("-1001", 2)).toBe(false);
+    buffer.hydrate(
+      "-1001",
+      [makeMsg({ msgId: 2, text: "retained-tail-after-compaction" })],
+      2,
+    );
+    expect(buffer.hasThread("-1001", 2)).toBe(true);
+    expect(buffer.getWindow("-1001", 2).map((m) => [m.msgId, m.text])).toEqual([
+      [2, "retained-tail-after-compaction"],
+    ]);
+
+    // 2. updateMessageText on newer epoch deletes stale entry so hydration still runs
+    buffer.push("-1002", makeMsg({ msgId: 10, text: "old" }), 1);
+    buffer.updateMessageText("-1002", 10, "edited", 2);
+    expect(buffer.hasThread("-1002", 2)).toBe(false);
+    buffer.hydrate("-1002", [makeMsg({ msgId: 11, text: "hydrated-2" })], 2);
+    expect(buffer.getWindow("-1002", 2).map((m) => [m.msgId, m.text])).toEqual([
+      [11, "hydrated-2"],
+    ]);
+
+    // 3. mergeVoiceTranscript on newer epoch deletes stale entry so hydration still runs
+    buffer.push("-1003", makeMsg({ msgId: 20, text: "" }), 1);
+    buffer.mergeVoiceTranscript("-1003", 20, "late transcript", 2);
+    expect(buffer.hasThread("-1003", 2)).toBe(false);
+    buffer.hydrate("-1003", [makeMsg({ msgId: 21, text: "hydrated-3" })], 2);
+    expect(buffer.getWindow("-1003", 2).map((m) => [m.msgId, m.text])).toEqual([
+      [21, "hydrated-3"],
+    ]);
+  });
+});
+
+function makeStoredEvent(
+  overrides: Partial<StoredProactiveWindowEvent> & { seq: number },
+): StoredProactiveWindowEvent {
+  return {
+    kind: "message",
+    role: "user",
+    content: `Alice: msg-${overrides.seq}`,
+    telegramMessageId: 100 + overrides.seq,
+    replyToMessageId: null,
+    senderId: 101,
+    senderName: "Alice",
+    createdAt: 1_700_000_000_000 + overrides.seq * 1000,
+    primaryAttachmentKind: null,
+    hasPrimaryVoice: false,
+    primaryVoiceFileUniqueId: null,
+    primaryVoiceTranscript: null,
+    ...overrides,
+  };
+}
+
+describe("buildHydratedProactiveWindowMessages", () => {
+  test("reconstructs user and assistant messages, strips synthetic media cues, applies edits, and resolves cached voices", () => {
+    const events: StoredProactiveWindowEvent[] = [
+      // Orphan edit for an evicted message is ignored
+      makeStoredEvent({
+        seq: 1,
+        kind: "edit",
+        telegramMessageId: 50,
+        content: "Alice (edited): too old",
+      }),
+      makeStoredEvent({
+        seq: 2,
+        telegramMessageId: 101,
+        content: "Alice: initial draft",
+      }),
+      makeStoredEvent({
+        seq: 3,
+        kind: "edit",
+        telegramMessageId: 101,
+        content: "Alice (edited): revised draft",
+      }),
+      makeStoredEvent({
+        seq: 4,
+        telegramMessageId: 102,
+        senderId: 202,
+        senderName: "Bob",
+        replyToMessageId: 101,
+        content:
+          'Bob (forwarded from Carol (hidden user), 2026-01-01; reply to Alice: "quoted \\"ok)\\""): [photo 1/2] [replied photo] Check [RFC] notes',
+        primaryAttachmentKind: "photo",
+      }),
+      makeStoredEvent({
+        seq: 5,
+        kind: "assistant",
+        role: "assistant",
+        telegramMessageId: 900,
+        replyToMessageId: 102,
+        senderId: null,
+        senderName: null,
+        content: "Looks good!",
+      }),
+      makeStoredEvent({
+        seq: 6,
+        telegramMessageId: 103,
+        senderId: 303,
+        senderName: "Cara",
+        content: "Cara:",
+        hasPrimaryVoice: true,
+        primaryVoiceFileUniqueId: "voice-u1",
+        primaryVoiceTranscript: null,
+      }),
+      makeStoredEvent({
+        seq: 7,
+        telegramMessageId: 104,
+        senderId: 303,
+        senderName: "Cara",
+        content: "Cara: [GIF]",
+      }),
+    ];
+
+    const hydrated = buildHydratedProactiveWindowMessages(events, {
+      botId: 999,
+      maxMessages: 8,
+      resolveCachedVoiceTranscript: (uid) =>
+        uid === "voice-u1" ? "cached voice text" : null,
+    });
+
+    expect(hydrated).toEqual([
+      {
+        msgId: 101,
+        ts: 1_700_000_002,
+        senderId: "101",
+        text: "revised draft",
+        isBot: false,
+        replyToId: null,
+        replyToText: null,
+        media: null,
+        stickerEmoji: null,
+        forwarded: false,
+      },
+      {
+        msgId: 102,
+        ts: 1_700_000_004,
+        senderId: "202",
+        text: "Check [RFC] notes",
+        isBot: false,
+        replyToId: 101,
+        replyToText: 'quoted "ok)"',
+        media: "photo",
+        stickerEmoji: null,
+        forwarded: true,
+      },
+      {
+        msgId: 900,
+        ts: 1_700_000_005,
+        senderId: "999",
+        text: "Looks good!",
+        isBot: true,
+        replyToId: 102,
+        replyToText: null,
+        media: null,
+        stickerEmoji: null,
+        forwarded: false,
+      },
+      {
+        msgId: 103,
+        ts: 1_700_000_006,
+        senderId: "303",
+        text: "cached voice text",
+        isBot: false,
+        replyToId: null,
+        replyToText: null,
+        media: "voice_message",
+        stickerEmoji: null,
+        forwarded: false,
+      },
+      {
+        msgId: 104,
+        ts: 1_700_000_007,
+        senderId: "303",
+        text: "",
+        isBot: false,
+        replyToId: null,
+        replyToText: null,
+        media: "animation",
+        stickerEmoji: null,
+        forwarded: false,
+      },
+    ]);
+    expect(mergeTextWithVoiceTranscript("  ", "spoken")).toBe("spoken");
+    expect(mergeTextWithVoiceTranscript("note", "spoken")).toBe("note\nspoken");
+    expect(mergeTextWithVoiceTranscript("note\nspoken", "spoken")).toBe(
+      "note\nspoken",
+    );
+  });
+
+  test("caps hydrated history to maxMessages most recent entries", () => {
+    const events: StoredProactiveWindowEvent[] = Array.from(
+      { length: 12 },
+      (_, idx) =>
+        makeStoredEvent({
+          seq: idx + 1,
+          telegramMessageId: idx + 1,
+          content: `Alice: line ${idx + 1}`,
+        }),
+    );
+    const hydrated = buildHydratedProactiveWindowMessages(events, {
+      maxMessages: 8,
+    });
+    expect(hydrated.map((m) => m.msgId)).toEqual([5, 6, 7, 8, 9, 10, 11, 12]);
+  });
+
+  test("preserves existing voice transcript when hydrating caption-only edits and replaces it on new voice", () => {
+    const events: StoredProactiveWindowEvent[] = [
+      makeStoredEvent({
+        seq: 1,
+        telegramMessageId: 201,
+        senderId: 101,
+        senderName: "Cara",
+        content: "Cara: initial caption",
+        hasPrimaryVoice: true,
+        primaryVoiceFileUniqueId: "v-1",
+        primaryVoiceTranscript: "spoken original",
+      }),
+      // Caption edit without replacing the underlying voice audio
+      makeStoredEvent({
+        seq: 2,
+        kind: "edit",
+        telegramMessageId: 201,
+        senderId: 101,
+        senderName: "Cara",
+        content: "Cara (edited): updated caption",
+        hasPrimaryVoice: false,
+        primaryVoiceFileUniqueId: null,
+        primaryVoiceTranscript: null,
+      }),
+      // Second caption edit clearing the caption completely
+      makeStoredEvent({
+        seq: 3,
+        kind: "edit",
+        telegramMessageId: 201,
+        senderId: 101,
+        senderName: "Cara",
+        content: "Cara (edited):",
+        hasPrimaryVoice: false,
+        primaryVoiceFileUniqueId: null,
+        primaryVoiceTranscript: null,
+      }),
+      // Separate voice message whose edit replaces the voice itself
+      makeStoredEvent({
+        seq: 4,
+        telegramMessageId: 202,
+        senderId: 102,
+        senderName: "Dan",
+        content: "Dan:",
+        hasPrimaryVoice: true,
+        primaryVoiceFileUniqueId: "v-old",
+        primaryVoiceTranscript: "old audio",
+      }),
+      makeStoredEvent({
+        seq: 5,
+        kind: "edit",
+        telegramMessageId: 202,
+        senderId: 102,
+        senderName: "Dan",
+        content: "Dan (edited): new caption",
+        hasPrimaryVoice: true,
+        primaryVoiceFileUniqueId: "v-new",
+        primaryVoiceTranscript: "new audio",
+      }),
+    ];
+
+    const hydrated = buildHydratedProactiveWindowMessages(events);
+    expect(hydrated.map((m) => [m.msgId, m.text, m.media])).toEqual([
+      [201, "spoken original", "voice_message"],
+      [202, "new caption\nnew audio", "voice_message"],
+    ]);
+
+    // Also check single caption edit preserves both updated caption and transcript
+    const afterFirstEdit = buildHydratedProactiveWindowMessages(
+      events.slice(0, 2),
+    );
+    expect(afterFirstEdit[0]).toMatchObject({
+      msgId: 201,
+      text: "updated caption\nspoken original",
+      media: "voice_message",
+    });
+  });
+
+  test("parses sender prefixes and annotations with smileys, unmatched parens/quotes, external replies, and preview cues", () => {
+    const events: StoredProactiveWindowEvent[] = [
+      // Sender name with smiley + reply target with smiley and quoted excerpt
+      makeStoredEvent({
+        seq: 1,
+        telegramMessageId: 301,
+        senderId: 1,
+        senderName: "Alice :)",
+        replyToMessageId: 200,
+        content: 'Alice :) (reply to Bob :): "hey :)"): body with (parens): ok',
+      }),
+      // Sender name needing sanitizePromptLabel normalization + unmatched '(' in reply target name
+      makeStoredEvent({
+        seq: 2,
+        telegramMessageId: 302,
+        senderId: 2,
+        senderName: "Alice [Admin]",
+        replyToMessageId: 201,
+        content:
+          'Alice (Admin) (reply to Bob (dev: "check this"): [image (preview)] [replied image (preview)] caption text',
+      }),
+      // Unmatched '"' in reply target name (both with and without quote excerpt)
+      makeStoredEvent({
+        seq: 3,
+        telegramMessageId: 303,
+        senderId: 3,
+        senderName: 'Cara "C',
+        replyToMessageId: 202,
+        content: 'Cara "C (reply to Bob "Boss: "quoted text"): hello',
+      }),
+      makeStoredEvent({
+        seq: 4,
+        telegramMessageId: 304,
+        senderId: 3,
+        senderName: 'Cara "C',
+        replyToMessageId: 203,
+        content: 'Cara "C (reply to Bob "Boss): no excerpt here',
+      }),
+      // Mixed reply to voice + external reply with quote must NOT leak external quote into replyToText
+      makeStoredEvent({
+        seq: 5,
+        telegramMessageId: 305,
+        senderId: 4,
+        senderName: "Dan",
+        replyToMessageId: 204,
+        content:
+          'Dan (reply to Eve :) [voice 0:12]; external reply to Frank, 2026-01-01: "external quote"): [external replied image (preview)] reply body',
+      }),
+      // Mixed reply with its own quote + external reply with quote keeps only local reply quote
+      makeStoredEvent({
+        seq: 6,
+        telegramMessageId: 306,
+        senderId: 4,
+        senderName: "Dan",
+        replyToMessageId: 205,
+        content:
+          'Dan (forwarded from Grace :), 2026-01-02; reply to Eve: "local quote"; external reply to Frank, 2026-01-01: "external quote"): final text',
+      }),
+    ];
+
+    const hydrated = buildHydratedProactiveWindowMessages(events);
+    expect(
+      hydrated.map((m) => ({
+        msgId: m.msgId,
+        text: m.text,
+        replyToText: m.replyToText,
+        media: m.media,
+        forwarded: m.forwarded,
+      })),
+    ).toEqual([
+      {
+        msgId: 301,
+        text: "body with (parens): ok",
+        replyToText: "hey :)",
+        media: null,
+        forwarded: false,
+      },
+      {
+        msgId: 302,
+        text: "caption text",
+        replyToText: "check this",
+        media: "file",
+        forwarded: false,
+      },
+      {
+        msgId: 303,
+        text: "hello",
+        replyToText: "quoted text",
+        media: null,
+        forwarded: false,
+      },
+      {
+        msgId: 304,
+        text: "no excerpt here",
+        replyToText: null,
+        media: null,
+        forwarded: false,
+      },
+      {
+        msgId: 305,
+        text: "reply body",
+        replyToText: null,
+        media: null,
+        forwarded: false,
+      },
+      {
+        msgId: 306,
+        text: "final text",
+        replyToText: "local quote",
+        media: null,
+        forwarded: true,
+      },
+    ]);
   });
 });
 

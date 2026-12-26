@@ -67,6 +67,22 @@ interface ThreadRecentEvent {
   createdAt: number;
 }
 
+export interface StoredProactiveWindowEvent {
+  seq: number;
+  kind: ChatEventKind;
+  role: ChatEventRole;
+  content: string;
+  telegramMessageId: number | null;
+  replyToMessageId: number | null;
+  senderId: number | null;
+  senderName: string | null;
+  createdAt: number;
+  primaryAttachmentKind: ImageAttachmentKind | null;
+  hasPrimaryVoice: boolean;
+  primaryVoiceFileUniqueId: string | null;
+  primaryVoiceTranscript: string | null;
+}
+
 export interface ThreadDetail extends ThreadSummary {
   activeArchive: StoredCompaction | null;
   activeEpisodes: StoredCompaction[];
@@ -285,6 +301,22 @@ interface RecentEventRow {
   content: string;
   created_at: number;
   attachment_count: number;
+}
+
+interface RecentWindowEventRow {
+  seq: number;
+  kind: ChatEventKind;
+  role: ChatEventRole;
+  content: string;
+  telegram_message_id: number | null;
+  reply_to_message_id: number | null;
+  sender_id: number | null;
+  sender_name: string | null;
+  created_at: number;
+  primary_attachment_kind: ImageAttachmentKind | null;
+  has_primary_voice: number | null;
+  primary_voice_file_unique_id: string | null;
+  primary_voice_transcript: string | null;
 }
 
 interface KnownUserRow {
@@ -558,6 +590,10 @@ export class ChatThreadStore {
   >;
   private readonly selectRecentEventsStmt: Statement<
     RecentEventRow,
+    [string, number, number]
+  >;
+  private readonly selectRecentWindowEventsStmt: Statement<
+    RecentWindowEventRow,
     [string, number, number]
   >;
   private readonly selectAttachmentsStmt: Statement<
@@ -1047,6 +1083,60 @@ export class ChatThreadStore {
           FROM chat_event_attachments a
           WHERE a.event_seq = e.seq AND a.superseded_by_seq IS NULL
         ) AS attachment_count
+      FROM chat_events e
+      WHERE e.thread_key = ? AND e.seq >= ?
+      ORDER BY e.seq DESC
+      LIMIT ?
+    `);
+
+    this.selectRecentWindowEventsStmt = this.db.prepare(`
+      SELECT
+        e.seq,
+        e.kind,
+        e.role,
+        e.content,
+        e.telegram_message_id,
+        e.reply_to_message_id,
+        e.sender_id,
+        e.sender_name,
+        e.created_at,
+        (
+          SELECT a.kind
+          FROM chat_event_attachments a
+          WHERE a.event_seq = e.seq
+            AND a.superseded_by_seq IS NULL
+            AND (a.source_role IS NULL OR a.source_role = 'primary')
+          ORDER BY a.sort_order ASC, a.id ASC
+          LIMIT 1
+        ) AS primary_attachment_kind,
+        (
+          SELECT 1
+          FROM chat_event_voices v
+          WHERE v.event_seq = e.seq
+            AND v.superseded_by_seq IS NULL
+            AND v.source_role = 'primary'
+          LIMIT 1
+        ) AS has_primary_voice,
+        (
+          SELECT v.file_unique_id
+          FROM chat_event_voices v
+          WHERE v.event_seq = e.seq
+            AND v.superseded_by_seq IS NULL
+            AND v.source_role = 'primary'
+          ORDER BY v.id ASC
+          LIMIT 1
+        ) AS primary_voice_file_unique_id,
+        (
+          SELECT v.transcript_text
+          FROM chat_event_voices v
+          WHERE v.event_seq = e.seq
+            AND v.superseded_by_seq IS NULL
+            AND v.source_role = 'primary'
+            AND v.transcript_status = 'done'
+            AND v.transcript_text IS NOT NULL
+          ORDER BY v.id ASC
+          LIMIT 1
+        ) AS primary_voice_transcript
       FROM chat_events e
       WHERE e.thread_key = ? AND e.seq >= ?
       ORDER BY e.seq DESC
@@ -1842,6 +1932,40 @@ export class ChatThreadStore {
   getThreadEpoch(threadKey: string): number {
     const thread = this.selectThreadStmt.get(threadKey);
     return thread?.epoch ?? 1;
+  }
+
+  getRecentWindowEvents(
+    threadKey: string,
+    limit = 32,
+  ): { epoch: number; events: StoredProactiveWindowEvent[] } {
+    const safeLimit = Math.max(1, Math.floor(limit));
+    return this.db.transaction(() => {
+      const thread = this.selectThreadStmt.get(threadKey);
+      if (!thread) {
+        return { epoch: 1, events: [] };
+      }
+      const rows = this.selectRecentWindowEventsStmt
+        .all(threadKey, thread.start_seq, safeLimit)
+        .toReversed();
+      return {
+        epoch: thread.epoch,
+        events: rows.map((row) => ({
+          seq: row.seq,
+          kind: row.kind,
+          role: row.role,
+          content: row.content,
+          telegramMessageId: row.telegram_message_id,
+          replyToMessageId: row.reply_to_message_id,
+          senderId: row.sender_id,
+          senderName: row.sender_name,
+          createdAt: row.created_at,
+          primaryAttachmentKind: row.primary_attachment_kind,
+          hasPrimaryVoice: row.has_primary_voice !== null,
+          primaryVoiceFileUniqueId: row.primary_voice_file_unique_id,
+          primaryVoiceTranscript: row.primary_voice_transcript,
+        })),
+      };
+    })();
   }
 
   getLastAssistantSeqInEpoch(threadKey: string): number | null {

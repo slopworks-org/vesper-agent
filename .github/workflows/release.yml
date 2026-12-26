@@ -117,6 +117,6 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            PRELOAD_MODEL_VARIANT=rumodernbert-base
+            PRELOAD_MODEL_VARIANT=rubert-tiny2
           cache-from: type=gha,scope=chat-trigger
           cache-to: type=gha,mode=max,scope=chat-trigger,ignore-error=true
