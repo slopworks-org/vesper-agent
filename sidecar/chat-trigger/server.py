@@ -2,6 +2,10 @@
 """
 CPU-only HTTP inference sidecar for the proactive group-chat trigger classifier.
 
+Supports both v1 (TargetCrossEncoder) and v2 (TargetCrossEncoderV2 with
+AttentionPool, inline reply resolution, metadata-excluded target_mask,
+structural dialog features, and Platt/temperature logit calibration).
+
 Preprocessing, formatting, and ONNX INT8 inference logic adapted from
 slopworks/chat-trigger (https://huggingface.co/slopworks/chat-trigger),
 licensed under Apache-2.0.
@@ -30,8 +34,50 @@ from urllib.parse import urlparse
 
 ACTIVE_CLASSES = ("react", "reply_world", "reply_memory", "reply_social")
 
+EXPLICIT_SPECIAL_TOKENS = frozenset(
+    {
+        "[PAD]",
+        "[UNK]",
+        "[CLS]",
+        "[SEP]",
+        "[MASK]",
+        "<pad>",
+        "<unk>",
+        "<s>",
+        "</s>",
+        "<mask>",
+    }
+)
+
+NUM_STRUCT_FEATS = 10
+STRUCT_FEAT_NAMES = (
+    "is_reply_to_other_human",
+    "is_reply_to_bot",
+    "is_reply_to_self_or_outside",
+    "dyad_ping_pong",
+    "same_author_streak",
+    "log_gap_prev",
+    "bot_recency",
+    "has_qmark",
+    "target_or_parent_opaque_media",
+    "recent_ctx_opaque_media",
+)
+
 # Exact media tokens expected by the trained slopworks/chat-trigger model.
-# Do not translate: the encoder was trained on these literal strings.
+# Do not translate: the encoder and structural feature extractor match these
+# literal strings.
+OPAQUE_MEDIA_KEYWORDS = (
+    "фото",
+    "видео",
+    "стикер",
+    "кружок",
+    "голосовое",
+    "photo",
+    "video",
+    "sticker",
+    "voice",
+)
+
 MEDIA_LABELS = {
     "photo": "фото",
     "sticker": "стикер",
@@ -45,12 +91,15 @@ MEDIA_LABELS = {
     "location": "локация",
 }
 
+# Supports both English and Russian time-unit suffixes used in the model format.
+GAP_TOKEN_RE = re.compile(r"\+(\d+)(s|m|h|d|с|м|ч|д)\b")
+
 MAX_BODY_BYTES = 256 * 1024
 REQUEST_TIMEOUT_SEC = 10
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8788
 DEFAULT_MODEL_REPO = "slopworks/chat-trigger"
-DEFAULT_MODEL_VARIANT = "rumodernbert-base"
+DEFAULT_MODEL_VARIANT = "rubert-tiny2"
 DEFAULT_CPU_THREADS = 2
 DEFAULT_HF_HOME = "/cache/hf"
 DEFAULT_PRELOAD_DIR = "/opt/chat-trigger-models"
@@ -140,6 +189,41 @@ def format_gap(sec: int | None) -> str:
     return f"+{sec // 86400}d"
 
 
+def parse_gap_sec(gap_str: str) -> int:
+    """Parse normalized gap token(s) like '+9s', '+1h 20m', '+2d' into seconds."""
+    if not gap_str:
+        return 0
+    total = 0
+    mult = {"s": 1, "с": 1, "m": 60, "м": 60, "h": 3600, "ч": 3600, "d": 86400, "д": 86400}
+    for val, unit in GAP_TOKEN_RE.findall(gap_str):
+        total += int(val) * mult[unit]
+    return total
+
+
+def _clean_reply_snippet(text: str, max_chars: int = 60) -> str:
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    if not s:
+        return ""
+    # Replace brackets so the TARGET metadata closing ']' is always unambiguous.
+    s = s.replace("[", "(").replace("]", ")").replace("«", '"').replace("»", '"')
+    if len(s) > max_chars:
+        s = s[:max_chars].rstrip() + "…"
+    return s
+
+
+def _has_opaque_media(tags: Sequence[str], snippet: str = "") -> bool:
+    for t in tags:
+        tl = t.lower()
+        if any(k in tl for k in OPAQUE_MEDIA_KEYWORDS):
+            return True
+    if snippet:
+        sl = snippet.strip().lower()
+        for k in OPAQUE_MEDIA_KEYWORDS:
+            if sl.startswith(f"({k}") or sl.startswith(f"[{k}") or f"({k})" in sl or f"[{k}]" in sl:
+                return True
+    return False
+
+
 def _msg_tags(m: ChatMessage) -> list[str]:
     tags: list[str] = []
     if m.forwarded:
@@ -154,16 +238,90 @@ def _msg_tags(m: ChatMessage) -> list[str]:
     return tags
 
 
-def format_window_pair(
+def compute_struct_feats(
+    ctx_speakers: Sequence[str],
+    ctx_tags: Sequence[Sequence[str]],
+    target_speaker: str,
+    target_tags: Sequence[str],
+    target_body: str,
+    target_gap_sec: int,
+    target_reply_rel: int | None,
+    target_reply_outside: bool,
+    target_reply_ext_snippet: str = "",
+) -> list[float]:
+    """Deterministic 10-dim structural dialog feature vector shared by train & inference."""
+    feats = [0.0] * NUM_STRUCT_FEATS
+    n_ctx = len(ctx_speakers)
+
+    parent_speaker: str | None = None
+    parent_tags: Sequence[str] = ()
+    if target_reply_rel is not None:
+        p_idx = n_ctx + target_reply_rel
+        if 0 <= p_idx < n_ctx:
+            parent_speaker = ctx_speakers[p_idx]
+            parent_tags = ctx_tags[p_idx]
+
+    # 0: is_reply_to_other_human
+    if parent_speaker is not None and parent_speaker != target_speaker and parent_speaker != "BOT":
+        feats[0] = 1.0
+    # 1: is_reply_to_bot
+    if parent_speaker == "BOT":
+        feats[1] = 1.0
+    # 2: is_reply_to_self_or_outside
+    if (parent_speaker is not None and parent_speaker == target_speaker) or target_reply_outside:
+        feats[2] = 1.0
+
+    # 3: dyad_ping_pong over last up to 4 messages (ctx[-3:] + target)
+    recent_sp = list(ctx_speakers[-3:]) + [target_speaker]
+    if len(recent_sp) >= 2 and "BOT" not in recent_sp and len(set(recent_sp)) == 2:
+        alternations = sum(1 for a, b in zip(recent_sp, recent_sp[1:]) if a != b)
+        feats[3] = alternations / float(len(recent_sp) - 1)
+
+    # 4: same_author_streak immediately before TARGET
+    streak = 0
+    for sp in reversed(ctx_speakers):
+        if sp == target_speaker:
+            streak += 1
+        else:
+            break
+    feats[4] = min(streak, 4) / 4.0
+
+    # 5: log_gap_prev
+    if n_ctx > 0:
+        feats[5] = math.log1p(min(max(int(target_gap_sec), 0), 86400)) / 11.4
+
+    # 6: bot_recency
+    for offset, sp in enumerate(reversed(ctx_speakers), start=1):
+        if sp == "BOT":
+            feats[6] = 1.0 / float(offset)
+            break
+
+    # 7: has_qmark
+    if "?" in target_body:
+        feats[7] = 1.0
+
+    # 8: target_or_parent_opaque_media
+    if (
+        _has_opaque_media(target_tags)
+        or _has_opaque_media(parent_tags)
+        or (target_reply_outside and _has_opaque_media((), target_reply_ext_snippet))
+    ):
+        feats[8] = 1.0
+
+    # 9: recent_ctx_opaque_media (last 2 context messages)
+    if any(_has_opaque_media(t) for t in ctx_tags[-2:]):
+        feats[9] = 1.0
+
+    return feats
+
+
+def format_window_pair_v1(
     messages: Sequence[ChatMessage],
     max_ctx_msgs: int = 8,
 ) -> tuple[str, str]:
-    """
-    Convert chronological messages (last element is TARGET) into an anonymized
-    (target_str, context_str) pair matching the slopworks/chat-trigger format.
-    """
+    """Legacy v1 pair formatter kept for backward compatibility with v1 checkpoints."""
     target = messages[-1]
-    ctx = list(messages[:-1])[-max_ctx_msgs:]
+    ctx = list(messages[:-1])[-max_ctx_msgs:] if max_ctx_msgs > 0 else []
 
     speakers: dict[str, str] = {}
 
@@ -216,6 +374,193 @@ def format_window_pair(
     return target_str, context_str
 
 
+def format_window_pair(
+    messages: Sequence[ChatMessage],
+    max_ctx_msgs: int = 8,
+    return_features: bool = False,
+):
+    """
+    Convert chronological messages (last element is TARGET) into an anonymized
+    v2 (target_str, context_str) pair (and optionally struct_feats) matching
+    the slopworks/chat-trigger v2 format bit-for-bit.
+    """
+    all_before = list(messages[:-1])
+    target = messages[-1]
+    ctx = all_before[-max_ctx_msgs:] if max_ctx_msgs > 0 else []
+    earlier_by_id = (
+        {m.msg_id: m for m in all_before[: -len(ctx)]}
+        if ctx
+        else {m.msg_id: m for m in all_before}
+    )
+
+    speakers: dict[str, str] = {}
+
+    def speaker_label(m: ChatMessage) -> str:
+        if m.is_bot:
+            return "BOT"
+        if m.sender_id not in speakers:
+            speakers[m.sender_id] = f"U{len(speakers) + 1}"
+        return speakers[m.sender_id]
+
+    n_ctx = len(ctx)
+    id_to_idx = {m.msg_id: i for i, m in enumerate(ctx)}
+
+    ctx_speakers: list[str] = []
+    ctx_tags: list[list[str]] = []
+    ctx_bodies: list[str] = []
+    for m in ctx:
+        ctx_speakers.append(speaker_label(m))
+        ctx_tags.append(_msg_tags(m))
+        ctx_bodies.append(sanitize_text(m.text))
+
+    target_speaker = speaker_label(target)
+    target_tags = _msg_tags(target)
+    target_body = sanitize_text(target.text)
+    if len(target_body) > 450:
+        target_body = target_body[:450].rstrip() + "…"
+
+    def resolve_external_snippet(m: ChatMessage) -> str:
+        if m.reply_to_id is not None and m.reply_to_id in earlier_by_id:
+            parent = earlier_by_id[m.reply_to_id]
+            ptxt = sanitize_text(parent.text)
+            if ptxt:
+                return ptxt
+            ptags = _msg_tags(parent)
+            if ptags:
+                return f"({', '.join(ptags)})"
+        if m.reply_to_text:
+            return sanitize_text(m.reply_to_text)
+        return ""
+
+    # Format context lines (drop gap on ctx[0] for exact parity with fixed-window slices).
+    ctx_lines: list[str] = []
+    prev_ts: int | None = None
+    for i, m in enumerate(ctx):
+        rel = -(n_ctx - i)
+        meta: list[str] = [str(rel)]
+        if prev_ts is not None:
+            g = format_gap(max(0, m.ts - prev_ts))
+            if g:
+                meta.append(g)
+        if m.reply_to_id is not None:
+            if m.reply_to_id in id_to_idx:
+                meta.append(f"↪{-(n_ctx - id_to_idx[m.reply_to_id])}")
+            else:
+                ext = resolve_external_snippet(m)
+                if ext:
+                    meta.append(f"↪«{_clean_reply_snippet(ext, 80)}»")
+                else:
+                    meta.append("↪earlier")
+
+        tag_str = f" [{', '.join(ctx_tags[i])}]" if ctx_tags[i] else ""
+        head = f"[{' '.join(meta)}] "
+        ctx_lines.append(f"{head}{ctx_speakers[i]}{tag_str}: {ctx_bodies[i]}".rstrip())
+        prev_ts = m.ts
+
+    # Format TARGET with inline reply resolution: ↪-k(Uk): «snippet» or ↪earlier: «snippet»
+    t_meta: list[str] = []
+    t_gap_str = format_gap(max(0, target.ts - prev_ts)) if prev_ts is not None else ""
+    if t_gap_str:
+        t_meta.append(t_gap_str)
+
+    t_reply_rel: int | None = None
+    t_reply_outside = False
+    t_reply_ext_snip = ""
+    if target.reply_to_id is not None:
+        if target.reply_to_id in id_to_idx:
+            p_idx = id_to_idx[target.reply_to_id]
+            t_reply_rel = -(n_ctx - p_idx)
+            p_sp = ctx_speakers[p_idx]
+            p_raw = ctx_bodies[p_idx] or (
+                f"({', '.join(ctx_tags[p_idx])})" if ctx_tags[p_idx] else ""
+            )
+            snip = _clean_reply_snippet(p_raw, 60)
+            if snip:
+                t_meta.append(f"↪{t_reply_rel}({p_sp}): «{snip}»")
+            else:
+                t_meta.append(f"↪{t_reply_rel}({p_sp})")
+        else:
+            t_reply_outside = True
+            t_reply_ext_snip = resolve_external_snippet(target)
+            snip = _clean_reply_snippet(t_reply_ext_snip, 60)
+            if snip:
+                t_meta.append(f"↪earlier: «{snip}»")
+            else:
+                t_meta.append("↪earlier")
+
+    t_tag_str = f" [{', '.join(target_tags)}]" if target_tags else ""
+    t_head = f"[{' '.join(t_meta)}] " if t_meta else ""
+    target_str = f"{t_head}{target_speaker}{t_tag_str}: {target_body}".rstrip()
+
+    context_str = "\n".join(ctx_lines)
+    if len(context_str) > 1200:
+        context_str = context_str[-1200:]
+
+    if not return_features:
+        return target_str, context_str
+
+    feats = compute_struct_feats(
+        ctx_speakers=ctx_speakers,
+        ctx_tags=ctx_tags,
+        target_speaker=target_speaker,
+        target_tags=target_tags,
+        target_body=target_body,
+        target_gap_sec=parse_gap_sec(t_gap_str),
+        target_reply_rel=t_reply_rel,
+        target_reply_outside=t_reply_outside,
+        target_reply_ext_snippet=t_reply_ext_snip,
+    )
+    return target_str, context_str, feats
+
+
+def build_target_mask_np(
+    input_ids: Any,
+    sep_id: int,
+    has_meta_header: bool = False,
+    close_bracket_ids: set[int] | None = None,
+) -> Any:
+    """
+    Build float32 [1, seq_len] target mask.
+    When has_meta_header=True and close_bracket_ids is provided, excludes the leading
+    `[metadata]` header tokens so AttentionPool focuses purely on TARGET speaker + text.
+
+    Accepts either a 2D numpy ndarray (returning a float32 ndarray) or a 2D Python
+    sequence of token IDs (returning a 2D list of floats) so preprocessing tests
+    can run without numpy installed.
+    """
+    row = input_ids[0]
+    seq_len = len(row)
+    end = seq_len
+    for idx, tok_id in enumerate(row):
+        if int(tok_id) == sep_id:
+            end = idx
+            break
+
+    start = 1
+    if has_meta_header and close_bracket_ids:
+        for k in range(1, end):
+            if int(row[k]) in close_bracket_ids:
+                if k + 1 < end:
+                    start = k + 1
+                break
+
+    mask_row = [0.0] * seq_len
+    if end > start:
+        for idx in range(start, end):
+            mask_row[idx] = 1.0
+    elif end > 1:
+        for idx in range(1, end):
+            mask_row[idx] = 1.0
+    elif seq_len > 0:
+        mask_row[0] = 1.0
+
+    if hasattr(input_ids, "dtype") and hasattr(input_ids, "shape"):
+        import numpy as np
+
+        return np.array([mask_row], dtype=np.float32)
+    return [mask_row]
+
+
 def check_prefilters(messages: Sequence[ChatMessage]) -> TriggerDecision | None:
     """Apply deterministic skip rules before invoking the ONNX model."""
     zero_probs = {c: 0.0 for c in ACTIVE_CLASSES}
@@ -249,12 +594,95 @@ def _resolve_sep_token_id(tok_obj: Any, tok_dir: Path) -> int:
     raise ValueError(f"Could not determine separator token ID from {tok_dir}")
 
 
+def _collect_special_tokens(tok_dir: Path) -> tuple[set[int], set[str]]:
+    """Collect special token IDs and strings from tokenizer metadata so they never match `]`."""
+    special_ids: set[int] = set()
+    special_strs: set[str] = set(EXPLICIT_SPECIAL_TOKENS)
+
+    def _add_tok_val(val: Any) -> None:
+        if isinstance(val, str):
+            special_strs.add(val)
+        elif isinstance(val, dict) and isinstance(val.get("content"), str):
+            special_strs.add(val["content"])
+        elif isinstance(val, list):
+            for item in val:
+                _add_tok_val(item)
+
+    tj_path = tok_dir / "tokenizer.json"
+    if tj_path.exists():
+        try:
+            tj = json.loads(tj_path.read_text(encoding="utf-8"))
+            for item in tj.get("added_tokens", []):
+                if isinstance(item, dict) and item.get("special") is True:
+                    if "id" in item:
+                        special_ids.add(int(item["id"]))
+                    if isinstance(item.get("content"), str):
+                        special_strs.add(item["content"])
+        except Exception:
+            pass
+
+    tcfg_path = tok_dir / "tokenizer_config.json"
+    if tcfg_path.exists():
+        try:
+            tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
+            for key in (
+                "cls_token",
+                "sep_token",
+                "pad_token",
+                "unk_token",
+                "mask_token",
+                "bos_token",
+                "eos_token",
+                "additional_special_tokens",
+                "extra_special_tokens",
+            ):
+                if key in tcfg:
+                    _add_tok_val(tcfg[key])
+            added_dec = tcfg.get("added_tokens_decoder")
+            if isinstance(added_dec, dict):
+                for tid_s, info in added_dec.items():
+                    if isinstance(info, dict) and info.get("special") is True:
+                        try:
+                            special_ids.add(int(tid_s))
+                        except (TypeError, ValueError):
+                            pass
+                        if isinstance(info.get("content"), str):
+                            special_strs.add(info["content"])
+        except Exception:
+            pass
+
+    smap_path = tok_dir / "special_tokens_map.json"
+    if smap_path.exists():
+        try:
+            smap = json.loads(smap_path.read_text(encoding="utf-8"))
+            if isinstance(smap, dict):
+                for val in smap.values():
+                    _add_tok_val(val)
+        except Exception:
+            pass
+
+    return special_ids, special_strs
+
+
+def _compute_close_bracket_ids(
+    vocab: dict[str, int],
+    special_ids: set[int],
+    special_strs: set[str],
+) -> set[int]:
+    return {
+        int(tid)
+        for tok_s, tid in vocab.items()
+        if "]" in tok_s and int(tid) not in special_ids and tok_s not in special_strs
+    }
+
+
 def _load_pair_tokenizer(tok_dir: Path, max_length: int):
     """Compatible with both tokenizers >= 1.0 (compile API) and tokenizers 0.x."""
     import tokenizers
     from tokenizers import Tokenizer
 
     raw = Tokenizer.from_file(str(tok_dir / "tokenizer.json"))
+    special_ids, special_strs = _collect_special_tokens(tok_dir)
     if hasattr(raw, "compile"):
         raw.padding = None
         if hasattr(tokenizers, "Truncation"):
@@ -263,12 +691,18 @@ def _load_pair_tokenizer(tok_dir: Path, max_length: int):
             )
         compiled = raw.compile()
         sep_id = _resolve_sep_token_id(compiled, tok_dir)
-        return (lambda a, b: compiled.encode((a, b))), sep_id
+        close_ids = _compute_close_bracket_ids(
+            compiled.get_vocab(), special_ids, special_strs
+        )
+        return (lambda a, b: compiled.encode((a, b))), sep_id, close_ids
 
     raw.no_padding()
     raw.enable_truncation(max_length=max_length, strategy="longest_first")
     sep_id = _resolve_sep_token_id(raw, tok_dir)
-    return (lambda a, b: raw.encode(a, b)), sep_id
+    close_ids = _compute_close_bracket_ids(
+        raw.get_vocab(), special_ids, special_strs
+    )
+    return (lambda a, b: raw.encode(a, b)), sep_id, close_ids
 
 
 def resolve_model_dir(
@@ -310,7 +744,7 @@ def resolve_model_dir(
 
 
 class OnnxProactiveTrigger:
-    """CPU-only ONNX INT8 trigger classifier with independent per-action thresholds."""
+    """CPU-only ONNX INT8 trigger classifier with independent per-action thresholds (v1 & v2 compatible)."""
 
     def __init__(
         self,
@@ -336,16 +770,44 @@ class OnnxProactiveTrigger:
             for c in ACTIVE_CLASSES
         }
 
+        cal = self.config.get("calibration") or {}
+        self.cal_a = np.array(cal.get("a", [1.0, 1.0, 1.0, 1.0]), dtype=np.float32)
+        self.cal_b = np.array(cal.get("b", [0.0, 0.0, 0.0, 0.0]), dtype=np.float32)
+
         tok_dir = self.model_dir / "tokenizer"
-        self._encode_pair, self.sep_id = _load_pair_tokenizer(tok_dir, self.max_length)
+        self._encode_pair, self.sep_id, self.close_bracket_ids = _load_pair_tokenizer(
+            tok_dir, self.max_length
+        )
+
+        onnx_file = self.config.get("onnx_file", "model_int8.onnx")
+        onnx_path = self.model_dir / onnx_file
+        if not onnx_path.exists():
+            onnx_path = self.model_dir / "model_int8.onnx"
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, int(cpu_threads))
         opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(
-            str(self.model_dir / "model_int8.onnx"),
+            str(onnx_path),
             sess_options=opts,
             providers=["CPUExecutionProvider"],
+        )
+
+        input_names = {inp.name for inp in self.session.get_inputs()}
+        arch = str(self.config.get("arch", ""))
+        self.is_v2: bool = ("struct_feats" in input_names) or arch.startswith(
+            "TargetCrossEncoderV2"
+        )
+        self._expects_struct_feats: bool = "struct_feats" in input_names
+        self._num_struct_feats: int = int(
+            self.config.get("num_struct_feats", NUM_STRUCT_FEATS)
+        )
+        self._mask_after_bracket: bool = bool(
+            self.config.get("mask_after_bracket", self.is_v2)
+        )
+        self._inline_reply_quote: bool = bool(
+            self.config.get("inline_reply_quote", self.is_v2)
         )
 
     @classmethod
@@ -366,6 +828,60 @@ class OnnxProactiveTrigger:
         )
         return cls(model_dir, thresholds=thresholds, cpu_threads=cpu_threads)
 
+    def _run_encoded(
+        self,
+        target_str: str,
+        context_str: str,
+        struct_feats: Sequence[float] | None = None,
+        thresholds: dict[str, float] | None = None,
+    ) -> TriggerDecision:
+        np = self._np
+        enc = self._encode_pair(target_str, context_str)
+
+        input_ids = np.array([enc.ids], dtype=np.int64)
+        attention_mask = np.array([enc.attention_mask], dtype=np.int64)
+        target_mask = build_target_mask_np(
+            input_ids,
+            self.sep_id,
+            has_meta_header=self._mask_after_bracket and target_str.startswith("["),
+            close_bracket_ids=self.close_bracket_ids if self._mask_after_bracket else None,
+        )
+
+        feed: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "target_mask": target_mask,
+        }
+        if self._expects_struct_feats:
+            if struct_feats is None:
+                sf = np.zeros((1, self._num_struct_feats), dtype=np.float32)
+            else:
+                vec = np.asarray(struct_feats, dtype=np.float32).reshape(-1)
+                if len(vec) < self._num_struct_feats:
+                    vec = np.pad(vec, (0, self._num_struct_feats - len(vec)))
+                else:
+                    vec = vec[: self._num_struct_feats]
+                sf = vec[None, :]
+            feed["struct_feats"] = sf
+
+        with self._lock:
+            logits = self.session.run(None, feed)[0][0].astype(np.float32)
+
+        cal_logits = np.clip(logits * self.cal_a + self.cal_b, -30.0, 30.0)
+        probs_arr = 1.0 / (1.0 + np.exp(-cal_logits))
+        probs = {c: round(float(probs_arr[i]), 4) for i, c in enumerate(ACTIVE_CLASSES)}
+
+        th = {**self.thresholds, **(thresholds or {})}
+        best_action = "silent"
+        best_margin = -math.inf
+        for i, c in enumerate(ACTIVE_CLASSES):
+            margin = float(probs_arr[i]) - float(th[c])
+            if margin >= 0.0 and margin > best_margin:
+                best_margin = margin
+                best_action = c
+
+        return TriggerDecision(action=best_action, probabilities=probs)
+
     def predict(
         self,
         messages: Sequence[ChatMessage],
@@ -375,45 +891,14 @@ class OnnxProactiveTrigger:
         if skipped is not None:
             return skipped
 
-        np = self._np
-        target_str, context_str = format_window_pair(messages, self.max_ctx_msgs)
-        enc = self._encode_pair(target_str, context_str)
+        if self._inline_reply_quote or self._expects_struct_feats:
+            target_str, context_str, feats = format_window_pair(
+                messages, self.max_ctx_msgs, return_features=True
+            )
+            return self._run_encoded(target_str, context_str, feats, thresholds=thresholds)
 
-        input_ids = np.array([enc.ids], dtype=np.int64)
-        attention_mask = np.array([enc.attention_mask], dtype=np.int64)
-
-        seps = np.where(input_ids[0] == self.sep_id)[0]
-        end = int(seps[0]) if len(seps) > 0 else input_ids.shape[1]
-        target_mask = np.zeros_like(input_ids, dtype=np.float32)
-        if end > 1:
-            target_mask[0, 1:end] = 1.0
-        else:
-            target_mask[0, 0] = 1.0
-
-        with self._lock:
-            logits = self.session.run(
-                None,
-                {
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "target_mask": target_mask,
-                },
-            )[0][0]
-
-        clipped = np.clip(logits, -60.0, 60.0)
-        probs_arr = 1.0 / (1.0 + np.exp(-clipped))
-        probs = {c: round(float(probs_arr[i]), 4) for i, c in enumerate(ACTIVE_CLASSES)}
-
-        th = {**self.thresholds, **(thresholds or {})}
-        best_action = "silent"
-        best_margin = 0.0
-        for c in ACTIVE_CLASSES:
-            margin = probs[c] - th[c]
-            if margin >= best_margin:
-                best_margin = margin
-                best_action = c
-
-        return TriggerDecision(action=best_action, probabilities=probs)
+        target_str, context_str = format_window_pair_v1(messages, self.max_ctx_msgs)
+        return self._run_encoded(target_str, context_str, None, thresholds=thresholds)
 
 
 class ModelState:

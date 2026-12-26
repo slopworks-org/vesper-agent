@@ -1,3 +1,9 @@
+import { sanitizePromptLabel } from "./prompt-sanitize.ts";
+import type {
+  ImageAttachmentKind,
+  StoredProactiveWindowEvent,
+} from "./thread-store.ts";
+
 export type ProactiveAction =
   "silent" | "react" | "reply_world" | "reply_memory" | "reply_social";
 
@@ -70,11 +76,550 @@ const VALID_PROACTIVE_ACTIONS = new Set<string>([
 ]);
 
 const DEFAULT_MAX_MESSAGES_PER_THREAD = 9;
+export const PROACTIVE_WINDOW_MAX_MESSAGES = DEFAULT_MAX_MESSAGES_PER_THREAD;
+export const PROACTIVE_WINDOW_CONTEXT_LIMIT =
+  DEFAULT_MAX_MESSAGES_PER_THREAD - 1;
 const DEFAULT_MAX_THREADS = 500;
 export const DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS = 10_000;
 const DEFAULT_HEALTH_TIMEOUT_MS = 2_000;
 const SLASH_COMMAND_PATTERN = /^\/[a-zA-Z0-9_]+/;
 const LEADING_MENTION_PATTERN = /^@[a-zA-Z0-9_]{3,32}\b/;
+
+export function mergeTextWithVoiceTranscript(
+  text: string,
+  transcript: string | null | undefined,
+): string {
+  const trimmedTranscript = transcript?.trim() ?? "";
+  if (trimmedTranscript.length === 0) {
+    return text;
+  }
+  const trimmedText = text.trim();
+  if (trimmedText.length === 0) {
+    return trimmedTranscript;
+  }
+  if (
+    trimmedText === trimmedTranscript ||
+    trimmedText.endsWith(`\n${trimmedTranscript}`)
+  ) {
+    return trimmedText;
+  }
+  return `${trimmedText}\n${trimmedTranscript}`;
+}
+
+const FORWARD_CLAUSE_END_RE =
+  /, \d{4}-\d{2}-\d{2}(?=$|; (?:via |reply to |external reply to ))/;
+const DATE_SUFFIX_RE = /, \d{4}-\d{2}-\d{2}$/;
+const VIA_USERNAME_RE = /^@[a-zA-Z0-9_]+$/;
+const VOICE_SUFFIX_RE = / \[voice \d+:\d{2}\]$/;
+const FORWARDED_REPLY_TARGET_SUFFIX_RE =
+  / \((?:forwarded from .+|linked channel post(?:, by .+)?), \d{4}-\d{2}-\d{2}\)$/;
+
+function unescapePromptQuote(value: string): string {
+  return value.replace(/\\(["\\])/g, "$1");
+}
+
+function countPrecedingBackslashes(value: string, index: number): number {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && value[i] === "\\"; i -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function isValidEscapedPromptQuote(raw: string): boolean {
+  if (raw.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '"') {
+      return false;
+    }
+    if (ch === "\\") {
+      const next = raw[i + 1];
+      if (next !== "\\" && next !== '"') {
+        return false;
+      }
+      i += 1;
+    }
+  }
+  return true;
+}
+
+function splitTrailingQuotedExcerpt(
+  clause: string,
+): { prefix: string; quote: string } | null {
+  if (!clause.endsWith('"')) {
+    return null;
+  }
+  const closeQuoteIndex = clause.length - 1;
+  if (countPrecedingBackslashes(clause, closeQuoteIndex) % 2 !== 0) {
+    return null;
+  }
+  for (let i = closeQuoteIndex - 1; i >= 2; i -= 1) {
+    if (clause[i] === '"' && countPrecedingBackslashes(clause, i) % 2 === 0) {
+      if (clause[i - 2] === ":" && clause[i - 1] === " ") {
+        const rawQuote = clause.slice(i + 1, closeQuoteIndex);
+        if (isValidEscapedPromptQuote(rawQuote)) {
+          const prefix = clause.slice(0, i - 2);
+          if (prefix.length > 0) {
+            return { prefix, quote: unescapePromptQuote(rawQuote) };
+          }
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function isValidExternalReplyClause(extBody: string): boolean {
+  if (extBody.length === 0) {
+    return false;
+  }
+  return (
+    splitTrailingQuotedExcerpt(extBody) !== null || DATE_SUFFIX_RE.test(extBody)
+  );
+}
+
+function splitReplyAndExternalReply(replyAndMaybeExternal: string): {
+  replyBody: string;
+  hasExternalReply: boolean;
+} {
+  const marker = "; external reply to ";
+  let searchFrom = replyAndMaybeExternal.length;
+  while (searchFrom >= 0) {
+    const idx = replyAndMaybeExternal.lastIndexOf(marker, searchFrom);
+    if (idx < 0) {
+      break;
+    }
+    const candidateReply = replyAndMaybeExternal.slice(0, idx);
+    const candidateExt = replyAndMaybeExternal.slice(idx + marker.length);
+    if (candidateReply.length > 0 && isValidExternalReplyClause(candidateExt)) {
+      return { replyBody: candidateReply, hasExternalReply: true };
+    }
+    searchFrom = idx - 1;
+  }
+  return { replyBody: replyAndMaybeExternal, hasExternalReply: false };
+}
+
+interface ParsedAnnotations {
+  forwarded: boolean;
+  replyToText: string | null;
+  anchored: boolean;
+}
+
+function parseAnnotations(annotations: string): ParsedAnnotations | null {
+  if (annotations.length === 0) {
+    return null;
+  }
+
+  let rest = annotations;
+  let forwarded = false;
+
+  // 1. Optional "edited"
+  if (rest === "edited") {
+    return { forwarded: false, replyToText: null, anchored: true };
+  }
+  if (rest.startsWith("edited; ")) {
+    rest = rest.slice("edited; ".length);
+  }
+
+  // 2. Optional "forwarded from ..." or "linked channel post..."
+  if (
+    rest.startsWith("forwarded from ") ||
+    rest.startsWith("linked channel post")
+  ) {
+    forwarded = true;
+    const match = rest.match(FORWARD_CLAUSE_END_RE);
+    if (!match || match.index === undefined) {
+      return null;
+    }
+    const clauseEnd = match.index + match[0].length;
+    if (clauseEnd === rest.length) {
+      return { forwarded: true, replyToText: null, anchored: true };
+    }
+    rest = rest.slice(clauseEnd + 2);
+  }
+
+  // 3. Optional "via <bot>"
+  if (rest.startsWith("via ")) {
+    const afterVia = rest.slice("via ".length);
+    if (afterVia.length === 0) {
+      return null;
+    }
+    const nextClauseMatch = afterVia.match(
+      /; (?:reply to |external reply to )/,
+    );
+    if (!nextClauseMatch || nextClauseMatch.index === undefined) {
+      return {
+        forwarded,
+        replyToText: null,
+        anchored: VIA_USERNAME_RE.test(afterVia),
+      };
+    }
+    if (nextClauseMatch.index === 0) {
+      return null;
+    }
+    rest = afterVia.slice(nextClauseMatch.index + 2);
+  }
+
+  // 4. Optional "reply to ..." (optionally followed by "; external reply to ...")
+  if (rest.startsWith("reply to ")) {
+    const afterReply = rest.slice("reply to ".length);
+    if (afterReply.length === 0) {
+      return null;
+    }
+    const { replyBody, hasExternalReply } =
+      splitReplyAndExternalReply(afterReply);
+    const quoted = splitTrailingQuotedExcerpt(replyBody);
+    const replyToText = quoted ? quoted.quote.trim() || null : null;
+    const anchored =
+      hasExternalReply ||
+      quoted !== null ||
+      VOICE_SUFFIX_RE.test(replyBody) ||
+      FORWARDED_REPLY_TARGET_SUFFIX_RE.test(replyBody);
+    return { forwarded, replyToText, anchored };
+  }
+
+  // 5. Optional "external reply to ..."
+  if (rest.startsWith("external reply to ")) {
+    const extBody = rest.slice("external reply to ".length);
+    if (!isValidExternalReplyClause(extBody)) {
+      return null;
+    }
+    return { forwarded, replyToText: null, anchored: true };
+  }
+
+  return null;
+}
+
+const LEADING_MEDIA_CUE_SPECS: ReadonlyArray<{
+  pattern: RegExp;
+  media: string | null;
+}> = [
+  {
+    pattern: /^\[(?:spoiler )?photo(?: \d+\/\d+)?\]\s*/i,
+    media: "photo",
+  },
+  {
+    pattern:
+      /^\[(?:(?:spoiler )?image(?: \d+\/\d+)?(?:: [^\]]+| \(preview\))?|image too large(?:: [^\]]+)?|unsupported image[^\]]*|document(?:: [^\]]+)?)\]\s*/i,
+    media: "file",
+  },
+  {
+    pattern: /^\[sticker\]\s*/i,
+    media: "sticker",
+  },
+  {
+    pattern: /^\[video\]\s*/i,
+    media: "video_file",
+  },
+  {
+    pattern: /^\[video note\]\s*/i,
+    media: "video_message",
+  },
+  {
+    pattern: /^\[GIF\]\s*/,
+    media: "animation",
+  },
+  {
+    pattern: /^\[audio\]\s*/i,
+    media: "audio_file",
+  },
+  {
+    pattern: /^\[voice message\]\s*/i,
+    media: "voice_message",
+  },
+  {
+    pattern:
+      /^\[(?:external )?replied (?:photo|sticker|image(?:: [^\]]+| \(preview\))?)\]\s*/i,
+    media: null,
+  },
+];
+
+function stripLeadingMediaCues(rawBody: string): {
+  text: string;
+  inferredMedia: string | null;
+} {
+  let remaining = rawBody;
+  let inferredMedia: string | null = null;
+
+  let matched = true;
+  while (matched && remaining.startsWith("[")) {
+    matched = false;
+    for (const spec of LEADING_MEDIA_CUE_SPECS) {
+      const match = remaining.match(spec.pattern);
+      if (match) {
+        if (inferredMedia === null && spec.media !== null) {
+          inferredMedia = spec.media;
+        }
+        remaining = remaining.slice(match[0].length);
+        matched = true;
+        break;
+      }
+    }
+  }
+
+  return { text: remaining.trim(), inferredMedia };
+}
+
+function matchSenderPrefix(
+  content: string,
+  senderName: string | null,
+): string | null {
+  if (!senderName) {
+    return null;
+  }
+  const candidates: string[] = [];
+  const sanitized = sanitizePromptLabel(senderName);
+  if (sanitized.length > 0) {
+    candidates.push(sanitized);
+  }
+  if (senderName.length > 0 && senderName !== sanitized) {
+    candidates.push(senderName);
+  }
+  for (const candidate of candidates) {
+    if (!content.startsWith(candidate)) {
+      continue;
+    }
+    const rest = content.slice(candidate.length);
+    if (
+      rest === "" ||
+      rest === ":" ||
+      rest.startsWith(": ") ||
+      rest.startsWith(" (")
+    ) {
+      return rest;
+    }
+  }
+  return null;
+}
+
+function parseStoredUserEventContent(
+  content: string,
+  senderName: string | null,
+  hasReplyToId: boolean,
+): {
+  text: string;
+  forwarded: boolean;
+  replyToText: string | null;
+  inferredMedia: string | null;
+} {
+  let parsedAnnotations: ParsedAnnotations | null = null;
+  let body = content;
+
+  const afterName = matchSenderPrefix(content, senderName);
+  if (afterName !== null) {
+    if (afterName.startsWith(": ")) {
+      body = afterName.slice(2);
+    } else if (afterName === ":" || afterName === "") {
+      body = "";
+    } else if (afterName.startsWith(" (")) {
+      const newlineIndex = afterName.indexOf("\n");
+      const firstLineEnd =
+        newlineIndex === -1 ? afterName.length : newlineIndex;
+
+      let firstValid: { parsed: ParsedAnnotations; body: string } | null = null;
+      let firstAnchored: { parsed: ParsedAnnotations; body: string } | null =
+        null;
+
+      for (let closeIndex = 2; closeIndex < firstLineEnd; closeIndex += 1) {
+        if (afterName[closeIndex] !== ")") {
+          continue;
+        }
+        let candidateBody: string | null = null;
+        if (closeIndex === afterName.length - 1) {
+          candidateBody = "";
+        } else if (
+          closeIndex === afterName.length - 2 &&
+          afterName[closeIndex + 1] === ":"
+        ) {
+          candidateBody = "";
+        } else if (afterName.startsWith(": ", closeIndex + 1)) {
+          candidateBody = afterName.slice(closeIndex + 3);
+        }
+        if (candidateBody === null) {
+          continue;
+        }
+
+        const candidateAnnotations = afterName.slice(2, closeIndex);
+        const parsed = parseAnnotations(candidateAnnotations);
+        if (!parsed) {
+          continue;
+        }
+
+        if (firstValid === null) {
+          firstValid = { parsed, body: candidateBody };
+        }
+        if (parsed.anchored) {
+          firstAnchored = { parsed, body: candidateBody };
+          break;
+        }
+      }
+
+      const chosen = firstAnchored ?? firstValid;
+      if (chosen) {
+        parsedAnnotations = chosen.parsed;
+        body = chosen.body;
+      }
+    }
+  }
+
+  const forwarded = parsedAnnotations?.forwarded ?? false;
+  const replyToText = hasReplyToId
+    ? (parsedAnnotations?.replyToText ?? null)
+    : null;
+  const { text, inferredMedia } = stripLeadingMediaCues(body);
+
+  return {
+    text,
+    forwarded,
+    replyToText,
+    inferredMedia,
+  };
+}
+
+function mapAttachmentKindToProactiveMedia(
+  kind: ImageAttachmentKind | null,
+): string | null {
+  switch (kind) {
+    case "photo":
+      return "photo";
+    case "sticker":
+      return "sticker";
+    case "document":
+    case "document_thumbnail":
+      return "file";
+    default:
+      return null;
+  }
+}
+
+export interface HydrateProactiveWindowOptions {
+  botId?: number | undefined;
+  maxMessages?: number | undefined;
+  resolveCachedVoiceTranscript?:
+    ((fileUniqueId: string) => string | null) | undefined;
+}
+
+export function buildHydratedProactiveWindowMessages(
+  events: readonly StoredProactiveWindowEvent[],
+  options: HydrateProactiveWindowOptions = {},
+): ProactiveWindowMessage[] {
+  const maxMessages = Math.max(
+    1,
+    Math.trunc(options.maxMessages ?? PROACTIVE_WINDOW_CONTEXT_LIMIT),
+  );
+  const hydrated: ProactiveWindowMessage[] = [];
+  const voiceTranscriptByMsgId = new Map<number, string>();
+
+  for (const event of events) {
+    if (event.role === "assistant") {
+      const msgId = event.telegramMessageId ?? -event.seq;
+      voiceTranscriptByMsgId.delete(msgId);
+      const entry: ProactiveWindowMessage = {
+        msgId,
+        ts: Math.floor(event.createdAt / 1000),
+        senderId: options.botId !== undefined ? String(options.botId) : "bot",
+        text: event.content,
+        isBot: true,
+        replyToId: event.replyToMessageId,
+        replyToText: null,
+        media: null,
+        stickerEmoji: null,
+        forwarded: false,
+      };
+      const dupIndex = hydrated.findIndex((item) => item.msgId === msgId);
+      if (dupIndex >= 0) {
+        hydrated[dupIndex] = entry;
+      } else {
+        hydrated.push(entry);
+      }
+      continue;
+    }
+
+    const parsed = parseStoredUserEventContent(
+      event.content,
+      event.senderName,
+      event.replyToMessageId !== null,
+    );
+    const voiceTranscript =
+      event.primaryVoiceTranscript ??
+      (event.primaryVoiceFileUniqueId && options.resolveCachedVoiceTranscript
+        ? options.resolveCachedVoiceTranscript(event.primaryVoiceFileUniqueId)
+        : null);
+    const media = event.hasPrimaryVoice
+      ? "voice_message"
+      : (mapAttachmentKindToProactiveMedia(event.primaryAttachmentKind) ??
+        parsed.inferredMedia);
+    const msgId = event.telegramMessageId ?? -event.seq;
+
+    if (event.kind === "edit") {
+      const effectiveVoiceTranscript = event.hasPrimaryVoice
+        ? voiceTranscript
+        : (voiceTranscript ?? voiceTranscriptByMsgId.get(msgId) ?? null);
+      if (event.hasPrimaryVoice) {
+        if (voiceTranscript && voiceTranscript.trim().length > 0) {
+          voiceTranscriptByMsgId.set(msgId, voiceTranscript);
+        } else {
+          voiceTranscriptByMsgId.delete(msgId);
+        }
+      }
+      const target = hydrated.find((item) => item.msgId === msgId);
+      if (target) {
+        target.text = mergeTextWithVoiceTranscript(
+          parsed.text,
+          effectiveVoiceTranscript,
+        );
+        if (media !== null) {
+          target.media = media;
+        }
+      }
+      continue;
+    }
+
+    if (voiceTranscript && voiceTranscript.trim().length > 0) {
+      voiceTranscriptByMsgId.set(msgId, voiceTranscript);
+    } else {
+      voiceTranscriptByMsgId.delete(msgId);
+    }
+    const mergedText = mergeTextWithVoiceTranscript(
+      parsed.text,
+      voiceTranscript,
+    );
+
+    const senderId =
+      event.senderId !== null
+        ? String(event.senderId)
+        : event.senderName && event.senderName.length > 0
+          ? event.senderName
+          : "unknown";
+    const entry: ProactiveWindowMessage = {
+      msgId,
+      ts: Math.floor(event.createdAt / 1000),
+      senderId,
+      text: mergedText,
+      isBot: false,
+      replyToId: event.replyToMessageId,
+      replyToText: parsed.replyToText,
+      media,
+      stickerEmoji: null,
+      forwarded: parsed.forwarded,
+    };
+
+    const dupIndex = hydrated.findIndex((item) => item.msgId === msgId);
+    if (dupIndex >= 0) {
+      hydrated[dupIndex] = entry;
+    } else {
+      hydrated.push(entry);
+    }
+  }
+
+  return hydrated.length > maxMessages
+    ? hydrated.slice(hydrated.length - maxMessages)
+    : hydrated;
+}
 
 export function selectProactiveAction(
   probabilities: ProactiveProbabilities,
@@ -150,6 +695,55 @@ export class ProactiveWindowBuffer {
     );
   }
 
+  hasThread(threadKey: string, epoch = 0): boolean {
+    const existing = this.threads.get(threadKey);
+    return existing !== undefined && existing.epoch === epoch;
+  }
+
+  hydrate(
+    threadKey: string,
+    messages: readonly ProactiveWindowMessage[],
+    epoch = 0,
+  ): void {
+    const existing = this.threads.get(threadKey);
+    if (existing && existing.epoch === epoch) {
+      return;
+    }
+
+    const normalized: ProactiveWindowMessage[] = [];
+    for (const message of messages) {
+      const copy: ProactiveWindowMessage = { ...message };
+      const dupIndex = normalized.findIndex(
+        (entry) => entry.msgId === copy.msgId,
+      );
+      if (dupIndex >= 0) {
+        normalized[dupIndex] = copy;
+      } else {
+        normalized.push(copy);
+      }
+    }
+
+    const bounded =
+      normalized.length > this.maxMessagesPerThread
+        ? normalized.slice(normalized.length - this.maxMessagesPerThread)
+        : normalized;
+
+    if (existing) {
+      this.threads.delete(threadKey);
+      this.threads.set(threadKey, { epoch, messages: bounded });
+      return;
+    }
+
+    if (this.threads.size >= this.maxThreads) {
+      const oldestKey = this.threads.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.threads.delete(oldestKey);
+      }
+    }
+
+    this.threads.set(threadKey, { epoch, messages: bounded });
+  }
+
   push(threadKey: string, message: ProactiveWindowMessage, epoch = 0): void {
     const existing = this.threads.get(threadKey);
     const copy: ProactiveWindowMessage = { ...message };
@@ -204,13 +798,32 @@ export class ProactiveWindowBuffer {
       return;
     }
     if (existing.epoch !== epoch) {
-      existing.epoch = epoch;
-      existing.messages = [];
+      this.threads.delete(threadKey);
       return;
     }
     const target = existing.messages.find((entry) => entry.msgId === msgId);
     if (target) {
       target.text = text;
+    }
+  }
+
+  mergeVoiceTranscript(
+    threadKey: string,
+    msgId: number,
+    transcript: string,
+    epoch = 0,
+  ): void {
+    const existing = this.threads.get(threadKey);
+    if (!existing) {
+      return;
+    }
+    if (existing.epoch !== epoch) {
+      this.threads.delete(threadKey);
+      return;
+    }
+    const target = existing.messages.find((entry) => entry.msgId === msgId);
+    if (target) {
+      target.text = mergeTextWithVoiceTranscript(target.text, transcript);
     }
   }
 
@@ -220,8 +833,7 @@ export class ProactiveWindowBuffer {
       return [];
     }
     if (existing.epoch !== epoch) {
-      existing.epoch = epoch;
-      existing.messages = [];
+      this.threads.delete(threadKey);
       return [];
     }
     return existing.messages.map((entry) => ({ ...entry }));

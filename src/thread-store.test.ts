@@ -2526,4 +2526,155 @@ describe("ChatThreadStore", () => {
       store.close();
     }
   });
+
+  test("getRecentWindowEvents handles empty threads, filters by start_seq, preserves chronological order, and excludes superseded attachments/voices", () => {
+    const store = new ChatThreadStore(":memory:");
+    try {
+      // Unknown / empty thread
+      expect(store.getRecentWindowEvents("-1001")).toEqual({
+        epoch: 1,
+        events: [],
+      });
+
+      const e1 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: evicted",
+        telegramMessageId: 1,
+        senderId: 10,
+        senderName: "Alice",
+        createdAt: 1_000,
+      });
+      const e2 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Evicted reply",
+        telegramMessageId: 2,
+        createdAt: 2_000,
+      });
+      const e3 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Bob: original media",
+        telegramMessageId: 3,
+        senderId: 20,
+        senderName: "Bob",
+        createdAt: 3_000,
+        attachments: [
+          {
+            kind: "photo",
+            fileId: "photo-old",
+            fileUniqueId: "photo-old-u",
+            sourceRole: "primary",
+          },
+        ],
+        voices: [
+          {
+            fileId: "voice-old",
+            fileUniqueId: "voice-old-u",
+            duration: 5,
+            sourceRole: "primary",
+            transcriptStatus: "done",
+            transcriptText: "old voice",
+          },
+        ],
+      });
+      const e4 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "edit",
+        role: "user",
+        content: "Bob (edited): replaced media",
+        telegramMessageId: 3,
+        senderId: 20,
+        senderName: "Bob",
+        createdAt: 4_000,
+        attachments: [
+          {
+            kind: "document",
+            fileId: "doc-new",
+            fileUniqueId: "doc-new-u",
+            sourceRole: "primary",
+          },
+        ],
+        supersedePriorMessageAttachments: true,
+        voices: [
+          {
+            fileId: "voice-new",
+            fileUniqueId: "voice-new-u",
+            duration: 8,
+            sourceRole: "primary",
+            transcriptStatus: "done",
+            transcriptText: "new voice",
+          },
+        ],
+        supersedePriorMessageVoices: true,
+      });
+      const e5 = store.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Cara: latest",
+        telegramMessageId: 4,
+        senderId: 30,
+        senderName: "Cara",
+        createdAt: 5_000,
+      });
+
+      // Limit returns newest rows in ascending chronological order
+      const limited = store.getRecentWindowEvents("-1001", 2);
+      expect(limited.epoch).toBe(1);
+      expect(limited.events.map((e) => e.seq)).toEqual([e4.seq!, e5.seq!]);
+
+      // Compact e1..e2 so start_seq moves to e3 and epoch increments to 2
+      const commit = store.commitCompaction({
+        threadKey: "-1001",
+        expectedEpoch: 1,
+        expectedStartSeq: e1.seq!,
+        nextStartSeq: e3.seq!,
+        supersedeIds: [],
+        insertSummaries: [
+          {
+            tier: 1,
+            seqFrom: e1.seq!,
+            seqTo: e2.seq!,
+            content: "- Earlier chat",
+          },
+        ],
+      });
+      expect(commit).toEqual({ committed: true, epoch: 2 });
+
+      const active = store.getRecentWindowEvents("-1001");
+      expect(active.epoch).toBe(2);
+      expect(active.events.map((e) => e.seq)).toEqual([
+        e3.seq!,
+        e4.seq!,
+        e5.seq!,
+      ]);
+
+      // Superseded attachment and voice on e3 are excluded; active ones on e4 are returned
+      expect(active.events[0]).toMatchObject({
+        seq: e3.seq!,
+        primaryAttachmentKind: null,
+        hasPrimaryVoice: false,
+        primaryVoiceFileUniqueId: null,
+        primaryVoiceTranscript: null,
+      });
+      expect(active.events[1]).toMatchObject({
+        seq: e4.seq!,
+        primaryAttachmentKind: "document",
+        hasPrimaryVoice: true,
+        primaryVoiceFileUniqueId: "voice-new-u",
+        primaryVoiceTranscript: "new voice",
+      });
+      expect(active.events[2]).toMatchObject({
+        seq: e5.seq!,
+        content: "Cara: latest",
+      });
+    } finally {
+      store.close();
+    }
+  });
 });

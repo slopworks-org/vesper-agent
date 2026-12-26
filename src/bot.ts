@@ -40,7 +40,11 @@ import { type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
 import type { ProactiveTriggerStore } from "./proactive-store.ts";
 import {
+  buildHydratedProactiveWindowMessages,
   getProactivePreFilterSkipReason,
+  mergeTextWithVoiceTranscript,
+  PROACTIVE_WINDOW_CONTEXT_LIMIT,
+  PROACTIVE_WINDOW_MAX_MESSAGES,
   type ProactiveActiveAction,
   type ProactiveThresholds,
   type ProactiveTriggerClient,
@@ -1215,6 +1219,7 @@ async function deliverReminderToThread(
   runtime: Pick<
     BotRuntime,
     | "store"
+    | "voiceTranscriptCache"
     | "options"
     | "withThreadLock"
     | "trackTask"
@@ -1327,6 +1332,15 @@ async function deliverReminderToThread(
         replyToMessageId: reminder.replyToMessageId ?? undefined,
       });
       if (reminderEvent.inserted) {
+        const epoch = runtime.store.getThreadEpoch(reminder.threadKey);
+        ensureProactiveWindowHydrated(runtime, reminder.threadKey, epoch, {
+          botId,
+          excludeSeqs:
+            reminderEvent.seq !== null
+              ? new Set([reminderEvent.seq])
+              : undefined,
+          maxMessages: PROACTIVE_WINDOW_CONTEXT_LIMIT,
+        });
         runtime.proactiveWindowBuffer.push(
           reminder.threadKey,
           {
@@ -1347,7 +1361,7 @@ async function deliverReminderToThread(
             stickerEmoji: null,
             forwarded: false,
           },
-          runtime.store.getThreadEpoch(reminder.threadKey),
+          epoch,
         );
       }
     }),
@@ -1418,6 +1432,7 @@ async function resolveVoicesForTrigger(
     | "audioDownloader"
     | "audioTranscriber"
     | "voiceTranscriptCache"
+    | "proactiveWindowBuffer"
     | "isStandardTelegramApi"
     | "options"
   >,
@@ -1601,6 +1616,19 @@ async function resolveVoicesForTrigger(
     const sanitizedText = update.transcriptText
       ? sanitizeVoiceTranscript(update.transcriptText)
       : "";
+    if (
+      update.transcriptStatus === "done" &&
+      sanitizedText.length > 0 &&
+      voice.sourceRole === "primary" &&
+      voice.telegramMessageId !== undefined
+    ) {
+      runtime.proactiveWindowBuffer.mergeVoiceTranscript(
+        threadKey,
+        voice.telegramMessageId,
+        sanitizedText,
+        epoch,
+      );
+    }
     if (
       isInPriorPrefix &&
       update.transcriptStatus === "done" &&
@@ -2206,10 +2234,81 @@ function detectProactiveMediaKind(message: Message): string | null {
   return null;
 }
 
+function resolveCachedVoiceTranscriptForMessage(
+  runtime: Pick<BotRuntime, "store" | "voiceTranscriptCache">,
+  threadKey: string,
+  epoch: number,
+  message: Message | undefined,
+  preExtractedVoice?: ExtractedVoiceMetadata | null | undefined,
+): string | null {
+  const voice =
+    preExtractedVoice !== undefined
+      ? preExtractedVoice
+      : message
+        ? extractVoiceMetadata(message)
+        : null;
+  if (!voice) {
+    return null;
+  }
+  return resolveCachedVoiceTranscript(
+    runtime.store,
+    runtime.voiceTranscriptCache,
+    threadKey,
+    epoch,
+    voice.fileUniqueId,
+  );
+}
+
+function ensureProactiveWindowHydrated(
+  runtime: Pick<
+    BotRuntime,
+    "store" | "voiceTranscriptCache" | "proactiveWindowBuffer" | "options"
+  >,
+  threadKey: string,
+  epoch: number,
+  options?: {
+    botId?: number | undefined;
+    excludeSeqs?: ReadonlySet<number> | undefined;
+    maxMessages?: number | undefined;
+  },
+): void {
+  if (
+    !runtime.options.proactiveTriggerClient ||
+    runtime.proactiveWindowBuffer.hasThread(threadKey, epoch)
+  ) {
+    return;
+  }
+  const { epoch: storedEpoch, events } =
+    runtime.store.getRecentWindowEvents(threadKey);
+  if (storedEpoch !== epoch) {
+    return;
+  }
+  const filteredEvents = options?.excludeSeqs
+    ? events.filter((event) => !options.excludeSeqs!.has(event.seq))
+    : events;
+  const hydrated = buildHydratedProactiveWindowMessages(filteredEvents, {
+    botId: options?.botId,
+    maxMessages: options?.maxMessages,
+    resolveCachedVoiceTranscript: (fileUniqueId) =>
+      resolveCachedVoiceTranscript(
+        runtime.store,
+        runtime.voiceTranscriptCache,
+        threadKey,
+        epoch,
+        fileUniqueId,
+      ),
+  });
+  runtime.proactiveWindowBuffer.hydrate(threadKey, hydrated, epoch);
+}
+
 function toProactiveWindowMessage(
   message: Message,
   text: string,
   senderName: string,
+  options?: {
+    voiceTranscript?: string | null | undefined;
+    replyToVoiceTranscript?: string | null | undefined;
+  },
 ): ProactiveWindowMessage {
   const verifiedUserId = resolveVerifiedSenderUserId(message);
   const senderId =
@@ -2219,12 +2318,19 @@ function toProactiveWindowMessage(
         ? String(message.sender_chat.id)
         : senderName;
   const replyTo = getValidReplyTarget(message);
-  const replyToTextRaw = replyTo ? getMessageText(replyTo).trim() : "";
+  const replyToTextRaw = mergeTextWithVoiceTranscript(
+    replyTo ? getMessageText(replyTo).trim() : "",
+    options?.replyToVoiceTranscript,
+  ).trim();
+  const effectiveText = mergeTextWithVoiceTranscript(
+    text,
+    options?.voiceTranscript,
+  );
   return {
     msgId: message.message_id,
     ts: message.date,
     senderId,
-    text,
+    text: effectiveText,
     isBot: message.sender_chat === undefined && Boolean(message.from?.is_bot),
     replyToId: replyTo?.message_id ?? null,
     replyToText: replyToTextRaw.length > 0 ? replyToTextRaw : null,
@@ -2389,6 +2495,7 @@ function scheduleProactiveShadowEvaluation(
     | "options"
     | "botToken"
     | "store"
+    | "voiceTranscriptCache"
     | "trackTask"
     | "proactiveWindowBuffer"
     | "inFlightProactiveEvaluations"
@@ -2478,10 +2585,28 @@ function scheduleProactiveShadowEvaluation(
     return;
   }
 
+  const epoch = runtime.store.getThreadEpoch(threadKey);
+  const cachedVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+    runtime,
+    threadKey,
+    epoch,
+    repMessage,
+    item.kind === "message" ? item.primaryVoice : undefined,
+  );
+  const cachedReplyVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+    runtime,
+    threadKey,
+    epoch,
+    getValidReplyTarget(repMessage),
+  );
   const targetMessage = toProactiveWindowMessage(
     repMessage,
     repText,
     repSenderName,
+    {
+      voiceTranscript: cachedVoiceTranscript,
+      replyToVoiceTranscript: cachedReplyVoiceTranscript,
+    },
   );
   if (
     getProactivePreFilterSkipReason(targetMessage) !== null ||
@@ -2490,7 +2615,10 @@ function scheduleProactiveShadowEvaluation(
     return;
   }
 
-  const epoch = runtime.store.getThreadEpoch(threadKey);
+  ensureProactiveWindowHydrated(runtime, threadKey, epoch, {
+    botId,
+    maxMessages: PROACTIVE_WINDOW_MAX_MESSAGES,
+  });
   const windowSnapshot = runtime.proactiveWindowBuffer.getWindow(
     threadKey,
     epoch,
@@ -2668,11 +2796,24 @@ function ingestThreadQueueItem(
     });
 
     if (inserted && seq !== null) {
+      const postEditEpoch = runtime.store.getThreadEpoch(threadKey);
+      const cachedVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+        runtime,
+        threadKey,
+        postEditEpoch,
+        message,
+        primaryVoice,
+      );
+      ensureProactiveWindowHydrated(runtime, threadKey, postEditEpoch, {
+        botId: ctx.me.id,
+        excludeSeqs: new Set([seq]),
+        maxMessages: PROACTIVE_WINDOW_MAX_MESSAGES,
+      });
       runtime.proactiveWindowBuffer.updateMessageText(
         threadKey,
         message.message_id,
-        text,
-        runtime.store.getThreadEpoch(threadKey),
+        mergeTextWithVoiceTranscript(text, cachedVoiceTranscript),
+        postEditEpoch,
       );
     }
 
@@ -2740,10 +2881,24 @@ function ingestThreadQueueItem(
       attachments: attachmentsToStore,
     });
     if (inserted && seq !== null) {
+      const postInsertEpoch = runtime.store.getThreadEpoch(threadKey);
+      const cachedReplyVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+        runtime,
+        threadKey,
+        postInsertEpoch,
+        getValidReplyTarget(message),
+      );
+      ensureProactiveWindowHydrated(runtime, threadKey, postInsertEpoch, {
+        botId: ctx.me.id,
+        excludeSeqs: new Set([seq]),
+        maxMessages: PROACTIVE_WINDOW_CONTEXT_LIMIT,
+      });
       runtime.proactiveWindowBuffer.push(
         threadKey,
-        toProactiveWindowMessage(message, text, senderName),
-        runtime.store.getThreadEpoch(threadKey),
+        toProactiveWindowMessage(message, text, senderName, {
+          replyToVoiceTranscript: cachedReplyVoiceTranscript,
+        }),
+        postInsertEpoch,
       );
     }
     return {
@@ -2851,10 +3006,32 @@ function ingestThreadQueueItem(
       return { insertedSeqs: [] };
     }
 
+    const postInsertEpoch = runtime.store.getThreadEpoch(threadKey);
+    const cachedVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+      runtime,
+      threadKey,
+      postInsertEpoch,
+      message,
+      primaryVoice,
+    );
+    const cachedReplyVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+      runtime,
+      threadKey,
+      postInsertEpoch,
+      getValidReplyTarget(message),
+    );
+    ensureProactiveWindowHydrated(runtime, threadKey, postInsertEpoch, {
+      botId: ctx.me.id,
+      excludeSeqs: new Set([seq]),
+      maxMessages: PROACTIVE_WINDOW_CONTEXT_LIMIT,
+    });
     runtime.proactiveWindowBuffer.push(
       threadKey,
-      toProactiveWindowMessage(message, text, senderName),
-      runtime.store.getThreadEpoch(threadKey),
+      toProactiveWindowMessage(message, text, senderName, {
+        voiceTranscript: cachedVoiceTranscript,
+        replyToVoiceTranscript: cachedReplyVoiceTranscript,
+      }),
+      postInsertEpoch,
     );
 
     if (!effectiveTrigger) {
@@ -3020,10 +3197,24 @@ function ingestThreadQueueItem(
     const rep =
       allowedItems.find((entry) => entry.text.trim().length > 0) ??
       allowedItems[0]!;
+    const postInsertEpoch = runtime.store.getThreadEpoch(threadKey);
+    const cachedReplyVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
+      runtime,
+      threadKey,
+      postInsertEpoch,
+      getValidReplyTarget(rep.message),
+    );
+    ensureProactiveWindowHydrated(runtime, threadKey, postInsertEpoch, {
+      botId: rep.ctx.me.id,
+      excludeSeqs: new Set(insertedSeqs),
+      maxMessages: PROACTIVE_WINDOW_CONTEXT_LIMIT,
+    });
     runtime.proactiveWindowBuffer.push(
       threadKey,
-      toProactiveWindowMessage(rep.message, joinedText, rep.senderName),
-      runtime.store.getThreadEpoch(threadKey),
+      toProactiveWindowMessage(rep.message, joinedText, rep.senderName, {
+        replyToVoiceTranscript: cachedReplyVoiceTranscript,
+      }),
+      postInsertEpoch,
     );
   }
 
@@ -3939,6 +4130,15 @@ async function runThreadTurn(
     });
     assistantPersisted = true;
     if (assistantEvent.inserted) {
+      const postAssistantEpoch = runtime.store.getThreadEpoch(threadKey);
+      ensureProactiveWindowHydrated(runtime, threadKey, postAssistantEpoch, {
+        botId: latestCtx.me.id,
+        excludeSeqs:
+          assistantEvent.seq !== null
+            ? new Set([assistantEvent.seq])
+            : undefined,
+        maxMessages: PROACTIVE_WINDOW_CONTEXT_LIMIT,
+      });
       runtime.proactiveWindowBuffer.push(
         threadKey,
         {
@@ -3959,7 +4159,7 @@ async function runThreadTurn(
           stickerEmoji: null,
           forwarded: false,
         },
-        runtime.store.getThreadEpoch(threadKey),
+        postAssistantEpoch,
       );
     }
 

@@ -9,6 +9,7 @@ import type {
   AgentSummarizeRequest,
 } from "./agent.ts";
 import {
+  type AudioTranscriber,
   AudioTranscriptionError,
   type AudioTranscriptionRequest,
   VoiceTranscriptLruCache,
@@ -36,6 +37,7 @@ import type {
   ProactiveWindowMessage,
 } from "./proactive-trigger.ts";
 import type { StoredReminder } from "./reminder-store.ts";
+import type { AudioDownloader } from "./telegram-audio.ts";
 import { TELEGRAM_STANDARD_API_MAX_FILE_BYTES } from "./telegram-media.ts";
 import {
   MAX_PLAIN_MESSAGE_CHARS,
@@ -11420,6 +11422,7 @@ describe("background context compaction", () => {
 });
 
 function createShadowHarness(options?: {
+  store?: ChatThreadStore;
   predictFn?: (
     messages: readonly ProactiveWindowMessage[],
     thresholds: ProactiveThresholds,
@@ -11429,8 +11432,11 @@ function createShadowHarness(options?: {
   settingsPatch?: Record<string, unknown>;
   logger?: Logger;
   maxConcurrentProactiveEvals?: number;
+  voiceTranscriptCache?: VoiceTranscriptLruCache;
+  audioTranscriber?: AudioTranscriber;
+  downloadAudio?: AudioDownloader;
 }) {
-  const store = new ChatThreadStore(":memory:");
+  const store = options?.store ?? new ChatThreadStore(":memory:");
   const settingsStore = new RuntimeSettingsStore(store.getDatabase());
   settingsStore.update({
     proactiveMode: "shadow",
@@ -11464,14 +11470,14 @@ function createShadowHarness(options?: {
         },
         skippedReason: null,
         latencyMs: 14,
-        variant: "tiny-v1",
+        variant: "rubert-tiny2",
       };
     },
     async checkHealth() {
       return {
         configured: true,
         available: true,
-        variant: "tiny-v1",
+        variant: "rubert-tiny2",
         latencyMs: 5,
         error: null,
       };
@@ -11495,6 +11501,9 @@ function createShadowHarness(options?: {
       proactiveStore,
       proactiveTriggerClient,
       maxConcurrentProactiveEvals: options?.maxConcurrentProactiveEvals,
+      voiceTranscriptCache: options?.voiceTranscriptCache,
+      audioTranscriber: options?.audioTranscriber,
+      downloadAudio: options?.downloadAudio,
       mediaGroupDebounceMs: 10,
       mediaGroupMaxWaitMs: 50,
       logger: options?.logger,
@@ -12388,6 +12397,247 @@ describe("proactive shadow mode", () => {
       expect(predictCalls).toHaveLength(1);
       expect(predictCalls[0]!.messages.map((m) => m.msgId)).toEqual([
         10, 11, 12,
+      ]);
+    } finally {
+      await bot.stop();
+      store.close();
+    }
+  });
+
+  test("hydrates cold ProactiveWindowBuffer from SQLite current epoch after restart without pulling compacted summaries", async () => {
+    const sharedStore = new ChatThreadStore(":memory:");
+    const firstInstance = createShadowHarness({ store: sharedStore });
+
+    try {
+      // Seed 2 old events that will be compacted out of the current epoch tail
+      const old1 = sharedStore.appendEvent({
+        threadKey: "-1001",
+        kind: "message",
+        role: "user",
+        content: "Alice: ancient message before compaction",
+        telegramMessageId: 1,
+        senderId: 101,
+        senderName: "Alice",
+        createdAt: 1_700_000_001_000,
+      });
+      const old2 = sharedStore.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Ancient bot reply",
+        telegramMessageId: 2,
+        replyToMessageId: 1,
+        createdAt: 1_700_000_002_000,
+      });
+
+      // Seed active messages in the first bot instance
+      await firstInstance.bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 1,
+          messageId: 10,
+          from: { id: 101, first_name: "Alice" },
+          text: "First draft",
+        }),
+      );
+      await firstInstance.bot.handleUpdate({
+        update_id: 2,
+        edited_message: {
+          message_id: 10,
+          date: 1_700_000_010,
+          edit_date: 1_700_000_011,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          text: "Edited first draft",
+        },
+      });
+      await firstInstance.bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 11,
+          from: { id: 102, first_name: "Bob" },
+          text: "@vesper_agent_bot explain WAL mode",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      await firstInstance.bot.stop();
+
+      // Commit a compaction that advances start_seq past old1/old2 and inserts a Tier 1 summary
+      const firstTailSeq = (old2.seq ?? 2) + 1;
+      const commitRes = sharedStore.commitCompaction({
+        threadKey: "-1001",
+        expectedEpoch: 1,
+        expectedStartSeq: 1,
+        nextStartSeq: firstTailSeq,
+        supersedeIds: [],
+        insertSummaries: [
+          {
+            tier: 1,
+            seqFrom: old1.seq!,
+            seqTo: old2.seq!,
+            content: "- Compacted summary of ancient messages",
+          },
+        ],
+      });
+      expect(commitRes.committed).toBe(true);
+
+      // Simulate container restart: new bot instance with an empty RAM ProactiveWindowBuffer
+      const restarted = createShadowHarness({ store: sharedStore });
+      try {
+        await restarted.bot.handleUpdate(
+          createGroupTextUpdate({
+            updateId: 4,
+            messageId: 12,
+            from: { id: 103, first_name: "Cara" },
+            text: "Does WAL work well with concurrent readers?",
+            replyToMessage: {
+              message_id: 10,
+              date: 1_700_000_010,
+              chat: { id: -1001, type: "supergroup", title: "Test Group" },
+              from: { id: 101, is_bot: false, first_name: "Alice" },
+              text: "Edited first draft",
+            },
+          }),
+        );
+        await restarted.bot.stop();
+
+        expect(restarted.predictCalls).toHaveLength(1);
+        const sentWindow = restarted.predictCalls[0]!.messages;
+        expect(
+          sentWindow.map((m) => [m.msgId, m.isBot, m.senderId, m.text]),
+        ).toEqual([
+          [10, false, "101", "Edited first draft"],
+          [11, false, "102", "@vesper_agent_bot explain WAL mode"],
+          [900, true, String(BOT_INFO.id), "Bot reply!"],
+          [12, false, "103", "Does WAL work well with concurrent readers?"],
+        ]);
+        expect(sentWindow[3]!.replyToId).toBe(10);
+        // Compacted summary and evicted messages must never enter the window
+        expect(
+          sentWindow.some(
+            (m) =>
+              m.text.includes("ancient") ||
+              m.text.includes("Compacted summary"),
+          ),
+        ).toBe(false);
+      } finally {
+        await restarted.bot.stop();
+      }
+    } finally {
+      await firstInstance.bot.stop();
+      sharedStore.close();
+    }
+  });
+
+  test("forwards cached voice transcripts to ProactiveWindowMessage without running transcription on passive messages", async () => {
+    let transcribeCalls = 0;
+    const voiceTranscriptCache = new VoiceTranscriptLruCache();
+    const audioTranscriber: AudioTranscriber = {
+      async transcribe() {
+        transcribeCalls += 1;
+        return { text: "transcribed on explicit trigger" };
+      },
+    };
+
+    const { bot, store, predictCalls } = createShadowHarness({
+      voiceTranscriptCache,
+      audioTranscriber,
+      downloadAudio: async () => ({
+        ok: true,
+        bytes: new Uint8Array([1, 2, 3]),
+        format: "ogg",
+        mimeType: "audio/ogg",
+        fileName: "voice.ogg",
+        byteLength: 3,
+      }),
+    });
+
+    try {
+      // Pre-populate cache for one voice file_unique_id (epoch 1)
+      voiceTranscriptCache.set(
+        "-1001",
+        1,
+        "voice-cached-uid",
+        "who knows how to quantize ONNX models?",
+      );
+
+      // 1. Passive uncached voice message: must NOT invoke transcriber or sidecar (no_text),
+      //    but remains in the window with media="voice_message".
+      await bot.handleUpdate({
+        update_id: 1,
+        message: {
+          message_id: 20,
+          date: 1_700_000_020,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 101, is_bot: false, first_name: "Alice" },
+          voice: {
+            file_id: "f-uncached",
+            file_unique_id: "voice-uncached-uid",
+            duration: 5,
+            mime_type: "audio/ogg",
+          },
+        },
+      });
+      expect(transcribeCalls).toBe(0);
+      expect(predictCalls).toHaveLength(0);
+
+      // 2. Passive voice message with an already-cached transcript: must NOT invoke transcriber,
+      //    and MUST pass the cached transcript to the sidecar as target text.
+      await bot.handleUpdate({
+        update_id: 2,
+        message: {
+          message_id: 21,
+          date: 1_700_000_025,
+          chat: { id: -1001, type: "supergroup", title: "Test Group" },
+          from: { id: 102, is_bot: false, first_name: "Bob" },
+          voice: {
+            file_id: "f-cached",
+            file_unique_id: "voice-cached-uid",
+            duration: 6,
+            mime_type: "audio/ogg",
+          },
+        },
+      });
+      expect(transcribeCalls).toBe(0);
+      expect(predictCalls).toHaveLength(1);
+      expect(
+        predictCalls[0]!.messages.map((m) => [m.msgId, m.media, m.text]),
+      ).toEqual([
+        [20, "voice_message", ""],
+        [21, "voice_message", "who knows how to quantize ONNX models?"],
+      ]);
+
+      // 3. Explicit @bot trigger transcribes passive voice #20 via lookback and updates the buffer
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 3,
+          messageId: 22,
+          from: { id: 103, first_name: "Cara" },
+          text: "@vesper_agent_bot what did Alice say?",
+          entities: [{ type: "mention", offset: 0, length: 17 }],
+        }),
+      );
+      expect(transcribeCalls).toBe(1);
+
+      // 4. Subsequent passive message sees voice #20's newly transcribed text in the window
+      await bot.handleUpdate(
+        createGroupTextUpdate({
+          updateId: 4,
+          messageId: 23,
+          from: { id: 101, first_name: "Alice" },
+          text: "Exactly what I meant!",
+        }),
+      );
+      await bot.stop();
+
+      expect(predictCalls).toHaveLength(2);
+      expect(
+        predictCalls[1]!.messages.map((m) => [m.msgId, m.media, m.text]),
+      ).toEqual([
+        [20, "voice_message", "transcribed on explicit trigger"],
+        [21, "voice_message", "who knows how to quantize ONNX models?"],
+        [22, null, "@vesper_agent_bot what did Alice say?"],
+        [900, null, "Bot reply!"],
+        [23, null, "Exactly what I meant!"],
       ]);
     } finally {
       await bot.stop();
