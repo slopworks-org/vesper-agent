@@ -45,6 +45,10 @@ Optional environment variables:
 - `LOG_FORMAT` — `json` or `pretty` (defaults to `json` when `NODE_ENV=production`, `pretty` otherwise)
 - `ADMIN_HOST` / `HOST` — HTTP bind address for `/health` and the optional admin panel (default `127.0.0.1`, `0.0.0.0` in Docker)
 - `ADMIN_PORT` / `PORT` — HTTP port (default `8787`)
+- `KARMA_SIDECAR_URL` — optional URL of the local [`slopworks/chat-karma`](https://huggingface.co/slopworks/chat-karma) CPU ONNX sidecar (e.g. `http://chat-karma:8789`, enabled via `docker compose --profile karma up -d`)
+- `KARMA_EVALUATOR_MODE` — `hybrid` (default when `KARMA_SIDECAR_URL` is set: fast local CPU gate skips benign turns and escalates suspicious turns to OpenRouter Decisions API with automatic fallback), `local` (100% CPU, zero OpenRouter calls), or `remote` (OpenRouter Decisions API only)
+- `KARMA_GATE_THRESHOLD` — integer `1..99` (default `25`, i.e. `0.25`) controlling the escalation threshold in `hybrid` mode
+- `KARMA_SIDECAR_TIMEOUT_MS` — HTTP timeout in ms for sidecar requests (default `5000`)
 
 ### Telegram Mini App Admin Panel (Optional)
 

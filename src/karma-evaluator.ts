@@ -5,11 +5,17 @@ import { sanitizePromptLabel } from "./prompt-sanitize.ts";
 export const OPENROUTER_DECISIONS_URL =
   "https://openrouter.ai/api/v1/decisions";
 export const DEFAULT_KARMA_MODEL = "google/gemini-decision-2";
+export const DEFAULT_KARMA_GATE_THRESHOLD = 25;
+
+export type KarmaEvaluatorMode = "remote" | "hybrid" | "local";
 
 const DEFAULT_CONFIDENCE_THRESHOLD = 75;
 const MIN_CONFIDENCE_THRESHOLD = 50;
 const MAX_CONFIDENCE_THRESHOLD = 99;
+const MIN_GATE_THRESHOLD = 1;
+const MAX_GATE_THRESHOLD = 99;
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_SIDECAR_TIMEOUT_MS = 5_000;
 const MAX_STATE_CHARS = 3_000;
 const MIN_CHOICE_CONFIDENCE = 0.5;
 
@@ -45,6 +51,10 @@ export interface KarmaEvaluatorConfig {
   model?: string | undefined;
   confidenceThreshold?: number | undefined;
   timeoutMs?: number | undefined;
+  sidecarUrl?: string | undefined;
+  sidecarTimeoutMs?: number | undefined;
+  mode?: KarmaEvaluatorMode | undefined;
+  gateThreshold?: number | undefined;
   getSettings?:
     (() => { model: string; confidenceThreshold: number }) | undefined;
   fetchFn?: typeof fetch | undefined;
@@ -194,8 +204,242 @@ function normalizeThreshold(rawThreshold: number | undefined): number {
   );
 }
 
+function normalizeGateThreshold(rawThreshold: number | undefined): number {
+  if (rawThreshold === undefined || !Number.isFinite(rawThreshold)) {
+    return DEFAULT_KARMA_GATE_THRESHOLD;
+  }
+  return Math.min(
+    MAX_GATE_THRESHOLD,
+    Math.max(MIN_GATE_THRESHOLD, rawThreshold),
+  );
+}
+
+function buildSidecarEvaluateUrl(baseUrl: string): string {
+  return `${baseUrl.replace(/\/+$/, "")}/evaluate`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface ParsedSidecarResponse {
+  toxic: boolean;
+  confidence: number;
+  severity: KarmaSeverity | null;
+  category: KarmaCategory;
+  latencyMs?: number | undefined;
+  variant?: string | undefined;
+}
+
+async function evaluateViaSidecar(params: {
+  sidecarUrl: string;
+  timeoutMs: number;
+  request: KarmaEvaluationRequest;
+  confidenceThreshold: number;
+  fetchFn: typeof fetch;
+  logger?: Logger | undefined;
+}): Promise<ParsedSidecarResponse | null> {
+  const url = buildSidecarEvaluateUrl(params.sidecarUrl);
+  let response: Response;
+  try {
+    response = await params.fetchFn(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        botUsername: params.request.botUsername,
+        senderName: params.request.senderName,
+        triggerMessage: params.request.triggerMessage,
+        recentContext: params.request.recentContext,
+        confidenceThreshold: params.confidenceThreshold / 100,
+      }),
+      signal: AbortSignal.timeout(params.timeoutMs),
+    });
+  } catch (error) {
+    params.logger?.warn("karma_sidecar_request_failed", serializeError(error));
+    return null;
+  }
+
+  if (!response.ok) {
+    params.logger?.warn("karma_sidecar_http_error", {
+      status: response.status,
+    });
+    return null;
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch (error) {
+    params.logger?.warn("karma_sidecar_invalid_json", serializeError(error));
+    return null;
+  }
+
+  if (
+    !isRecord(payload) ||
+    typeof payload.toxic !== "boolean" ||
+    typeof payload.confidence !== "number" ||
+    !Number.isFinite(payload.confidence) ||
+    payload.confidence < 0 ||
+    payload.confidence > 1
+  ) {
+    params.logger?.warn("karma_sidecar_malformed_payload", {});
+    return null;
+  }
+
+  const severity =
+    typeof payload.severity === "string" &&
+    VALID_SEVERITIES.has(payload.severity as KarmaSeverity)
+      ? (payload.severity as KarmaSeverity)
+      : null;
+
+  const category: KarmaCategory =
+    typeof payload.category === "string" &&
+    VALID_CATEGORIES.has(payload.category as KarmaCategory)
+      ? (payload.category as KarmaCategory)
+      : "insult";
+
+  const latencyMs =
+    typeof payload.latencyMs === "number" && Number.isFinite(payload.latencyMs)
+      ? payload.latencyMs
+      : undefined;
+  const variant =
+    typeof payload.variant === "string" ? payload.variant : undefined;
+
+  return {
+    toxic: payload.toxic,
+    confidence: payload.confidence,
+    severity,
+    category,
+    latencyMs,
+    variant,
+  };
+}
+
+async function evaluateViaOpenRouter(params: {
+  apiKey: string;
+  model: string;
+  confidenceThreshold: number;
+  timeoutMs: number;
+  request: KarmaEvaluationRequest;
+  fetchFn: typeof fetch;
+  logger?: Logger | undefined;
+}): Promise<KarmaEvaluationResult> {
+  const state = formatDecisionState(params.request);
+
+  let response: Response;
+  try {
+    response = await params.fetchFn(OPENROUTER_DECISIONS_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: params.model,
+        state,
+        questions: DECISIONS_QUESTIONS,
+      }),
+      signal: AbortSignal.timeout(params.timeoutMs),
+    });
+  } catch (error) {
+    params.logger?.warn("karma_decision_request_failed", serializeError(error));
+    return { toxic: false };
+  }
+
+  if (!response.ok) {
+    params.logger?.warn("karma_decision_http_error", {
+      status: response.status,
+      model: params.model,
+    });
+    return { toxic: false };
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch (error) {
+    params.logger?.warn("karma_decision_invalid_json", serializeError(error));
+    return { toxic: false };
+  }
+
+  if (!isRecord(payload) || !isRecord(payload.answers)) {
+    params.logger?.warn("karma_decision_malformed_payload", {
+      model: params.model,
+    });
+    return { toxic: false };
+  }
+
+  const answers = payload.answers;
+  const directedAnswer = answers.directed_at_bot;
+  const severityAnswer = answers.severity;
+  const categoryAnswer = answers.category;
+
+  if (
+    (isRecord(directedAnswer) && directedAnswer.type === "refusal") ||
+    (isRecord(severityAnswer) && severityAnswer.type === "refusal") ||
+    (isRecord(categoryAnswer) && categoryAnswer.type === "refusal")
+  ) {
+    params.logger?.warn("karma_decision_refusal", { model: params.model });
+    return { toxic: false };
+  }
+
+  if (
+    !isRecord(directedAnswer) ||
+    directedAnswer.type !== "noul" ||
+    typeof directedAnswer.noul !== "number" ||
+    !Number.isFinite(directedAnswer.noul) ||
+    directedAnswer.noul < 0 ||
+    directedAnswer.noul > 1
+  ) {
+    params.logger?.warn("karma_decision_invalid_directed_answer", {
+      model: params.model,
+    });
+    return { toxic: false };
+  }
+
+  if (directedAnswer.noul < params.confidenceThreshold / 100) {
+    return { toxic: false };
+  }
+
+  if (!isRecord(severityAnswer) || severityAnswer.type !== "choice") {
+    return { toxic: false };
+  }
+
+  if (
+    severityAnswer.confidence !== undefined &&
+    (typeof severityAnswer.confidence !== "number" ||
+      !Number.isFinite(severityAnswer.confidence) ||
+      severityAnswer.confidence < MIN_CHOICE_CONFIDENCE)
+  ) {
+    return { toxic: false };
+  }
+
+  if (
+    typeof severityAnswer.choice !== "string" ||
+    !VALID_SEVERITIES.has(severityAnswer.choice as KarmaSeverity)
+  ) {
+    return { toxic: false };
+  }
+  const severity = severityAnswer.choice as KarmaSeverity;
+
+  let category: KarmaCategory = "insult";
+  if (
+    isRecord(categoryAnswer) &&
+    categoryAnswer.type === "choice" &&
+    typeof categoryAnswer.choice === "string" &&
+    VALID_CATEGORIES.has(categoryAnswer.choice as KarmaCategory)
+  ) {
+    category = categoryAnswer.choice as KarmaCategory;
+  }
+
+  return {
+    toxic: true,
+    severity,
+    category,
+    confidence: directedAnswer.noul,
+  };
 }
 
 export function createKarmaEvaluator(
@@ -203,6 +447,12 @@ export function createKarmaEvaluator(
 ): KarmaEvaluator {
   const fetchFn = config.fetchFn ?? fetch;
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const sidecarUrl = config.sidecarUrl?.trim() || undefined;
+  const sidecarTimeoutMs =
+    config.sidecarTimeoutMs ?? DEFAULT_SIDECAR_TIMEOUT_MS;
+  const mode: KarmaEvaluatorMode =
+    config.mode ?? (sidecarUrl ? "hybrid" : "remote");
+  const gateThreshold = normalizeGateThreshold(config.gateThreshold);
   const logger = config.logger;
 
   return {
@@ -219,116 +469,75 @@ export function createKarmaEvaluator(
       const confidenceThreshold = normalizeThreshold(
         dynamicSettings?.confidenceThreshold ?? config.confidenceThreshold,
       );
-      const state = formatDecisionState(request);
 
-      let response: Response;
-      try {
-        response = await fetchFn(OPENROUTER_DECISIONS_URL, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${config.apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model,
-            state,
-            questions: DECISIONS_QUESTIONS,
-          }),
-          signal: AbortSignal.timeout(timeoutMs),
+      if (mode === "local") {
+        if (!sidecarUrl) {
+          logger?.warn("karma_sidecar_not_configured", { mode });
+          return { toxic: false };
+        }
+        const local = await evaluateViaSidecar({
+          sidecarUrl,
+          timeoutMs: sidecarTimeoutMs,
+          request,
+          confidenceThreshold,
+          fetchFn,
+          logger,
         });
-      } catch (error) {
-        logger?.warn("karma_decision_request_failed", serializeError(error));
-        return { toxic: false };
+        if (
+          !local ||
+          !local.toxic ||
+          local.confidence < confidenceThreshold / 100 ||
+          local.severity === null
+        ) {
+          return { toxic: false };
+        }
+        return {
+          toxic: true,
+          severity: local.severity,
+          category: local.category,
+          confidence: local.confidence,
+        };
       }
 
-      if (!response.ok) {
-        logger?.warn("karma_decision_http_error", {
-          status: response.status,
-          model,
+      if (mode === "hybrid" && sidecarUrl) {
+        const local = await evaluateViaSidecar({
+          sidecarUrl,
+          timeoutMs: sidecarTimeoutMs,
+          request,
+          confidenceThreshold,
+          fetchFn,
+          logger,
         });
-        return { toxic: false };
+        if (local !== null) {
+          if (local.confidence < gateThreshold / 100) {
+            logger?.info("karma_sidecar_gate_skipped", {
+              confidence: local.confidence,
+              gateThreshold,
+              latencyMs: local.latencyMs,
+              variant: local.variant,
+            });
+            return { toxic: false };
+          }
+          logger?.info("karma_sidecar_escalated", {
+            confidence: local.confidence,
+            gateThreshold,
+            latencyMs: local.latencyMs,
+            variant: local.variant,
+          });
+        } else {
+          logger?.warn("karma_sidecar_fallback", { model });
+        }
       }
 
-      let payload: unknown;
-      try {
-        payload = await response.json();
-      } catch (error) {
-        logger?.warn("karma_decision_invalid_json", serializeError(error));
-        return { toxic: false };
-      }
-
-      if (!isRecord(payload) || !isRecord(payload.answers)) {
-        logger?.warn("karma_decision_malformed_payload", { model });
-        return { toxic: false };
-      }
-
-      const answers = payload.answers;
-      const directedAnswer = answers.directed_at_bot;
-      const severityAnswer = answers.severity;
-      const categoryAnswer = answers.category;
-
-      if (
-        (isRecord(directedAnswer) && directedAnswer.type === "refusal") ||
-        (isRecord(severityAnswer) && severityAnswer.type === "refusal") ||
-        (isRecord(categoryAnswer) && categoryAnswer.type === "refusal")
-      ) {
-        logger?.warn("karma_decision_refusal", { model });
-        return { toxic: false };
-      }
-
-      if (
-        !isRecord(directedAnswer) ||
-        directedAnswer.type !== "noul" ||
-        typeof directedAnswer.noul !== "number" ||
-        !Number.isFinite(directedAnswer.noul) ||
-        directedAnswer.noul < 0 ||
-        directedAnswer.noul > 1
-      ) {
-        logger?.warn("karma_decision_invalid_directed_answer", { model });
-        return { toxic: false };
-      }
-
-      if (directedAnswer.noul < confidenceThreshold / 100) {
-        return { toxic: false };
-      }
-
-      if (!isRecord(severityAnswer) || severityAnswer.type !== "choice") {
-        return { toxic: false };
-      }
-
-      if (
-        severityAnswer.confidence !== undefined &&
-        (typeof severityAnswer.confidence !== "number" ||
-          !Number.isFinite(severityAnswer.confidence) ||
-          severityAnswer.confidence < MIN_CHOICE_CONFIDENCE)
-      ) {
-        return { toxic: false };
-      }
-
-      if (
-        typeof severityAnswer.choice !== "string" ||
-        !VALID_SEVERITIES.has(severityAnswer.choice as KarmaSeverity)
-      ) {
-        return { toxic: false };
-      }
-      const severity = severityAnswer.choice as KarmaSeverity;
-
-      let category: KarmaCategory = "insult";
-      if (
-        isRecord(categoryAnswer) &&
-        categoryAnswer.type === "choice" &&
-        typeof categoryAnswer.choice === "string" &&
-        VALID_CATEGORIES.has(categoryAnswer.choice as KarmaCategory)
-      ) {
-        category = categoryAnswer.choice as KarmaCategory;
-      }
-
-      return {
-        toxic: true,
-        severity,
-        category,
-        confidence: directedAnswer.noul,
-      };
+      return evaluateViaOpenRouter({
+        apiKey: config.apiKey,
+        model,
+        confidenceThreshold,
+        timeoutMs,
+        request,
+        fetchFn,
+        logger,
+      });
     },
   };
 }

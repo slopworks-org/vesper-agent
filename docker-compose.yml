@@ -40,6 +40,31 @@ services:
       retries: 3
       start_period: 60s
 
+  chat-karma:
+    profiles: ["karma"]
+    image: ghcr.io/slopworks-org/vesper-agent-chat-karma:latest
+    build: ./sidecar/chat-karma
+    restart: unless-stopped
+    environment:
+      KARMA_MODEL_VARIANT: ${KARMA_MODEL_VARIANT:-rumodernbert-base}
+      KARMA_CPU_THREADS: ${KARMA_CPU_THREADS:-2}
+      HF_HOME: /cache/hf
+    volumes:
+      - chat_karma_cache:/cache
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8789/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
 volumes:
   vesper_data:
   chat_trigger_cache:
+  chat_karma_cache:

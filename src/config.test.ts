@@ -30,6 +30,8 @@ describe("loadConfig", () => {
         host: DEFAULT_ADMIN_HOST,
         port: DEFAULT_ADMIN_PORT,
       },
+      karmaEvaluatorMode: "remote",
+      karmaGateThreshold: 25,
     });
   });
 
@@ -395,6 +397,78 @@ describe("loadConfig", () => {
           PROACTIVE_TRIGGER_TIMEOUT_MS: invalid,
         }),
       ).toThrow("PROACTIVE_TRIGGER_TIMEOUT_MS");
+    }
+  });
+
+  test("parses karma sidecar URL, mode, gate threshold, and timeout", () => {
+    const defaults = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+    });
+    expect("karmaSidecarUrl" in defaults).toBe(false);
+    expect("karmaSidecarTimeoutMs" in defaults).toBe(false);
+    expect(defaults.karmaEvaluatorMode).toBe("remote");
+    expect(defaults.karmaGateThreshold).toBe(25);
+
+    const withSidecar = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      KARMA_SIDECAR_URL: "  http://chat-karma:8789/  ",
+      KARMA_SIDECAR_TIMEOUT_MS: " 3000 ",
+      KARMA_GATE_THRESHOLD: " 35 ",
+    });
+    expect(withSidecar.karmaSidecarUrl).toBe("http://chat-karma:8789/");
+    expect(withSidecar.karmaSidecarTimeoutMs).toBe(3_000);
+    expect(withSidecar.karmaEvaluatorMode).toBe("hybrid");
+    expect(withSidecar.karmaGateThreshold).toBe(35);
+
+    const localMode = loadConfig({
+      TELEGRAM_BOT_TOKEN: "123:abc",
+      OPENROUTER_API_KEY: "sk-or-test",
+      KARMA_SIDECAR_URL: "https://karma.example.com/api/",
+      KARMA_EVALUATOR_MODE: "LOCAL",
+    });
+    expect(localMode.karmaSidecarUrl).toBe("https://karma.example.com/api");
+    expect(localMode.karmaEvaluatorMode).toBe("local");
+
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        KARMA_EVALUATOR_MODE: "local",
+      }),
+    ).toThrow("KARMA_SIDECAR_URL");
+
+    expect(() =>
+      loadConfig({
+        TELEGRAM_BOT_TOKEN: "123:abc",
+        OPENROUTER_API_KEY: "sk-or-test",
+        KARMA_EVALUATOR_MODE: "invalid",
+      }),
+    ).toThrow("KARMA_EVALUATOR_MODE");
+
+    for (const badGate of ["0", "100", "-5", "abc"]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          KARMA_GATE_THRESHOLD: badGate,
+        }),
+      ).toThrow("KARMA_GATE_THRESHOLD");
+    }
+
+    for (const badUrl of [
+      "not-a-url",
+      "ftp://chat-karma:8789",
+      "http://user:pass@chat-karma:8789",
+    ]) {
+      expect(() =>
+        loadConfig({
+          TELEGRAM_BOT_TOKEN: "123:abc",
+          OPENROUTER_API_KEY: "sk-or-test",
+          KARMA_SIDECAR_URL: badUrl,
+        }),
+      ).toThrow("KARMA_SIDECAR_URL");
     }
   });
 });

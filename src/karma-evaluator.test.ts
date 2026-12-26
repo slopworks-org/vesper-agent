@@ -455,4 +455,293 @@ describe("createKarmaEvaluator", () => {
     });
     expect(capturedBody?.state).toContain("Triggering message from Unknown:\n");
   });
+
+  test("hybrid mode skips OpenRouter when sidecar confidence is below gateThreshold", async () => {
+    const calledUrls: string[] = [];
+    const { logger, records } = createTestLogger();
+
+    const mockFetch = (async (input, init) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url === "http://chat-karma:8789/evaluate") {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        expect(body.botUsername).toBe("vesper_bot");
+        expect(body.confidenceThreshold).toBe(0.75);
+        return new Response(
+          JSON.stringify({
+            toxic: false,
+            confidence: 0.09,
+            severity: null,
+            category: null,
+            latencyMs: 18,
+            variant: "rumodernbert-base",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected remote call to ${url}`);
+    }) as typeof fetch;
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: "http://chat-karma:8789/",
+      gateThreshold: 25,
+      fetchFn: mockFetch,
+      logger,
+    });
+
+    const result = await evaluator.evaluate({
+      botUsername: "vesper_bot",
+      senderName: "Alice",
+      triggerMessage: "@vesper_bot fuck this webpack config, help me fix it",
+      recentContext: ["Alice: stuck on build"],
+    });
+
+    expect(result).toEqual({ toxic: false });
+    expect(calledUrls).toEqual(["http://chat-karma:8789/evaluate"]);
+    expect(records.some((r) => r.msg === "karma_sidecar_gate_skipped")).toBe(
+      true,
+    );
+  });
+
+  test("hybrid mode escalates suspicious messages to OpenRouter Decisions API", async () => {
+    const calledUrls: string[] = [];
+    const { logger, records } = createTestLogger();
+
+    const mockFetch = (async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url === "http://chat-karma:8789/evaluate") {
+        return new Response(
+          JSON.stringify({
+            toxic: false,
+            confidence: 0.42,
+            severity: null,
+            category: null,
+            latencyMs: 21,
+            variant: "rumodernbert-base",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          answers: {
+            directed_at_bot: { type: "noul", noul: 0.89 },
+            severity: { type: "choice", choice: "mild", confidence: 0.81 },
+            category: {
+              type: "choice",
+              choice: "provocation",
+              confidence: 0.77,
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: "http://chat-karma:8789",
+      mode: "hybrid",
+      gateThreshold: 25,
+      fetchFn: mockFetch,
+      logger,
+    });
+
+    const result = await evaluator.evaluate({
+      botUsername: "vesper_bot",
+      senderName: "Bob",
+      triggerMessage: "@vesper_bot admit you are a broken toaster",
+      recentContext: ["@vesper_bot: How can I help?"],
+    });
+
+    expect(calledUrls).toEqual([
+      "http://chat-karma:8789/evaluate",
+      OPENROUTER_DECISIONS_URL,
+    ]);
+    expect(result).toEqual({
+      toxic: true,
+      severity: "mild",
+      category: "provocation",
+      confidence: 0.89,
+    });
+    expect(records.some((r) => r.msg === "karma_sidecar_escalated")).toBe(true);
+  });
+
+  test("hybrid mode falls back to OpenRouter when sidecar fails or returns 503", async () => {
+    const calledUrls: string[] = [];
+    const { logger, records } = createTestLogger();
+
+    const mockFetch = (async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url === "http://chat-karma:8789/evaluate") {
+        return new Response(JSON.stringify({ status: "loading" }), {
+          status: 503,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          answers: {
+            directed_at_bot: { type: "noul", noul: 0.93 },
+            severity: { type: "choice", choice: "severe", confidence: 0.91 },
+            category: {
+              type: "choice",
+              choice: "harassment",
+              confidence: 0.85,
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: "http://chat-karma:8789",
+      mode: "hybrid",
+      fetchFn: mockFetch,
+      logger,
+    });
+
+    const result = await evaluator.evaluate({
+      senderName: "Bob",
+      triggerMessage: "go away useless trash",
+      recentContext: [],
+    });
+
+    expect(calledUrls).toEqual([
+      "http://chat-karma:8789/evaluate",
+      OPENROUTER_DECISIONS_URL,
+    ]);
+    expect(result).toEqual({
+      toxic: true,
+      severity: "severe",
+      category: "harassment",
+      confidence: 0.93,
+    });
+    expect(records.some((r) => r.msg === "karma_sidecar_http_error")).toBe(
+      true,
+    );
+    expect(records.some((r) => r.msg === "karma_sidecar_fallback")).toBe(true);
+  });
+
+  test("local mode uses sidecar exclusively and respects dynamic threshold", async () => {
+    const calledUrls: string[] = [];
+    let threshold = 60;
+
+    const mockFetch = (async (input, init) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url !== "http://chat-karma:8789/evaluate") {
+        throw new Error(`Local mode must not call ${url}`);
+      }
+      const body = JSON.parse(String(init?.body)) as {
+        confidenceThreshold: number;
+      };
+      const conf = 0.72;
+      return new Response(
+        JSON.stringify({
+          toxic: conf >= body.confidenceThreshold,
+          confidence: conf,
+          severity: "moderate",
+          category: "insult",
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: "http://chat-karma:8789",
+      mode: "local",
+      getSettings: () => ({
+        model: DEFAULT_KARMA_MODEL,
+        confidenceThreshold: threshold,
+      }),
+      fetchFn: mockFetch,
+    });
+
+    const r1 = await evaluator.evaluate({
+      senderName: "Bob",
+      triggerMessage: "you are completely useless",
+      recentContext: [],
+    });
+    expect(r1).toEqual({
+      toxic: true,
+      severity: "moderate",
+      category: "insult",
+      confidence: 0.72,
+    });
+
+    threshold = 80;
+    const r2 = await evaluator.evaluate({
+      senderName: "Bob",
+      triggerMessage: "you are completely useless",
+      recentContext: [],
+    });
+    expect(r2).toEqual({ toxic: false });
+    expect(calledUrls).toEqual([
+      "http://chat-karma:8789/evaluate",
+      "http://chat-karma:8789/evaluate",
+    ]);
+  });
+
+  test("local mode fails safe when sidecar request throws", async () => {
+    const { logger, records } = createTestLogger();
+    const mockFetch = (async () => {
+      throw new Error("ECONNREFUSED");
+    }) as unknown as typeof fetch;
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: "http://chat-karma:8789",
+      mode: "local",
+      fetchFn: mockFetch,
+      logger,
+    });
+
+    const result = await evaluator.evaluate({
+      senderName: "Bob",
+      triggerMessage: "insult",
+      recentContext: [],
+    });
+    expect(result).toEqual({ toxic: false });
+    expect(records.some((r) => r.msg === "karma_sidecar_request_failed")).toBe(
+      true,
+    );
+  });
+
+  test("explicit remote mode ignores sidecarUrl and calls OpenRouter directly", async () => {
+    const calledUrls: string[] = [];
+    const mockFetch = (async (input) => {
+      calledUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          answers: {
+            directed_at_bot: { type: "noul", noul: 0.1 },
+            severity: { type: "choice", choice: "none" },
+            category: { type: "choice", choice: "none" },
+          },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: "http://chat-karma:8789",
+      mode: "remote",
+      fetchFn: mockFetch,
+    });
+
+    const result = await evaluator.evaluate({
+      senderName: "Alice",
+      triggerMessage: "hello",
+      recentContext: [],
+    });
+    expect(result).toEqual({ toxic: false });
+    expect(calledUrls).toEqual([OPENROUTER_DECISIONS_URL]);
+  });
 });
