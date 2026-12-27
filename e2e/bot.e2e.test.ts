@@ -104,6 +104,26 @@ async function waitForStoreContent(
   );
 }
 
+async function waitForEpoch(
+  store: ChatThreadStore,
+  threadKey: string,
+  minEpoch: number,
+  timeoutMs = 45_000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const snapshot = store.getPromptSnapshot(threadKey);
+    if (snapshot.epoch >= minEpoch) {
+      return snapshot;
+    }
+    await Bun.sleep(200);
+  }
+  const latest = store.getPromptSnapshot(threadKey);
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for epoch >= ${minEpoch} in thread ${threadKey} (current epoch=${latest.epoch}).`,
+  );
+}
+
 async function sendPassiveBatch(
   driver: TelegramTestDriver,
   store: ChatThreadStore,
@@ -258,7 +278,7 @@ describe("Telegram + OpenRouter E2E", () => {
       { chatId: groupChatId, timeoutMs: 45_000 },
     );
 
-    const phase1Snapshot = runningBot.store.getPromptSnapshot(threadKey);
+    const phase1Snapshot = await waitForEpoch(runningBot.store, threadKey, 2);
     const phase1Memory = phase1Snapshot.messages[0]?.content ?? "";
     const phase1ReplyText = phase1Reply.messages.map((m) => m.text).join("\n");
     const memoryEndMarker = "[End of conversation memory]";
@@ -304,7 +324,11 @@ describe("Telegram + OpenRouter E2E", () => {
       `@${runningBot.username} Quick check on our latest notes: what is the official codename for Phase 2? Reply with only the codename.`,
       { chatId: groupChatId, timeoutMs: 45_000 },
     );
-    const phase2MidSnapshot = runningBot.store.getPromptSnapshot(threadKey);
+    const phase2MidSnapshot = await waitForEpoch(
+      runningBot.store,
+      threadKey,
+      3,
+    );
     const phase2MidText = phase2MidReply.messages.map((m) => m.text).join("\n");
     expect(phase2MidSnapshot.epoch).toBeGreaterThanOrEqual(3);
     expect(phase2MidText.toUpperCase()).toContain("COBALT");
@@ -337,7 +361,7 @@ describe("Telegram + OpenRouter E2E", () => {
       { chatId: groupChatId, timeoutMs: 60_000 },
     );
 
-    const finalSnapshot = runningBot.store.getPromptSnapshot(threadKey);
+    const finalSnapshot = await waitForEpoch(runningBot.store, threadKey, 4);
     const finalMemory = finalSnapshot.messages[0]?.content ?? "";
     const finalReplyText = phase2FinalReply.messages
       .map((m) => m.text)
