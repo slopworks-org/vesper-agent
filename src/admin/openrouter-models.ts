@@ -32,6 +32,12 @@ export interface OpenRouterModelCatalogResult {
   cachedAt: number | null;
 }
 
+type OpenRouterModelCatalog = {
+  getCatalog: (getOptions?: {
+    forceRefresh?: boolean | undefined;
+  }) => Promise<OpenRouterModelCatalogResult>;
+};
+
 const REASONING_EFFORT_ORDER: readonly AgentReasoningEffort[] = [
   "none",
   "minimal",
@@ -41,111 +47,64 @@ const REASONING_EFFORT_ORDER: readonly AgentReasoningEffort[] = [
   "xhigh",
   "max",
 ];
-
 const REASONING_EFFORT_SET = new Set<string>(REASONING_EFFORT_ORDER);
-
-interface RawOpenRouterModelReasoning {
-  mandatory?: unknown;
-  default_enabled?: unknown;
-  default_effort?: unknown;
-  supported_efforts?: unknown;
-}
 
 interface RawOpenRouterModel {
   id?: unknown;
   name?: unknown;
   context_length?: unknown;
-  architecture?: {
-    input_modalities?: unknown;
-  } | null;
-  reasoning?: RawOpenRouterModelReasoning | null;
+  architecture?: { input_modalities?: unknown } | null;
+  reasoning?: Record<string, unknown> | null;
   supported_parameters?: unknown;
 }
 
 function parseReasoningEffortValue(raw: unknown): AgentReasoningEffort | null {
-  if (typeof raw !== "string") {
-    return null;
-  }
-  const normalized = raw.trim().toLowerCase();
-  return REASONING_EFFORT_SET.has(normalized)
-    ? (normalized as AgentReasoningEffort)
-    : null;
+  const norm = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return REASONING_EFFORT_SET.has(norm) ? (norm as AgentReasoningEffort) : null;
 }
 
 function normalizeReasoningInfo(
   raw: unknown,
 ): AdminModelReasoningInfo | null | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (raw === null) {
-    return null;
-  }
-  if (typeof raw !== "object") {
-    return undefined;
-  }
+  if (raw === undefined || raw === null) return raw;
+  if (typeof raw !== "object") return undefined;
 
-  const record = raw as Record<string, unknown>;
-  const mandatory = Boolean(record.mandatory);
-
+  const r = raw as Record<string, unknown>;
+  const mandatory = Boolean(r.mandatory);
   const rawDefaultEnabled =
-    record.defaultEnabled !== undefined
-      ? record.defaultEnabled
-      : record.default_enabled;
-  const defaultEnabled =
-    typeof rawDefaultEnabled === "boolean" ? rawDefaultEnabled : null;
-
+    r.defaultEnabled !== undefined ? r.defaultEnabled : r.default_enabled;
   const rawDefaultEffort =
-    record.defaultEffort !== undefined
-      ? record.defaultEffort
-      : record.default_effort;
-  const defaultEffort = parseReasoningEffortValue(rawDefaultEffort);
-
+    r.defaultEffort !== undefined ? r.defaultEffort : r.default_effort;
   const rawSupported =
-    record.supportedEfforts !== undefined
-      ? record.supportedEfforts
-      : record.supported_efforts;
+    r.supportedEfforts !== undefined ? r.supportedEfforts : r.supported_efforts;
 
   let supportedEfforts: AgentReasoningEffort[] | null = null;
   if (Array.isArray(rawSupported)) {
     const parsedSet = new Set<AgentReasoningEffort>();
     for (const item of rawSupported) {
       const parsed = parseReasoningEffortValue(item);
-      if (parsed && (!mandatory || parsed !== "none")) {
-        parsedSet.add(parsed);
-      }
+      if (parsed && (!mandatory || parsed !== "none")) parsedSet.add(parsed);
     }
-    supportedEfforts = REASONING_EFFORT_ORDER.filter((effort) =>
-      parsedSet.has(effort),
-    );
+    supportedEfforts = REASONING_EFFORT_ORDER.filter((e) => parsedSet.has(e));
   }
 
   return {
     mandatory,
-    defaultEnabled,
-    defaultEffort,
+    defaultEnabled:
+      typeof rawDefaultEnabled === "boolean" ? rawDefaultEnabled : null,
+    defaultEffort: parseReasoningEffortValue(rawDefaultEffort),
     supportedEfforts,
   };
 }
 
 function normalizeInputModalities(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) {
-    return undefined;
-  }
+  if (!Array.isArray(raw)) return undefined;
   const seen = new Set<string>();
-  const modalities: string[] = [];
   for (const item of raw) {
-    if (typeof item !== "string") {
-      continue;
-    }
-    const normalized = item.trim().toLowerCase();
-    if (!normalized || seen.has(normalized)) {
-      continue;
-    }
-    seen.add(normalized);
-    modalities.push(normalized);
+    const norm = typeof item === "string" ? item.trim().toLowerCase() : "";
+    if (norm) seen.add(norm);
   }
-  return modalities;
+  return [...seen];
 }
 
 function normalizeModelInfo(raw: {
@@ -156,79 +115,56 @@ function normalizeModelInfo(raw: {
   inputModalities?: unknown;
   reasoning?: unknown;
 }): AdminModelInfo | null {
-  if (typeof raw.id !== "string") {
-    return null;
-  }
-  const id = raw.id.trim();
-  if (!id) {
-    return null;
-  }
+  const id = typeof raw.id === "string" ? raw.id.trim() : "";
+  if (!id) return null;
   const name =
-    typeof raw.name === "string" && raw.name.trim().length > 0
-      ? raw.name.trim()
-      : id;
+    typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
   const contextLength =
     typeof raw.contextLength === "number" &&
     Number.isFinite(raw.contextLength) &&
     raw.contextLength > 0
       ? Math.trunc(raw.contextLength)
       : null;
-
-  const normalizedModalities = normalizeInputModalities(raw.inputModalities);
-  const supportsImages =
-    Boolean(raw.supportsImages) ||
-    (normalizedModalities !== undefined &&
-      normalizedModalities.includes("image"));
-  const normalizedReasoning = normalizeReasoningInfo(raw.reasoning);
+  const inputModalities = normalizeInputModalities(raw.inputModalities);
+  const reasoning = normalizeReasoningInfo(raw.reasoning);
 
   return {
     id,
     name,
     contextLength,
-    supportsImages,
-    ...(normalizedModalities !== undefined
-      ? { inputModalities: normalizedModalities }
-      : {}),
-    ...(normalizedReasoning !== undefined
-      ? { reasoning: normalizedReasoning }
-      : {}),
+    supportsImages:
+      Boolean(raw.supportsImages) ||
+      Boolean(inputModalities?.includes("image")),
+    ...(inputModalities !== undefined ? { inputModalities } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
   };
 }
 
-function deduplicateModels(items: readonly AdminModelInfo[]): {
-  models: AdminModelInfo[];
-  idSet: Set<string>;
-} {
+function deduplicateModels(items: readonly AdminModelInfo[]) {
   const models: AdminModelInfo[] = [];
   const idSet = new Set<string>();
-
   for (const item of items) {
     const normalized = normalizeModelInfo(item);
-    if (!normalized || idSet.has(normalized.id)) {
-      continue;
-    }
+    if (!normalized || idSet.has(normalized.id)) continue;
     idSet.add(normalized.id);
     models.push(normalized);
   }
-
   return { models, idSet };
 }
 
 export async function fetchOpenRouterModels(
   options?: FetchOpenRouterModelsOptions,
 ): Promise<AdminModelInfo[]> {
-  const fetchFn = options?.fetchFn ?? fetch;
-  const url = options?.url ?? OPENROUTER_MODELS_URL;
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_MODELS_FETCH_TIMEOUT_MS;
-
-  const response = await fetchFn(url, {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
+  const response = await (options?.fetchFn ?? fetch)(
+    options?.url ?? OPENROUTER_MODELS_URL,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(
+        options?.timeoutMs ?? DEFAULT_MODELS_FETCH_TIMEOUT_MS,
+      ),
     },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-
+  );
   if (!response.ok) {
     throw new Error(
       `OpenRouter models request failed with HTTP ${response.status}.`,
@@ -239,43 +175,36 @@ export async function fetchOpenRouterModels(
   try {
     payload = await response.json();
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid JSON from OpenRouter models API: ${message}`, {
+    const msg = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid JSON from OpenRouter models API: ${msg}`, {
       cause: error,
     });
   }
 
-  if (
-    typeof payload !== "object" ||
-    payload === null ||
-    !Array.isArray((payload as { data?: unknown }).data)
-  ) {
+  const rawItems =
+    typeof payload === "object" && payload !== null
+      ? (payload as { data?: unknown }).data
+      : undefined;
+  if (!Array.isArray(rawItems)) {
     throw new Error(
       "Unexpected OpenRouter models payload: expected { data: [...] }.",
     );
   }
 
-  const rawItems = (payload as { data: unknown[] }).data;
   const parsed: AdminModelInfo[] = [];
-
   for (const entry of rawItems) {
-    if (typeof entry !== "object" || entry === null) {
-      continue;
-    }
+    if (typeof entry !== "object" || entry === null) continue;
     const item = entry as RawOpenRouterModel;
-    const rawInputModalities =
-      typeof item.architecture === "object" && item.architecture !== null
-        ? item.architecture.input_modalities
-        : undefined;
-    const normalizedInputModalities =
-      normalizeInputModalities(rawInputModalities);
-    const supportsReasoningParam =
+    const inputModalities = normalizeInputModalities(
+      item.architecture?.input_modalities,
+    );
+    const hasReasoning =
       Array.isArray(item.supported_parameters) &&
       item.supported_parameters.includes("reasoning");
-    const rawReasoning =
+    const reasoning =
       typeof item.reasoning === "object" && item.reasoning !== null
         ? item.reasoning
-        : supportsReasoningParam
+        : hasReasoning
           ? {
               mandatory: false,
               defaultEnabled: null,
@@ -287,13 +216,11 @@ export async function fetchOpenRouterModels(
       id: item.id,
       name: item.name,
       contextLength: item.context_length,
-      supportsImages: normalizedInputModalities?.includes("image") ?? false,
-      inputModalities: normalizedInputModalities,
-      reasoning: rawReasoning,
+      supportsImages: inputModalities?.includes("image") ?? false,
+      inputModalities,
+      reasoning,
     });
-    if (normalized) {
-      parsed.push(normalized);
-    }
+    if (normalized) parsed.push(normalized);
   }
 
   const { models } = deduplicateModels(parsed);
@@ -303,31 +230,25 @@ export async function fetchOpenRouterModels(
   return models;
 }
 
-export function fetchOpenRouterDecisionModels(
+export const fetchOpenRouterDecisionModels = (
   options?: FetchOpenRouterModelsOptions,
-): Promise<AdminModelInfo[]> {
-  return fetchOpenRouterModels({
+): Promise<AdminModelInfo[]> =>
+  fetchOpenRouterModels({
     ...options,
     url: options?.url ?? OPENROUTER_DECISION_MODELS_URL,
   });
-}
 
-export function fetchOpenRouterTranscriptionModels(
+export const fetchOpenRouterTranscriptionModels = (
   options?: FetchOpenRouterModelsOptions,
-): Promise<AdminModelInfo[]> {
-  return fetchOpenRouterModels({
+): Promise<AdminModelInfo[]> =>
+  fetchOpenRouterModels({
     ...options,
     url: options?.url ?? OPENROUTER_TRANSCRIPTION_MODELS_URL,
   });
-}
 
 export function createOpenRouterModelCatalog(
   options?: OpenRouterModelCatalogOptions,
-): {
-  getCatalog: (getOptions?: {
-    forceRefresh?: boolean | undefined;
-  }) => Promise<OpenRouterModelCatalogResult>;
-} {
+): OpenRouterModelCatalog {
   const loader = options?.loader ?? (() => fetchOpenRouterModels());
   const ttlMs = options?.ttlMs ?? DEFAULT_MODELS_CACHE_TTL_MS;
   const nowMs = options?.nowMs ?? (() => Date.now());
@@ -339,91 +260,62 @@ export function createOpenRouterModelCatalog(
     cachedAt: number;
   } | null = null;
   let inFlight: Promise<OpenRouterModelCatalogResult> | null = null;
+  const toAvail = (
+    e: NonNullable<typeof cached>,
+  ): OpenRouterModelCatalogResult => ({ ...e, available: true });
 
   return {
-    async getCatalog(getOptions?: {
-      forceRefresh?: boolean | undefined;
-    }): Promise<OpenRouterModelCatalogResult> {
-      const forceRefresh = getOptions?.forceRefresh === true;
-      const now = nowMs();
-      if (!forceRefresh && cached !== null && now - cached.cachedAt < ttlMs) {
-        return {
-          models: cached.models,
-          idSet: cached.idSet,
-          available: true,
-          cachedAt: cached.cachedAt,
-        };
+    async getCatalog(getOptions) {
+      if (
+        getOptions?.forceRefresh !== true &&
+        cached &&
+        nowMs() - cached.cachedAt < ttlMs
+      ) {
+        return toAvail(cached);
       }
+      if (inFlight) return inFlight;
 
-      if (inFlight) {
-        return inFlight;
-      }
-
-      inFlight = (async (): Promise<OpenRouterModelCatalogResult> => {
+      inFlight = (async () => {
         try {
-          const loaded = await loader();
-          const { models, idSet } = deduplicateModels(loaded);
+          const { models, idSet } = deduplicateModels(await loader());
           if (models.length === 0) {
             throw new Error(
               "OpenRouter model catalog loader returned no valid models.",
             );
           }
-          const cachedAt = nowMs();
-          cached = { models, idSet, cachedAt };
-          return {
-            models,
-            idSet,
-            available: true,
-            cachedAt,
-          };
+          cached = { models, idSet, cachedAt: nowMs() };
+          return toAvail(cached);
         } catch (error) {
           logger?.warn("openrouter_models_fetch_failed", serializeError(error));
-          if (cached !== null) {
-            return {
-              models: cached.models,
-              idSet: cached.idSet,
-              available: true,
-              cachedAt: cached.cachedAt,
-            };
-          }
-          return {
-            models: [],
-            idSet: new Set<string>(),
-            available: false,
-            cachedAt: null,
-          };
+          return cached
+            ? toAvail(cached)
+            : {
+                models: [],
+                idSet: new Set<string>(),
+                available: false,
+                cachedAt: null,
+              };
         } finally {
           inFlight = null;
         }
       })();
-
       return inFlight;
     },
   };
 }
 
-export function createOpenRouterDecisionModelCatalog(
+export const createOpenRouterDecisionModelCatalog = (
   options?: OpenRouterModelCatalogOptions,
-): {
-  getCatalog: (getOptions?: {
-    forceRefresh?: boolean | undefined;
-  }) => Promise<OpenRouterModelCatalogResult>;
-} {
-  return createOpenRouterModelCatalog({
+): OpenRouterModelCatalog =>
+  createOpenRouterModelCatalog({
     ...options,
     loader: options?.loader ?? (() => fetchOpenRouterDecisionModels()),
   });
-}
 
-export function createOpenRouterTranscriptionModelCatalog(
+export const createOpenRouterTranscriptionModelCatalog = (
   options?: OpenRouterModelCatalogOptions,
-): {
-  getCatalog: (getOptions?: {
-    forceRefresh?: boolean | undefined;
-  }) => Promise<OpenRouterModelCatalogResult>;
-} {
-  return createOpenRouterModelCatalog({
+): OpenRouterModelCatalog =>
+  createOpenRouterModelCatalog({
     ...options,
     loader: options?.loader ?? (() => fetchOpenRouterTranscriptionModels()),
   });
-}

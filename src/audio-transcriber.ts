@@ -132,22 +132,17 @@ export function isLikelySttModelId(modelId: string): boolean {
 }
 
 function getErrorStatusCode(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) {
-    return undefined;
-  }
+  if (typeof error !== "object" || error === null) return undefined;
   const record = error as Record<string, unknown>;
-  if (typeof record.statusCode === "number") {
-    return record.statusCode;
-  }
-  if (typeof record.status === "number") {
-    return record.status;
-  }
+  if (typeof record.statusCode === "number") return record.statusCode;
+  if (typeof record.status === "number") return record.status;
+  const raw = record.rawResponse;
   if (
-    typeof record.rawResponse === "object" &&
-    record.rawResponse !== null &&
-    typeof (record.rawResponse as Record<string, unknown>).status === "number"
+    typeof raw === "object" &&
+    raw !== null &&
+    typeof (raw as Record<string, unknown>).status === "number"
   ) {
-    return (record.rawResponse as Record<string, unknown>).status as number;
+    return (raw as Record<string, unknown>).status as number;
   }
   return undefined;
 }
@@ -155,22 +150,15 @@ function getErrorStatusCode(error: unknown): number | undefined {
 function classifyHttpStatus(
   statusCode: number | undefined,
 ): AudioTranscriptionErrorKind {
-  if (statusCode !== undefined && PERMANENT_HTTP_STATUS_CODES.has(statusCode)) {
-    return "permanent";
-  }
-  return "transient";
+  return statusCode !== undefined && PERMANENT_HTTP_STATUS_CODES.has(statusCode)
+    ? "permanent"
+    : "transient";
 }
 
-function createTimedSignal(
-  timeoutMs: number,
-  parentSignal?: AbortSignal,
-): { signal: AbortSignal; cleanup: () => void; didTimeout: () => boolean } {
+function createTimedSignal(timeoutMs: number, parentSignal?: AbortSignal) {
   const controller = new AbortController();
   let timedOut = false;
-
-  const onParentAbort = (): void => {
-    controller.abort(parentSignal?.reason);
-  };
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
 
   if (parentSignal) {
     if (parentSignal.aborted) {
@@ -195,11 +183,41 @@ function createTimedSignal(
     didTimeout: () => timedOut,
     cleanup: () => {
       clearTimeout(timer);
-      if (parentSignal) {
-        parentSignal.removeEventListener("abort", onParentAbort);
-      }
+      parentSignal?.removeEventListener("abort", onParentAbort);
     },
   };
+}
+
+function wrapTranscriptionError(
+  error: unknown,
+  opts: {
+    timedOut: boolean;
+    timeoutMs: number;
+    label: string;
+    fallbackMessage: string;
+    apiKey: string;
+    classifyStatus?: boolean;
+  },
+): AudioTranscriptionError {
+  if (opts.timedOut) {
+    return new AudioTranscriptionError(
+      `${opts.label} transcription timed out after ${opts.timeoutMs}ms`,
+      "transient",
+      { cause: error },
+    );
+  }
+  const statusCode = opts.classifyStatus
+    ? getErrorStatusCode(error)
+    : undefined;
+  const safeMessage = sanitizeSecret(
+    getErrorDetails(error).message,
+    opts.apiKey,
+  );
+  return new AudioTranscriptionError(
+    safeMessage || opts.fallbackMessage,
+    opts.classifyStatus ? classifyHttpStatus(statusCode) : "transient",
+    { ...(statusCode !== undefined ? { statusCode } : {}), cause: error },
+  );
 }
 
 async function readLlmCallText(
@@ -211,9 +229,7 @@ async function readLlmCallText(
   if (typeof result.getTextStream === "function") {
     let buffered = "";
     for await (const delta of result.getTextStream()) {
-      if (typeof delta === "string") {
-        buffered += delta;
-      }
+      if (typeof delta === "string") buffered += delta;
     }
     return buffered.trim();
   }
@@ -266,24 +282,16 @@ export function createOpenRouterLlmAudioTranscriber(
         ...(includeDisableReasoning ? { reasoning: { enabled: false } } : {}),
         signal: timed.signal,
       };
-      const callResult = client.callModel(payload);
-      return await readLlmCallText(callResult);
+      return await readLlmCallText(client.callModel(payload));
     } catch (error) {
-      if (timed.didTimeout()) {
-        throw new AudioTranscriptionError(
-          `LLM transcription timed out after ${timeoutMs}ms`,
-          "transient",
-          { cause: error },
-        );
-      }
-      const statusCode = getErrorStatusCode(error);
-      const { message } = getErrorDetails(error);
-      const safeMessage = sanitizeSecret(message, options.apiKey);
-      throw new AudioTranscriptionError(
-        safeMessage || "LLM audio transcription failed",
-        classifyHttpStatus(statusCode),
-        { statusCode, cause: error },
-      );
+      throw wrapTranscriptionError(error, {
+        timedOut: timed.didTimeout(),
+        timeoutMs,
+        label: "LLM",
+        fallbackMessage: "LLM audio transcription failed",
+        apiKey: options.apiKey,
+        classifyStatus: true,
+      });
     } finally {
       timed.cleanup();
     }
@@ -294,16 +302,14 @@ export function createOpenRouterLlmAudioTranscriber(
       request: AudioTranscriptionRequest,
     ): Promise<AudioTranscriptionResult> {
       try {
-        const text = await runOnce(request, true);
-        return { text };
+        return { text: await runOnce(request, true) };
       } catch (error) {
         if (
           error instanceof AudioTranscriptionError &&
           error.statusCode !== undefined &&
           REASONING_FALLBACK_STATUS_CODES.has(error.statusCode)
         ) {
-          const text = await runOnce(request, false);
-          return { text };
+          return { text: await runOnce(request, false) };
         }
         throw error;
       }
@@ -341,26 +347,18 @@ export function createOpenRouterSttAudioTranscriber(
         try {
           response = await fetchFn(url, {
             method: "POST",
-            headers: {
-              Authorization: `Bearer ${options.apiKey}`,
-            },
+            headers: { Authorization: `Bearer ${options.apiKey}` },
             body: formData,
             signal: timed.signal,
           });
         } catch (error) {
-          if (timed.didTimeout()) {
-            throw new AudioTranscriptionError(
-              `STT transcription timed out after ${timeoutMs}ms`,
-              "transient",
-              { cause: error },
-            );
-          }
-          const { message } = getErrorDetails(error);
-          throw new AudioTranscriptionError(
-            sanitizeSecret(message, options.apiKey) || "STT request failed",
-            "transient",
-            { cause: error },
-          );
+          throw wrapTranscriptionError(error, {
+            timedOut: timed.didTimeout(),
+            timeoutMs,
+            label: "STT",
+            fallbackMessage: "STT request failed",
+            apiKey: options.apiKey,
+          });
         }
 
         if (!response.ok) {
@@ -437,27 +435,17 @@ export function createOpenRouterAudioTranscriber(
     async transcribe(
       request: AudioTranscriptionRequest,
     ): Promise<AudioTranscriptionResult> {
-      let useStt = false;
+      let useStt = isLikelySttModelId(request.model);
       if (options.isSttModel) {
         try {
           useStt = await options.isSttModel(request.model);
         } catch {
-          useStt = isLikelySttModelId(request.model);
+          // Fall back to heuristic model ID check.
         }
-      } else {
-        useStt = isLikelySttModelId(request.model);
       }
-
-      return useStt
-        ? sttTranscriber.transcribe(request)
-        : llmTranscriber.transcribe(request);
+      return (useStt ? sttTranscriber : llmTranscriber).transcribe(request);
     },
   };
-}
-
-interface VoiceTranscriptCacheEntry {
-  text: string;
-  expiresAt: number;
 }
 
 /**
@@ -469,7 +457,10 @@ export class VoiceTranscriptLruCache {
   private readonly maxEntries: number;
   private readonly ttlMs: number;
   private readonly nowMs: () => number;
-  private readonly entries = new Map<string, VoiceTranscriptCacheEntry>();
+  private readonly entries = new Map<
+    string,
+    { text: string; expiresAt: number }
+  >();
 
   constructor(options?: {
     maxEntries?: number | undefined;
@@ -484,15 +475,7 @@ export class VoiceTranscriptLruCache {
       1,
       Math.floor(options?.ttlMs ?? DEFAULT_VOICE_CACHE_TTL_MS),
     );
-    this.nowMs = options?.nowMs ?? (() => Date.now());
-  }
-
-  private buildKey(
-    threadKey: string,
-    epoch: number,
-    fileUniqueId: string,
-  ): string {
-    return `${threadKey}:${epoch}:${fileUniqueId}`;
+    this.nowMs = options?.nowMs ?? Date.now;
   }
 
   get(
@@ -500,16 +483,13 @@ export class VoiceTranscriptLruCache {
     epoch: number,
     fileUniqueId: string,
   ): string | undefined {
-    const key = this.buildKey(threadKey, epoch, fileUniqueId);
+    const key = `${threadKey}:${epoch}:${fileUniqueId}`;
     const entry = this.entries.get(key);
-    if (!entry) {
-      return undefined;
-    }
+    if (!entry) return undefined;
     if (this.nowMs() >= entry.expiresAt) {
       this.entries.delete(key);
       return undefined;
     }
-    // Refresh recency order
     this.entries.delete(key);
     this.entries.set(key, entry);
     return entry.text;
@@ -521,21 +501,16 @@ export class VoiceTranscriptLruCache {
     fileUniqueId: string,
     transcriptText: string,
   ): void {
-    const key = this.buildKey(threadKey, epoch, fileUniqueId);
+    const key = `${threadKey}:${epoch}:${fileUniqueId}`;
     this.entries.delete(key);
-
-    const now = this.nowMs();
     while (this.entries.size >= this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
-      }
+      if (oldestKey === undefined) break;
       this.entries.delete(oldestKey);
     }
-
     this.entries.set(key, {
       text: transcriptText,
-      expiresAt: now + this.ttlMs,
+      expiresAt: this.nowMs() + this.ttlMs,
     });
   }
 }

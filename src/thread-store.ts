@@ -6,6 +6,12 @@ import {
   sanitizeSectionContent,
   sanitizeVoiceTranscript,
 } from "./prompt-sanitize.ts";
+import {
+  clampInt,
+  ensureColumns,
+  groupBy,
+  normalizeOptionalText,
+} from "./sqlite-helpers.ts";
 
 export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
 export const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
@@ -13,13 +19,13 @@ export const DEFAULT_MAX_RECENT_SUMMARIES = 4;
 export const DEFAULT_MAX_ACTIVE_IMAGES = 6;
 const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
 
-export type ChatEventKind = "message" | "edit" | "assistant";
-export type ChatEventRole = "user" | "assistant";
-export type CompactionTier = 1 | 2;
+type ChatEventKind = "message" | "edit" | "assistant";
+type ChatEventRole = "user" | "assistant";
+type CompactionTier = 1 | 2;
 export type ImageAttachmentKind =
   "photo" | "document" | "document_thumbnail" | "sticker";
 export type AttachmentSourceRole = "primary" | "reply" | "external_reply";
-export type VoiceTranscriptStatus =
+type VoiceTranscriptStatus =
   "pending" | "done" | "skipped" | "failed_permanent" | "failed_transient";
 
 export interface ChatThreadStoreOptions {
@@ -223,7 +229,7 @@ export interface PromptSnapshot {
   messages: PromptMessage[];
 }
 
-export interface StoredCompaction {
+interface StoredCompaction {
   id: number;
   tier: CompactionTier;
   seqFrom: number;
@@ -285,10 +291,8 @@ interface ThreadRow {
   start_seq: number;
 }
 
-interface ThreadListRow {
+interface ThreadListRow extends ThreadRow {
   thread_key: string;
-  epoch: number;
-  start_seq: number;
   updated_at: number;
   chat_title: string | null;
 }
@@ -323,109 +327,6 @@ interface KnownUserRow {
   user_id: number;
   sender_name: string | null;
   last_seen_at: number;
-}
-
-interface ResolvedStoreBudgets {
-  maxContextChars: number;
-  retainContextChars: number;
-  maxSummaryChars: number;
-  maxRecentSummaries: number;
-  maxActiveImages: number;
-  effectiveImageWeight: number;
-  memoryOverheadChars: number;
-}
-
-function resolveStoreBudgets(
-  options: Omit<ChatThreadStoreOptions, "getBudgets">,
-): ResolvedStoreBudgets {
-  const maxContextChars = options.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS;
-  const retainContextChars =
-    options.retainContextChars ?? Math.floor(maxContextChars * 0.5);
-  const maxRecentSummaries =
-    options.maxRecentSummaries ?? DEFAULT_MAX_RECENT_SUMMARIES;
-  const maxActiveImages = options.maxActiveImages ?? DEFAULT_MAX_ACTIVE_IMAGES;
-  const imageContextCharWeight = options.imageContextCharWeight;
-
-  if (!Number.isFinite(maxContextChars) || maxContextChars <= 0) {
-    throw new Error("maxContextChars must be a positive number.");
-  }
-  if (!Number.isFinite(retainContextChars) || retainContextChars < 0) {
-    throw new Error("retainContextChars must be non-negative.");
-  }
-  if (!Number.isInteger(maxRecentSummaries) || maxRecentSummaries < 1) {
-    throw new Error("maxRecentSummaries must be an integer >= 1.");
-  }
-  if (!Number.isInteger(maxActiveImages) || maxActiveImages < 1) {
-    throw new Error("maxActiveImages must be an integer >= 1.");
-  }
-  if (
-    imageContextCharWeight !== undefined &&
-    (!Number.isFinite(imageContextCharWeight) || imageContextCharWeight < 0)
-  ) {
-    throw new Error("imageContextCharWeight must be non-negative.");
-  }
-
-  const effectiveImageWeight =
-    imageContextCharWeight !== undefined
-      ? imageContextCharWeight
-      : Math.min(
-          DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT,
-          Math.max(
-            1,
-            Math.floor(retainContextChars / Math.max(2, maxActiveImages)),
-          ),
-        );
-
-  const memoryOverheadChars =
-    computeMaxMemoryFormattingOverhead(maxRecentSummaries);
-  const requestedMaxSummaryChars =
-    options.maxSummaryChars ??
-    Math.max(
-      0,
-      Math.min(
-        Math.floor(maxContextChars * 0.25),
-        maxContextChars - retainContextChars - memoryOverheadChars,
-      ),
-    );
-  if (
-    !Number.isFinite(requestedMaxSummaryChars) ||
-    requestedMaxSummaryChars < 0
-  ) {
-    throw new Error("maxSummaryChars must be non-negative.");
-  }
-
-  // Ensure effective summary budget + formatting overhead always leaves room in maxContextChars.
-  const maxSummaryChars =
-    requestedMaxSummaryChars === 0 || maxContextChars <= memoryOverheadChars
-      ? 0
-      : Math.min(
-          requestedMaxSummaryChars,
-          Math.max(0, maxContextChars - memoryOverheadChars - 1),
-        );
-
-  return {
-    maxContextChars,
-    retainContextChars,
-    maxSummaryChars,
-    maxRecentSummaries,
-    maxActiveImages,
-    effectiveImageWeight,
-    memoryOverheadChars,
-  };
-}
-
-export function parseThreadKey(threadKey: string): {
-  chatId: number;
-  topicId: number | null;
-} {
-  const colonIndex = threadKey.indexOf(":");
-  if (colonIndex === -1) {
-    return { chatId: Number(threadKey), topicId: null };
-  }
-  return {
-    chatId: Number(threadKey.slice(0, colonIndex)),
-    topicId: Number(threadKey.slice(colonIndex + 1)),
-  };
 }
 
 interface EventRow {
@@ -487,15 +388,200 @@ interface CompactionRow {
   created_epoch: number;
 }
 
+interface ResolvedStoreBudgets {
+  maxContextChars: number;
+  retainContextChars: number;
+  maxSummaryChars: number;
+  maxRecentSummaries: number;
+  maxActiveImages: number;
+  effectiveImageWeight: number;
+  memoryOverheadChars: number;
+}
+
+type InsertEventParams = [
+  string,
+  ChatEventKind,
+  ChatEventRole,
+  string,
+  number | null,
+  number | null,
+  number | null,
+  string | null,
+  number,
+  number,
+  string | null,
+];
+type InsertAttachmentParams = [
+  number,
+  number,
+  ImageAttachmentKind,
+  string,
+  string,
+  string | null,
+  string | null,
+  number | null,
+  number | null,
+  number | null,
+  number,
+  string | null,
+  number | null,
+  AttachmentSourceRole | null,
+];
+type InsertVoiceParams = [
+  number,
+  string,
+  string,
+  string,
+  number,
+  number | null,
+  string | null,
+  number | null,
+  AttachmentSourceRole,
+  string | null,
+  VoiceTranscriptStatus,
+  string | null,
+  number,
+  string | null,
+  number | null,
+  number,
+];
+type SupersedeMediaParams = [
+  number,
+  number | null,
+  number,
+  string,
+  number,
+  number,
+];
+type UpdateVoiceParams = [
+  VoiceTranscriptStatus,
+  string | null,
+  string | null,
+  number | null,
+  number,
+  number,
+  number | null,
+  string | null,
+  number,
+];
+
+const ATTACHMENT_SELECT = `
+  SELECT
+    a.id, a.event_seq, e.telegram_message_id, a.origin_telegram_message_id,
+    a.source_role, a.kind, a.file_id, a.file_unique_id, a.mime_type,
+    a.file_name, a.width, a.height, a.file_size, a.has_spoiler, a.media_group_id
+  FROM chat_event_attachments a
+  INNER JOIN chat_events e ON e.seq = a.event_seq`;
+
+const VOICE_SELECT = `
+  SELECT
+    v.id, v.event_seq, v.thread_key, e.telegram_message_id,
+    e.created_at AS event_created_at, v.file_id, v.file_unique_id, v.duration,
+    v.file_size, v.mime_type, v.origin_telegram_message_id, v.source_role,
+    v.superseded_by_seq, v.transcript_text, v.transcript_status,
+    v.transcript_error, v.transcript_attempts, v.prefix_rendered_line,
+    v.prefix_rendered_epoch, v.created_at, v.updated_at
+  FROM chat_event_voices v
+  INNER JOIN chat_events e ON e.seq = v.event_seq`;
+
+function resolveStoreBudgets(
+  options: Omit<ChatThreadStoreOptions, "getBudgets">,
+): ResolvedStoreBudgets {
+  const maxContextChars = options.maxContextChars ?? DEFAULT_MAX_CONTEXT_CHARS;
+  const retainContextChars =
+    options.retainContextChars ?? Math.floor(maxContextChars * 0.5);
+  const maxRecentSummaries =
+    options.maxRecentSummaries ?? DEFAULT_MAX_RECENT_SUMMARIES;
+  const maxActiveImages = options.maxActiveImages ?? DEFAULT_MAX_ACTIVE_IMAGES;
+  const imageContextCharWeight = options.imageContextCharWeight;
+
+  if (!Number.isFinite(maxContextChars) || maxContextChars <= 0) {
+    throw new Error("maxContextChars must be a positive number.");
+  }
+  if (!Number.isFinite(retainContextChars) || retainContextChars < 0) {
+    throw new Error("retainContextChars must be non-negative.");
+  }
+  if (!Number.isInteger(maxRecentSummaries) || maxRecentSummaries < 1) {
+    throw new Error("maxRecentSummaries must be an integer >= 1.");
+  }
+  if (!Number.isInteger(maxActiveImages) || maxActiveImages < 1) {
+    throw new Error("maxActiveImages must be an integer >= 1.");
+  }
+  if (
+    imageContextCharWeight !== undefined &&
+    (!Number.isFinite(imageContextCharWeight) || imageContextCharWeight < 0)
+  ) {
+    throw new Error("imageContextCharWeight must be non-negative.");
+  }
+
+  const effectiveImageWeight =
+    imageContextCharWeight ??
+    Math.min(
+      DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT,
+      Math.max(
+        1,
+        Math.floor(retainContextChars / Math.max(2, maxActiveImages)),
+      ),
+    );
+  const memoryOverheadChars =
+    computeMaxMemoryFormattingOverhead(maxRecentSummaries);
+  const requestedMaxSummaryChars =
+    options.maxSummaryChars ??
+    Math.max(
+      0,
+      Math.min(
+        Math.floor(maxContextChars * 0.25),
+        maxContextChars - retainContextChars - memoryOverheadChars,
+      ),
+    );
+  if (
+    !Number.isFinite(requestedMaxSummaryChars) ||
+    requestedMaxSummaryChars < 0
+  ) {
+    throw new Error("maxSummaryChars must be non-negative.");
+  }
+
+  // Ensure effective summary budget + formatting overhead always leaves room in maxContextChars.
+  const maxSummaryChars =
+    requestedMaxSummaryChars === 0 || maxContextChars <= memoryOverheadChars
+      ? 0
+      : Math.min(
+          requestedMaxSummaryChars,
+          Math.max(0, maxContextChars - memoryOverheadChars - 1),
+        );
+
+  return {
+    maxContextChars,
+    retainContextChars,
+    maxSummaryChars,
+    maxRecentSummaries,
+    maxActiveImages,
+    effectiveImageWeight,
+    memoryOverheadChars,
+  };
+}
+
+export function parseThreadKey(threadKey: string): {
+  chatId: number;
+  topicId: number | null;
+} {
+  const colonIndex = threadKey.indexOf(":");
+  return colonIndex === -1
+    ? { chatId: Number(threadKey), topicId: null }
+    : {
+        chatId: Number(threadKey.slice(0, colonIndex)),
+        topicId: Number(threadKey.slice(colonIndex + 1)),
+      };
+}
+
 export function getThreadKey(message: {
   chat: { id: number };
   is_topic_message?: boolean | undefined;
   message_thread_id?: number | undefined;
 }): string {
-  if (message.is_topic_message && message.message_thread_id !== undefined) {
-    return `${message.chat.id}:${message.message_thread_id}`;
-  }
-  return `${message.chat.id}`;
+  return message.is_topic_message && message.message_thread_id !== undefined
+    ? `${message.chat.id}:${message.message_thread_id}`
+    : `${message.chat.id}`;
 }
 
 export class ChatThreadStore {
@@ -503,244 +589,7 @@ export class ChatThreadStore {
   private readonly staticBudgets: ResolvedStoreBudgets;
   private readonly getBudgetsFn:
     (() => Omit<ChatThreadStoreOptions, "getBudgets">) | undefined;
-  private readonly insertEventStmt: Statement<
-    never,
-    [
-      string,
-      ChatEventKind,
-      ChatEventRole,
-      string,
-      number | null,
-      number | null,
-      number | null,
-      string | null,
-      number,
-      number,
-      string | null,
-    ]
-  >;
-  private readonly insertAttachmentStmt: Statement<
-    never,
-    [
-      number,
-      number,
-      ImageAttachmentKind,
-      string,
-      string,
-      string | null,
-      string | null,
-      number | null,
-      number | null,
-      number | null,
-      number,
-      string | null,
-      number | null,
-      AttachmentSourceRole | null,
-    ]
-  >;
-  private readonly insertVoiceStmt: Statement<
-    never,
-    [
-      number,
-      string,
-      string,
-      string,
-      number,
-      number | null,
-      string | null,
-      number | null,
-      AttachmentSourceRole,
-      string | null,
-      VoiceTranscriptStatus,
-      string | null,
-      number,
-      string | null,
-      number | null,
-      number,
-      number,
-    ]
-  >;
-  private readonly upsertThreadStmt: Statement<
-    never,
-    [string, number, string | null]
-  >;
-  private readonly selectEventThreadKeyStmt: Statement<
-    { thread_key: string },
-    [number]
-  >;
-  private readonly selectMaxAttachmentSortOrderStmt: Statement<
-    { max_sort_order: number | null },
-    [number]
-  >;
-  private readonly selectThreadStmt: Statement<ThreadRow, [string]>;
-  private readonly selectLastAssistantSeqStmt: Statement<
-    { max_seq: number | null },
-    [string, number]
-  >;
-  private readonly selectLastAssistantTimestampStmt: Statement<
-    { created_at: number },
-    [string]
-  >;
-  private readonly selectAllThreadsStmt: Statement<ThreadListRow, []>;
-  private readonly selectThreadMetaStmt: Statement<ThreadListRow, [string]>;
-  private readonly selectEventsStmt: Statement<EventRow, [string, number]>;
-  private readonly selectTotalEventCountStmt: Statement<
-    { count: number },
-    [string]
-  >;
-  private readonly selectRecentEventsStmt: Statement<
-    RecentEventRow,
-    [string, number, number]
-  >;
-  private readonly selectRecentWindowEventsStmt: Statement<
-    RecentWindowEventRow,
-    [string, number, number]
-  >;
-  private readonly selectAttachmentsStmt: Statement<
-    AttachmentRow,
-    [string, number]
-  >;
-  private readonly selectPromptAttachmentsStmt: Statement<
-    AttachmentRow,
-    [string, number, number]
-  >;
-  private readonly selectActiveMessageAttachmentsStmt: Statement<
-    AttachmentRow,
-    [string, number, number]
-  >;
-  private readonly supersedeMessageAttachmentsStmt: Statement<
-    never,
-    [
-      number,
-      number | null,
-      number | null,
-      number,
-      string,
-      number,
-      number,
-      number,
-    ]
-  >;
-  private readonly hasActiveAttachmentStmt: Statement<
-    { found: number },
-    [string, number, number]
-  >;
-  private readonly selectVoicesForThreadStmt: Statement<
-    VoiceRow,
-    [string, number]
-  >;
-  private readonly selectPromptVoicesStmt: Statement<
-    VoiceRow,
-    [string, number, number]
-  >;
-  private readonly selectVoiceByIdStmt: Statement<VoiceRow, [number]>;
-  private readonly selectVoicesForEventSeqStmt: Statement<VoiceRow, [number]>;
-  private readonly selectActiveMessageVoicesStmt: Statement<
-    VoiceRow,
-    [string, number, number]
-  >;
-  private readonly hasActiveVoiceStmt: Statement<
-    { found: number },
-    [string, number, number]
-  >;
-  private readonly supersedeMessageVoicesStmt: Statement<
-    never,
-    [
-      number,
-      number | null,
-      number | null,
-      number,
-      string,
-      number,
-      number,
-      number,
-    ]
-  >;
-  private readonly selectCachedTranscriptStmt: Statement<
-    { transcript_text: string },
-    [string, string]
-  >;
-  private readonly updateVoiceTranscriptionExplicitStmt: Statement<
-    never,
-    [
-      VoiceTranscriptStatus,
-      string | null,
-      string | null,
-      number,
-      number,
-      number,
-    ]
-  >;
-  private readonly updateVoiceTranscriptionIncrementStmt: Statement<
-    never,
-    [
-      VoiceTranscriptStatus,
-      string | null,
-      string | null,
-      number,
-      number,
-      number,
-    ]
-  >;
-  private readonly updateVoiceTranscriptionPreserveExplicitStmt: Statement<
-    never,
-    [
-      VoiceTranscriptStatus,
-      string | null,
-      string | null,
-      number,
-      number,
-      number,
-      string,
-      number,
-      number,
-    ]
-  >;
-  private readonly updateVoiceTranscriptionPreserveIncrementStmt: Statement<
-    never,
-    [
-      VoiceTranscriptStatus,
-      string | null,
-      string | null,
-      number,
-      number,
-      number,
-      string,
-      number,
-      number,
-    ]
-  >;
-  private readonly deleteThreadVoicesStmt: Statement<never, [string]>;
-  private readonly selectActiveCompactionsStmt: Statement<
-    CompactionRow,
-    [string]
-  >;
-  private readonly updateThreadCompactionStmt: Statement<
-    never,
-    [number, number, number, string]
-  >;
-  private readonly supersedeCompactionStmt: Statement<
-    never,
-    [number, number, string]
-  >;
-  private readonly insertCompactionStmt: Statement<
-    never,
-    [string, CompactionTier, number, number, string, number, number]
-  >;
-  private readonly deleteThreadAttachmentsStmt: Statement<never, [string]>;
-  private readonly deleteThreadEventsStmt: Statement<never, [string]>;
-  private readonly deleteThreadCompactionsStmt: Statement<never, [string]>;
-  private readonly selectMaxSeqStmt: Statement<{ max_seq: number | null }, []>;
-  private readonly selectStatsStmt: Statement<
-    {
-      thread_count: number;
-      event_count: number;
-      attachment_count: number;
-      active_compaction_count: number;
-    },
-    []
-  >;
-  private readonly selectKnownUsersStmt: Statement<KnownUserRow, number[]>;
+  private readonly stmts: ReturnType<ChatThreadStore["prepareStatements"]>;
 
   constructor(
     databasePath = DEFAULT_DATABASE_PATH,
@@ -757,9 +606,9 @@ export class ChatThreadStore {
     }
 
     this.db = new Database(databasePath);
-    this.db.run("PRAGMA journal_mode = WAL;");
-    this.db.run("PRAGMA synchronous = NORMAL;");
-    this.db.run("PRAGMA busy_timeout = 5000;");
+    this.db.run(
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+    );
 
     this.db.run(`
       CREATE TABLE IF NOT EXISTS chat_threads (
@@ -769,7 +618,6 @@ export class ChatThreadStore {
         updated_at INTEGER NOT NULL,
         chat_title TEXT
       );
-
       CREATE TABLE IF NOT EXISTS chat_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         thread_key TEXT NOT NULL,
@@ -784,18 +632,14 @@ export class ChatThreadStore {
         is_trigger INTEGER NOT NULL DEFAULT 0,
         trigger_group TEXT
       );
-
       CREATE INDEX IF NOT EXISTS idx_chat_events_thread_seq
         ON chat_events (thread_key, seq);
-
       CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_events_dedup_message
         ON chat_events (thread_key, telegram_message_id)
         WHERE kind = 'message' AND telegram_message_id IS NOT NULL;
-
       CREATE INDEX IF NOT EXISTS idx_chat_events_known_users
         ON chat_events (sender_id, created_at DESC)
         WHERE role = 'user' AND sender_id IS NOT NULL;
-
       CREATE TABLE IF NOT EXISTS chat_event_attachments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         event_seq INTEGER NOT NULL,
@@ -815,10 +659,8 @@ export class ChatThreadStore {
         origin_telegram_message_id INTEGER,
         source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'))
       );
-
       CREATE INDEX IF NOT EXISTS idx_chat_event_attachments_event_seq
         ON chat_event_attachments (event_seq, sort_order);
-
       CREATE TABLE IF NOT EXISTS chat_event_voices (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         event_seq INTEGER NOT NULL,
@@ -842,16 +684,12 @@ export class ChatThreadStore {
         updated_at INTEGER NOT NULL,
         FOREIGN KEY (event_seq) REFERENCES chat_events(seq) ON DELETE CASCADE
       );
-
       CREATE INDEX IF NOT EXISTS idx_chat_event_voices_event_seq
         ON chat_event_voices (event_seq, id);
-
       CREATE INDEX IF NOT EXISTS idx_chat_event_voices_thread_status_seq
         ON chat_event_voices (thread_key, transcript_status, event_seq);
-
       CREATE INDEX IF NOT EXISTS idx_chat_event_voices_thread_unique
         ON chat_event_voices (thread_key, file_unique_id);
-
       CREATE TABLE IF NOT EXISTS chat_compactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         thread_key TEXT NOT NULL,
@@ -863,737 +701,378 @@ export class ChatThreadStore {
         superseded_epoch INTEGER,
         created_at INTEGER NOT NULL
       );
-
       CREATE INDEX IF NOT EXISTS idx_chat_compactions_active
         ON chat_compactions (thread_key, tier, seq_from)
         WHERE superseded_epoch IS NULL;
-
       CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_compactions_active_archive
         ON chat_compactions (thread_key)
         WHERE tier = 2 AND superseded_epoch IS NULL;
     `);
 
-    // Additive migration for databases created before `chat_title` existed.
-    const threadColumns = this.db
-      .prepare<{ name: string }, []>("PRAGMA table_info(chat_threads)")
-      .all();
-    if (!threadColumns.some((column) => column.name === "chat_title")) {
-      this.db.run("ALTER TABLE chat_threads ADD COLUMN chat_title TEXT;");
-    }
+    ensureColumns(this.db, "chat_threads", [
+      { name: "chat_title", definition: "TEXT" },
+    ]);
+    ensureColumns(this.db, "chat_events", [
+      { name: "is_trigger", definition: "INTEGER NOT NULL DEFAULT 0" },
+      { name: "trigger_group", definition: "TEXT" },
+    ]);
+    ensureColumns(this.db, "chat_event_attachments", [
+      { name: "superseded_by_seq", definition: "INTEGER" },
+      { name: "origin_telegram_message_id", definition: "INTEGER" },
+      {
+        name: "source_role",
+        definition:
+          "TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'))",
+      },
+      { name: "prefix_preserved_epoch", definition: "INTEGER" },
+    ]);
+    ensureColumns(this.db, "chat_event_voices", [
+      { name: "prefix_preserved_epoch", definition: "INTEGER" },
+      { name: "prefix_rendered_line", definition: "TEXT" },
+      { name: "prefix_rendered_epoch", definition: "INTEGER" },
+    ]);
 
-    // Additive migration for databases created before `is_trigger` existed.
-    const eventColumns = this.db
-      .prepare<{ name: string }, []>("PRAGMA table_info(chat_events)")
-      .all();
-    if (!eventColumns.some((column) => column.name === "is_trigger")) {
-      this.db.run(
-        "ALTER TABLE chat_events ADD COLUMN is_trigger INTEGER NOT NULL DEFAULT 0;",
-      );
-    }
+    this.stmts = this.prepareStatements(this.db);
+  }
 
-    // Additive migration for databases created before `trigger_group` existed.
-    if (!eventColumns.some((column) => column.name === "trigger_group")) {
-      this.db.run("ALTER TABLE chat_events ADD COLUMN trigger_group TEXT;");
-    }
-
-    // Additive migrations for attachment provenance and superseding columns.
-    const attachmentColumns = this.db
-      .prepare<{ name: string }, []>(
-        "PRAGMA table_info(chat_event_attachments)",
-      )
-      .all();
-    if (
-      !attachmentColumns.some((column) => column.name === "superseded_by_seq")
-    ) {
-      this.db.run(
-        "ALTER TABLE chat_event_attachments ADD COLUMN superseded_by_seq INTEGER;",
-      );
-    }
-    if (
-      !attachmentColumns.some(
-        (column) => column.name === "origin_telegram_message_id",
-      )
-    ) {
-      this.db.run(
-        "ALTER TABLE chat_event_attachments ADD COLUMN origin_telegram_message_id INTEGER;",
-      );
-    }
-    if (!attachmentColumns.some((column) => column.name === "source_role")) {
-      this.db.run(
-        "ALTER TABLE chat_event_attachments ADD COLUMN source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'));",
-      );
-    }
-    if (
-      !attachmentColumns.some(
-        (column) => column.name === "prefix_preserved_epoch",
-      )
-    ) {
-      this.db.run(
-        "ALTER TABLE chat_event_attachments ADD COLUMN prefix_preserved_epoch INTEGER;",
-      );
-    }
-
-    // Additive migrations for prompt-prefix preservation columns on voices.
-    const voiceColumns = this.db
-      .prepare<{ name: string }, []>("PRAGMA table_info(chat_event_voices)")
-      .all();
-    if (
-      !voiceColumns.some((column) => column.name === "prefix_preserved_epoch")
-    ) {
-      this.db.run(
-        "ALTER TABLE chat_event_voices ADD COLUMN prefix_preserved_epoch INTEGER;",
-      );
-    }
-    if (
-      !voiceColumns.some((column) => column.name === "prefix_rendered_line")
-    ) {
-      this.db.run(
-        "ALTER TABLE chat_event_voices ADD COLUMN prefix_rendered_line TEXT;",
-      );
-    }
-    if (
-      !voiceColumns.some((column) => column.name === "prefix_rendered_epoch")
-    ) {
-      this.db.run(
-        "ALTER TABLE chat_event_voices ADD COLUMN prefix_rendered_epoch INTEGER;",
-      );
-    }
-
-    this.insertEventStmt = this.db.prepare(`
-      INSERT OR IGNORE INTO chat_events (
-        thread_key,
-        kind,
-        role,
-        content,
-        telegram_message_id,
-        reply_to_message_id,
-        sender_id,
-        sender_name,
-        created_at,
-        is_trigger,
-        trigger_group
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    this.insertAttachmentStmt = this.db.prepare(`
-      INSERT INTO chat_event_attachments (
-        event_seq,
-        sort_order,
-        kind,
-        file_id,
-        file_unique_id,
-        mime_type,
-        file_name,
-        width,
-        height,
-        file_size,
-        has_spoiler,
-        media_group_id,
-        origin_telegram_message_id,
-        source_role
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    this.insertVoiceStmt = this.db.prepare(`
-      INSERT INTO chat_event_voices (
-        event_seq,
-        thread_key,
-        file_id,
-        file_unique_id,
-        duration,
-        file_size,
-        mime_type,
-        origin_telegram_message_id,
-        source_role,
-        transcript_text,
-        transcript_status,
-        transcript_error,
-        transcript_attempts,
-        prefix_rendered_line,
-        prefix_rendered_epoch,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    this.upsertThreadStmt = this.db.prepare(`
-      INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at, chat_title)
-      VALUES (?, 1, 1, ?, ?)
-      ON CONFLICT(thread_key) DO UPDATE SET
-        updated_at = excluded.updated_at,
-        chat_title = COALESCE(excluded.chat_title, chat_threads.chat_title)
-    `);
-
-    this.selectEventThreadKeyStmt = this.db.prepare(
-      "SELECT thread_key FROM chat_events WHERE seq = ? LIMIT 1",
-    );
-
-    this.selectMaxAttachmentSortOrderStmt = this.db.prepare(
-      "SELECT MAX(sort_order) AS max_sort_order FROM chat_event_attachments WHERE event_seq = ?",
-    );
-
-    this.selectThreadStmt = this.db.prepare(
-      "SELECT epoch, start_seq FROM chat_threads WHERE thread_key = ?",
-    );
-
-    this.selectLastAssistantSeqStmt = this.db.prepare(`
-      SELECT MAX(seq) AS max_seq
-      FROM chat_events
-      WHERE thread_key = ? AND seq >= ? AND role = 'assistant'
-    `);
-
-    this.selectLastAssistantTimestampStmt = this.db.prepare(`
-      SELECT created_at
-      FROM chat_events
-      WHERE thread_key = ? AND role = 'assistant'
-      ORDER BY seq DESC
-      LIMIT 1
-    `);
-
-    this.selectAllThreadsStmt = this.db.prepare(`
-      SELECT thread_key, epoch, start_seq, updated_at, chat_title
-      FROM chat_threads
-      ORDER BY updated_at DESC, thread_key ASC
-    `);
-
-    this.selectThreadMetaStmt = this.db.prepare(`
-      SELECT thread_key, epoch, start_seq, updated_at, chat_title
-      FROM chat_threads
-      WHERE thread_key = ?
-    `);
-
-    this.selectEventsStmt = this.db.prepare(
-      "SELECT seq, role, content, is_trigger, trigger_group FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
-    );
-
-    this.selectTotalEventCountStmt = this.db.prepare(
-      "SELECT COUNT(*) AS count FROM chat_events WHERE thread_key = ?",
-    );
-
-    this.selectRecentEventsStmt = this.db.prepare(`
-      SELECT
-        e.seq,
-        e.kind,
-        e.role,
-        e.sender_name,
-        e.content,
-        e.created_at,
-        (
-          SELECT COUNT(*)
-          FROM chat_event_attachments a
-          WHERE a.event_seq = e.seq AND a.superseded_by_seq IS NULL
-        ) AS attachment_count
-      FROM chat_events e
-      WHERE e.thread_key = ? AND e.seq >= ?
-      ORDER BY e.seq DESC
-      LIMIT ?
-    `);
-
-    this.selectRecentWindowEventsStmt = this.db.prepare(`
-      SELECT
-        e.seq,
-        e.kind,
-        e.role,
-        e.content,
-        e.telegram_message_id,
-        e.reply_to_message_id,
-        e.sender_id,
-        e.sender_name,
-        e.created_at,
-        (
-          SELECT a.kind
-          FROM chat_event_attachments a
-          WHERE a.event_seq = e.seq
-            AND a.superseded_by_seq IS NULL
-            AND (a.source_role IS NULL OR a.source_role = 'primary')
-          ORDER BY a.sort_order ASC, a.id ASC
-          LIMIT 1
-        ) AS primary_attachment_kind,
-        (
-          SELECT 1
-          FROM chat_event_voices v
-          WHERE v.event_seq = e.seq
-            AND v.superseded_by_seq IS NULL
-            AND v.source_role = 'primary'
-          LIMIT 1
-        ) AS has_primary_voice,
-        (
-          SELECT v.file_unique_id
-          FROM chat_event_voices v
-          WHERE v.event_seq = e.seq
-            AND v.superseded_by_seq IS NULL
-            AND v.source_role = 'primary'
-          ORDER BY v.id ASC
-          LIMIT 1
-        ) AS primary_voice_file_unique_id,
-        (
-          SELECT v.transcript_text
-          FROM chat_event_voices v
-          WHERE v.event_seq = e.seq
-            AND v.superseded_by_seq IS NULL
-            AND v.source_role = 'primary'
-            AND v.transcript_status = 'done'
-            AND v.transcript_text IS NOT NULL
-          ORDER BY v.id ASC
-          LIMIT 1
-        ) AS primary_voice_transcript
-      FROM chat_events e
-      WHERE e.thread_key = ? AND e.seq >= ?
-      ORDER BY e.seq DESC
-      LIMIT ?
-    `);
-
-    this.selectAttachmentsStmt = this.db.prepare(`
-      SELECT
-        a.id,
-        a.event_seq,
-        e.telegram_message_id,
-        a.origin_telegram_message_id,
-        a.source_role,
-        a.kind,
-        a.file_id,
-        a.file_unique_id,
-        a.mime_type,
-        a.file_name,
-        a.width,
-        a.height,
-        a.file_size,
-        a.has_spoiler,
-        a.media_group_id
-      FROM chat_event_attachments a
-      INNER JOIN chat_events e ON e.seq = a.event_seq
-      WHERE e.thread_key = ? AND e.seq >= ? AND a.superseded_by_seq IS NULL
-      ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
-    `);
-
-    this.selectPromptAttachmentsStmt = this.db.prepare(`
-      SELECT
-        a.id,
-        a.event_seq,
-        e.telegram_message_id,
-        a.origin_telegram_message_id,
-        a.source_role,
-        a.kind,
-        a.file_id,
-        a.file_unique_id,
-        a.mime_type,
-        a.file_name,
-        a.width,
-        a.height,
-        a.file_size,
-        a.has_spoiler,
-        a.media_group_id
-      FROM chat_event_attachments a
-      INNER JOIN chat_events e ON e.seq = a.event_seq
-      WHERE e.thread_key = ?
-        AND e.seq >= ?
-        AND (a.superseded_by_seq IS NULL OR a.prefix_preserved_epoch = ?)
-      ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
-    `);
-
-    this.selectActiveMessageAttachmentsStmt = this.db.prepare(`
-      SELECT
-        a.id,
-        a.event_seq,
-        e.telegram_message_id,
-        a.origin_telegram_message_id,
-        a.source_role,
-        a.kind,
-        a.file_id,
-        a.file_unique_id,
-        a.mime_type,
-        a.file_name,
-        a.width,
-        a.height,
-        a.file_size,
-        a.has_spoiler,
-        a.media_group_id
-      FROM chat_event_attachments a
-      INNER JOIN chat_events e ON e.seq = a.event_seq
-      WHERE e.thread_key = ?
-        AND e.seq >= ?
-        AND e.telegram_message_id = ?
-        AND a.superseded_by_seq IS NULL
-        AND (a.source_role IS NULL OR a.source_role = 'primary')
-      ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
-    `);
-
-    this.supersedeMessageAttachmentsStmt = this.db.prepare(`
-      UPDATE chat_event_attachments
-      SET
-        superseded_by_seq = ?,
-        prefix_preserved_epoch = CASE
-          WHEN ? IS NOT NULL AND event_seq < ? THEN ?
-          ELSE prefix_preserved_epoch
-        END
-      WHERE superseded_by_seq IS NULL
-        AND (source_role IS NULL OR source_role = 'primary')
-        AND event_seq IN (
-          SELECT seq
-          FROM chat_events
-          WHERE thread_key = ?
-            AND seq >= ?
-            AND telegram_message_id = ?
-            AND seq != ?
-        )
-    `);
-
-    this.hasActiveAttachmentStmt = this.db.prepare(`
-      SELECT 1 AS found
-      FROM chat_events e
-      INNER JOIN chat_event_attachments a ON a.event_seq = e.seq
-      WHERE e.thread_key = ?
-        AND e.seq >= ?
-        AND e.telegram_message_id = ?
-        AND a.superseded_by_seq IS NULL
-        AND (a.source_role IS NULL OR a.source_role = 'primary')
-      LIMIT 1
-    `);
-
-    this.selectVoicesForThreadStmt = this.db.prepare(`
-      SELECT
-        v.id,
-        v.event_seq,
-        v.thread_key,
-        e.telegram_message_id,
-        e.created_at AS event_created_at,
-        v.file_id,
-        v.file_unique_id,
-        v.duration,
-        v.file_size,
-        v.mime_type,
-        v.origin_telegram_message_id,
-        v.source_role,
-        v.superseded_by_seq,
-        v.transcript_text,
-        v.transcript_status,
-        v.transcript_error,
-        v.transcript_attempts,
-        v.prefix_rendered_line,
-        v.prefix_rendered_epoch,
-        v.created_at,
-        v.updated_at
-      FROM chat_event_voices v
-      INNER JOIN chat_events e ON e.seq = v.event_seq
-      WHERE v.thread_key = ? AND e.seq >= ? AND v.superseded_by_seq IS NULL
-      ORDER BY v.event_seq ASC, v.id ASC
-    `);
-
-    this.selectPromptVoicesStmt = this.db.prepare(`
-      SELECT
-        v.id,
-        v.event_seq,
-        v.thread_key,
-        e.telegram_message_id,
-        e.created_at AS event_created_at,
-        v.file_id,
-        v.file_unique_id,
-        v.duration,
-        v.file_size,
-        v.mime_type,
-        v.origin_telegram_message_id,
-        v.source_role,
-        v.superseded_by_seq,
-        v.transcript_text,
-        v.transcript_status,
-        v.transcript_error,
-        v.transcript_attempts,
-        v.prefix_rendered_line,
-        v.prefix_rendered_epoch,
-        v.created_at,
-        v.updated_at
-      FROM chat_event_voices v
-      INNER JOIN chat_events e ON e.seq = v.event_seq
-      WHERE v.thread_key = ?
-        AND e.seq >= ?
-        AND (v.superseded_by_seq IS NULL OR v.prefix_preserved_epoch = ?)
-      ORDER BY v.event_seq ASC, v.id ASC
-    `);
-
-    this.selectVoiceByIdStmt = this.db.prepare(`
-      SELECT
-        v.id,
-        v.event_seq,
-        v.thread_key,
-        e.telegram_message_id,
-        e.created_at AS event_created_at,
-        v.file_id,
-        v.file_unique_id,
-        v.duration,
-        v.file_size,
-        v.mime_type,
-        v.origin_telegram_message_id,
-        v.source_role,
-        v.superseded_by_seq,
-        v.transcript_text,
-        v.transcript_status,
-        v.transcript_error,
-        v.transcript_attempts,
-        v.prefix_rendered_line,
-        v.prefix_rendered_epoch,
-        v.created_at,
-        v.updated_at
-      FROM chat_event_voices v
-      INNER JOIN chat_events e ON e.seq = v.event_seq
-      WHERE v.id = ?
-      LIMIT 1
-    `);
-
-    this.selectVoicesForEventSeqStmt = this.db.prepare(`
-      SELECT
-        v.id,
-        v.event_seq,
-        v.thread_key,
-        e.telegram_message_id,
-        e.created_at AS event_created_at,
-        v.file_id,
-        v.file_unique_id,
-        v.duration,
-        v.file_size,
-        v.mime_type,
-        v.origin_telegram_message_id,
-        v.source_role,
-        v.superseded_by_seq,
-        v.transcript_text,
-        v.transcript_status,
-        v.transcript_error,
-        v.transcript_attempts,
-        v.prefix_rendered_line,
-        v.prefix_rendered_epoch,
-        v.created_at,
-        v.updated_at
-      FROM chat_event_voices v
-      INNER JOIN chat_events e ON e.seq = v.event_seq
-      WHERE v.event_seq = ? AND v.superseded_by_seq IS NULL
-      ORDER BY v.id ASC
-    `);
-
-    this.selectActiveMessageVoicesStmt = this.db.prepare(`
-      SELECT
-        v.id,
-        v.event_seq,
-        v.thread_key,
-        e.telegram_message_id,
-        e.created_at AS event_created_at,
-        v.file_id,
-        v.file_unique_id,
-        v.duration,
-        v.file_size,
-        v.mime_type,
-        v.origin_telegram_message_id,
-        v.source_role,
-        v.superseded_by_seq,
-        v.transcript_text,
-        v.transcript_status,
-        v.transcript_error,
-        v.transcript_attempts,
-        v.prefix_rendered_line,
-        v.prefix_rendered_epoch,
-        v.created_at,
-        v.updated_at
-      FROM chat_event_voices v
-      INNER JOIN chat_events e ON e.seq = v.event_seq
-      WHERE v.thread_key = ?
-        AND e.seq >= ?
-        AND e.telegram_message_id = ?
-        AND v.superseded_by_seq IS NULL
-        AND v.source_role = 'primary'
-      ORDER BY v.event_seq ASC, v.id ASC
-    `);
-
-    this.hasActiveVoiceStmt = this.db.prepare(`
-      SELECT 1 AS found
-      FROM chat_events e
-      INNER JOIN chat_event_voices v ON v.event_seq = e.seq
-      WHERE v.thread_key = ?
-        AND e.seq >= ?
-        AND e.telegram_message_id = ?
-        AND v.superseded_by_seq IS NULL
-        AND v.source_role = 'primary'
-      LIMIT 1
-    `);
-
-    this.supersedeMessageVoicesStmt = this.db.prepare(`
-      UPDATE chat_event_voices
-      SET
-        superseded_by_seq = ?,
-        prefix_preserved_epoch = CASE
-          WHEN ? IS NOT NULL AND event_seq < ? THEN ?
-          ELSE prefix_preserved_epoch
-        END
-      WHERE superseded_by_seq IS NULL
-        AND source_role = 'primary'
-        AND event_seq IN (
-          SELECT seq
-          FROM chat_events
-          WHERE thread_key = ?
-            AND seq >= ?
-            AND telegram_message_id = ?
-            AND seq != ?
-        )
-    `);
-
-    this.selectCachedTranscriptStmt = this.db.prepare(`
-      SELECT transcript_text
-      FROM chat_event_voices
-      WHERE thread_key = ?
-        AND file_unique_id = ?
-        AND transcript_status = 'done'
-        AND transcript_text IS NOT NULL
-      ORDER BY updated_at DESC, id DESC
-      LIMIT 1
-    `);
-
-    this.updateVoiceTranscriptionExplicitStmt = this.db.prepare(`
-      UPDATE chat_event_voices
-      SET
-        transcript_status = ?,
-        transcript_text = ?,
-        transcript_error = ?,
-        transcript_attempts = ?,
-        updated_at = ?
-      WHERE id = ?
-    `);
-
-    this.updateVoiceTranscriptionIncrementStmt = this.db.prepare(`
-      UPDATE chat_event_voices
-      SET
-        transcript_status = ?,
-        transcript_text = ?,
-        transcript_error = ?,
-        transcript_attempts = transcript_attempts + ?,
-        updated_at = ?
-      WHERE id = ?
-    `);
-
-    this.updateVoiceTranscriptionPreserveExplicitStmt = this.db.prepare(`
-      UPDATE chat_event_voices
-      SET
-        transcript_status = ?,
-        transcript_text = ?,
-        transcript_error = ?,
-        transcript_attempts = ?,
-        updated_at = ?,
-        prefix_rendered_line = CASE
-          WHEN prefix_rendered_epoch = ? AND prefix_rendered_line IS NOT NULL THEN prefix_rendered_line
-          ELSE ?
-        END,
-        prefix_rendered_epoch = ?
-      WHERE id = ?
-    `);
-
-    this.updateVoiceTranscriptionPreserveIncrementStmt = this.db.prepare(`
-      UPDATE chat_event_voices
-      SET
-        transcript_status = ?,
-        transcript_text = ?,
-        transcript_error = ?,
-        transcript_attempts = transcript_attempts + ?,
-        updated_at = ?,
-        prefix_rendered_line = CASE
-          WHEN prefix_rendered_epoch = ? AND prefix_rendered_line IS NOT NULL THEN prefix_rendered_line
-          ELSE ?
-        END,
-        prefix_rendered_epoch = ?
-      WHERE id = ?
-    `);
-
-    this.deleteThreadVoicesStmt = this.db.prepare(
-      "DELETE FROM chat_event_voices WHERE thread_key = ?",
-    );
-
-    this.selectActiveCompactionsStmt = this.db.prepare(`
-      SELECT id, tier, seq_from, seq_to, content, created_epoch
-      FROM chat_compactions
-      WHERE thread_key = ? AND superseded_epoch IS NULL
-      ORDER BY tier DESC, seq_from ASC, id ASC
-    `);
-
-    this.updateThreadCompactionStmt = this.db.prepare(
-      "UPDATE chat_threads SET epoch = ?, start_seq = ?, updated_at = ? WHERE thread_key = ?",
-    );
-
-    this.supersedeCompactionStmt = this.db.prepare(`
-      UPDATE chat_compactions
-      SET superseded_epoch = ?
-      WHERE id = ? AND thread_key = ? AND superseded_epoch IS NULL
-    `);
-
-    this.insertCompactionStmt = this.db.prepare(`
-      INSERT INTO chat_compactions (
-        thread_key,
-        tier,
-        seq_from,
-        seq_to,
-        content,
-        created_epoch,
-        superseded_epoch,
-        created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
-    `);
-
-    this.deleteThreadAttachmentsStmt = this.db.prepare(`
-      DELETE FROM chat_event_attachments
-      WHERE event_seq IN (SELECT seq FROM chat_events WHERE thread_key = ?)
-    `);
-
-    this.deleteThreadEventsStmt = this.db.prepare(
-      "DELETE FROM chat_events WHERE thread_key = ?",
-    );
-
-    this.deleteThreadCompactionsStmt = this.db.prepare(
-      "DELETE FROM chat_compactions WHERE thread_key = ?",
-    );
-
-    this.selectMaxSeqStmt = this.db.prepare(
-      "SELECT MAX(seq) AS max_seq FROM chat_events",
-    );
-
-    this.selectStatsStmt = this.db.prepare(`
-      SELECT
-        (SELECT COUNT(*) FROM chat_threads) AS thread_count,
-        (SELECT COUNT(*) FROM chat_events) AS event_count,
-        (SELECT COUNT(*) FROM chat_event_attachments) AS attachment_count,
-        (SELECT COUNT(*) FROM chat_compactions WHERE superseded_epoch IS NULL) AS active_compaction_count
-    `);
-
+  private prepareStatements(db: Database) {
     const syntheticIds = [...SYNTHETIC_TELEGRAM_SENDER_IDS];
-    const syntheticPlaceholders = syntheticIds.map(() => "?").join(", ");
     const syntheticFilter =
       syntheticIds.length > 0
-        ? `AND e1.sender_id NOT IN (${syntheticPlaceholders})`
+        ? `AND e1.sender_id NOT IN (${syntheticIds.map(() => "?").join(", ")})`
         : "";
 
-    this.selectKnownUsersStmt = this.db.prepare(`
-      SELECT
-        e1.sender_id AS user_id,
-        (
-          SELECT e2.sender_name
-          FROM chat_events e2
-          WHERE e2.role = 'user'
-            AND e2.sender_id = e1.sender_id
-            AND e2.sender_name IS NOT NULL
-            AND TRIM(e2.sender_name) != ''
-          ORDER BY e2.created_at DESC, e2.seq DESC
-          LIMIT 1
-        ) AS sender_name,
-        MAX(e1.created_at) AS last_seen_at
-      FROM chat_events e1
-      WHERE e1.role = 'user'
-        AND e1.sender_id IS NOT NULL
-        AND e1.sender_id > 0
-        ${syntheticFilter}
-      GROUP BY e1.sender_id
-      ORDER BY last_seen_at DESC, user_id ASC
-      LIMIT ?
-    `);
+    return {
+      insertEvent: db.prepare<never, InsertEventParams>(`
+        INSERT OR IGNORE INTO chat_events (
+          thread_key, kind, role, content, telegram_message_id,
+          reply_to_message_id, sender_id, sender_name, created_at,
+          is_trigger, trigger_group
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertAttachment: db.prepare<never, InsertAttachmentParams>(`
+        INSERT INTO chat_event_attachments (
+          event_seq, sort_order, kind, file_id, file_unique_id,
+          mime_type, file_name, width, height, file_size,
+          has_spoiler, media_group_id, origin_telegram_message_id, source_role
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertVoice: db.prepare<never, InsertVoiceParams>(`
+        INSERT INTO chat_event_voices (
+          event_seq, thread_key, file_id, file_unique_id, duration,
+          file_size, mime_type, origin_telegram_message_id, source_role,
+          transcript_text, transcript_status, transcript_error,
+          transcript_attempts, prefix_rendered_line, prefix_rendered_epoch,
+          created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)
+      `),
+      upsertThread: db.prepare<never, [string, number, string | null]>(`
+        INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at, chat_title)
+        VALUES (?, 1, 1, ?, ?)
+        ON CONFLICT(thread_key) DO UPDATE SET
+          updated_at = excluded.updated_at,
+          chat_title = COALESCE(excluded.chat_title, chat_threads.chat_title)
+      `),
+      selectEventThreadKey: db.prepare<{ thread_key: string }, [number]>(
+        "SELECT thread_key FROM chat_events WHERE seq = ? LIMIT 1",
+      ),
+      selectMaxAttachmentSortOrder: db.prepare<
+        { max_sort_order: number | null },
+        [number]
+      >(
+        "SELECT MAX(sort_order) AS max_sort_order FROM chat_event_attachments WHERE event_seq = ?",
+      ),
+      selectThread: db.prepare<ThreadRow, [string]>(
+        "SELECT epoch, start_seq FROM chat_threads WHERE thread_key = ?",
+      ),
+      selectLastAssistantSeq: db.prepare<
+        { max_seq: number | null },
+        [string, number]
+      >(
+        "SELECT MAX(seq) AS max_seq FROM chat_events WHERE thread_key = ? AND seq >= ? AND role = 'assistant'",
+      ),
+      selectLastAssistantTimestamp: db.prepare<
+        { created_at: number },
+        [string]
+      >(
+        "SELECT created_at FROM chat_events WHERE thread_key = ? AND role = 'assistant' ORDER BY seq DESC LIMIT 1",
+      ),
+      selectAllThreads: db.prepare<ThreadListRow, []>(
+        "SELECT thread_key, epoch, start_seq, updated_at, chat_title FROM chat_threads ORDER BY updated_at DESC, thread_key ASC",
+      ),
+      selectThreadMeta: db.prepare<ThreadListRow, [string]>(
+        "SELECT thread_key, epoch, start_seq, updated_at, chat_title FROM chat_threads WHERE thread_key = ?",
+      ),
+      selectEvents: db.prepare<EventRow, [string, number]>(
+        "SELECT seq, role, content, is_trigger, trigger_group FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
+      ),
+      selectTotalEventCount: db.prepare<{ count: number }, [string]>(
+        "SELECT COUNT(*) AS count FROM chat_events WHERE thread_key = ?",
+      ),
+      selectRecentEvents: db.prepare<RecentEventRow, [string, number, number]>(`
+        SELECT e.seq, e.kind, e.role, e.sender_name, e.content, e.created_at,
+          (SELECT COUNT(*) FROM chat_event_attachments a
+           WHERE a.event_seq = e.seq AND a.superseded_by_seq IS NULL) AS attachment_count
+        FROM chat_events e
+        WHERE e.thread_key = ? AND e.seq >= ?
+        ORDER BY e.seq DESC LIMIT ?
+      `),
+      selectRecentWindowEvents: db.prepare<
+        RecentWindowEventRow,
+        [string, number, number]
+      >(`
+        SELECT
+          e.seq, e.kind, e.role, e.content, e.telegram_message_id,
+          e.reply_to_message_id, e.sender_id, e.sender_name, e.created_at,
+          (SELECT a.kind FROM chat_event_attachments a
+           WHERE a.event_seq = e.seq AND a.superseded_by_seq IS NULL
+             AND (a.source_role IS NULL OR a.source_role = 'primary')
+           ORDER BY a.sort_order ASC, a.id ASC LIMIT 1) AS primary_attachment_kind,
+          (SELECT 1 FROM chat_event_voices v
+           WHERE v.event_seq = e.seq AND v.superseded_by_seq IS NULL
+             AND v.source_role = 'primary' LIMIT 1) AS has_primary_voice,
+          (SELECT v.file_unique_id FROM chat_event_voices v
+           WHERE v.event_seq = e.seq AND v.superseded_by_seq IS NULL
+             AND v.source_role = 'primary'
+           ORDER BY v.id ASC LIMIT 1) AS primary_voice_file_unique_id,
+          (SELECT v.transcript_text FROM chat_event_voices v
+           WHERE v.event_seq = e.seq AND v.superseded_by_seq IS NULL
+             AND v.source_role = 'primary' AND v.transcript_status = 'done'
+             AND v.transcript_text IS NOT NULL
+           ORDER BY v.id ASC LIMIT 1) AS primary_voice_transcript
+        FROM chat_events e
+        WHERE e.thread_key = ? AND e.seq >= ?
+        ORDER BY e.seq DESC LIMIT ?
+      `),
+      selectAttachments: db.prepare<
+        AttachmentRow,
+        [string, number, number | null]
+      >(`
+        ${ATTACHMENT_SELECT}
+        WHERE e.thread_key = ? AND e.seq >= ?
+          AND (a.superseded_by_seq IS NULL OR a.prefix_preserved_epoch = ?)
+        ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
+      `),
+      selectActiveMessageAttachments: db.prepare<
+        AttachmentRow,
+        [string, number, number]
+      >(`
+        ${ATTACHMENT_SELECT}
+        WHERE e.thread_key = ? AND e.seq >= ? AND e.telegram_message_id = ?
+          AND a.superseded_by_seq IS NULL
+          AND (a.source_role IS NULL OR a.source_role = 'primary')
+        ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC
+      `),
+      supersedeMessageAttachments: db.prepare<never, SupersedeMediaParams>(`
+        UPDATE chat_event_attachments
+        SET superseded_by_seq = ?1,
+            prefix_preserved_epoch = CASE
+              WHEN ?2 IS NOT NULL AND event_seq < ?2 THEN ?3
+              ELSE prefix_preserved_epoch
+            END
+        WHERE superseded_by_seq IS NULL
+          AND (source_role IS NULL OR source_role = 'primary')
+          AND event_seq IN (
+            SELECT seq FROM chat_events
+            WHERE thread_key = ?4 AND seq >= ?5 AND telegram_message_id = ?6 AND seq != ?1
+          )
+      `),
+      hasActiveAttachment: db.prepare<
+        { found: number },
+        [string, number, number]
+      >(`
+        SELECT 1 AS found FROM chat_events e
+        INNER JOIN chat_event_attachments a ON a.event_seq = e.seq
+        WHERE e.thread_key = ? AND e.seq >= ? AND e.telegram_message_id = ?
+          AND a.superseded_by_seq IS NULL
+          AND (a.source_role IS NULL OR a.source_role = 'primary')
+        LIMIT 1
+      `),
+      selectVoicesForThread: db.prepare<
+        VoiceRow,
+        [string, number, number | null]
+      >(`
+        ${VOICE_SELECT}
+        WHERE v.thread_key = ? AND e.seq >= ?
+          AND (v.superseded_by_seq IS NULL OR v.prefix_preserved_epoch = ?)
+        ORDER BY v.event_seq ASC, v.id ASC
+      `),
+      selectVoiceById: db.prepare<VoiceRow, [number]>(
+        `${VOICE_SELECT} WHERE v.id = ? LIMIT 1`,
+      ),
+      selectVoicesForEventSeq: db.prepare<VoiceRow, [number]>(
+        `${VOICE_SELECT} WHERE v.event_seq = ? AND v.superseded_by_seq IS NULL ORDER BY v.id ASC`,
+      ),
+      selectActiveMessageVoices: db.prepare<VoiceRow, [string, number, number]>(
+        `${VOICE_SELECT}
+         WHERE v.thread_key = ? AND e.seq >= ? AND e.telegram_message_id = ?
+           AND v.superseded_by_seq IS NULL AND v.source_role = 'primary'
+         ORDER BY v.event_seq ASC, v.id ASC`,
+      ),
+      hasActiveVoice: db.prepare<{ found: number }, [string, number, number]>(`
+        SELECT 1 AS found FROM chat_events e
+        INNER JOIN chat_event_voices v ON v.event_seq = e.seq
+        WHERE v.thread_key = ? AND e.seq >= ? AND e.telegram_message_id = ?
+          AND v.superseded_by_seq IS NULL AND v.source_role = 'primary'
+        LIMIT 1
+      `),
+      supersedeMessageVoices: db.prepare<never, SupersedeMediaParams>(`
+        UPDATE chat_event_voices
+        SET superseded_by_seq = ?1,
+            prefix_preserved_epoch = CASE
+              WHEN ?2 IS NOT NULL AND event_seq < ?2 THEN ?3
+              ELSE prefix_preserved_epoch
+            END
+        WHERE superseded_by_seq IS NULL AND source_role = 'primary'
+          AND event_seq IN (
+            SELECT seq FROM chat_events
+            WHERE thread_key = ?4 AND seq >= ?5 AND telegram_message_id = ?6 AND seq != ?1
+          )
+      `),
+      selectCachedTranscript: db.prepare<
+        { transcript_text: string },
+        [string, string]
+      >(`
+        SELECT transcript_text FROM chat_event_voices
+        WHERE thread_key = ? AND file_unique_id = ?
+          AND transcript_status = 'done' AND transcript_text IS NOT NULL
+        ORDER BY updated_at DESC, id DESC LIMIT 1
+      `),
+      updateVoiceTranscription: db.prepare<never, UpdateVoiceParams>(`
+        UPDATE chat_event_voices
+        SET
+          transcript_status = ?1, transcript_text = ?2, transcript_error = ?3,
+          transcript_attempts = CASE WHEN ?4 IS NOT NULL THEN ?4 ELSE transcript_attempts + ?5 END,
+          updated_at = ?6,
+          prefix_rendered_line = CASE
+            WHEN ?7 IS NULL THEN prefix_rendered_line
+            WHEN prefix_rendered_epoch = ?7 AND prefix_rendered_line IS NOT NULL THEN prefix_rendered_line
+            ELSE ?8
+          END,
+          prefix_rendered_epoch = COALESCE(?7, prefix_rendered_epoch)
+        WHERE id = ?9
+      `),
+      deleteThreadVoices: db.prepare<never, [string]>(
+        "DELETE FROM chat_event_voices WHERE thread_key = ?",
+      ),
+      selectActiveCompactions: db.prepare<CompactionRow, [string]>(`
+        SELECT id, tier, seq_from, seq_to, content, created_epoch
+        FROM chat_compactions
+        WHERE thread_key = ? AND superseded_epoch IS NULL
+        ORDER BY tier DESC, seq_from ASC, id ASC
+      `),
+      updateThreadCompaction: db.prepare<
+        never,
+        [number, number, number, string]
+      >(
+        "UPDATE chat_threads SET epoch = ?, start_seq = ?, updated_at = ? WHERE thread_key = ?",
+      ),
+      supersedeCompaction: db.prepare<never, [number, number, string]>(
+        "UPDATE chat_compactions SET superseded_epoch = ? WHERE id = ? AND thread_key = ? AND superseded_epoch IS NULL",
+      ),
+      insertCompaction: db.prepare<
+        never,
+        [string, CompactionTier, number, number, string, number, number]
+      >(`
+        INSERT INTO chat_compactions (
+          thread_key, tier, seq_from, seq_to, content,
+          created_epoch, superseded_epoch, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+      `),
+      deleteThreadAttachments: db.prepare<never, [string]>(
+        "DELETE FROM chat_event_attachments WHERE event_seq IN (SELECT seq FROM chat_events WHERE thread_key = ?)",
+      ),
+      deleteThreadEvents: db.prepare<never, [string]>(
+        "DELETE FROM chat_events WHERE thread_key = ?",
+      ),
+      deleteThreadCompactions: db.prepare<never, [string]>(
+        "DELETE FROM chat_compactions WHERE thread_key = ?",
+      ),
+      selectMaxSeq: db.prepare<{ max_seq: number | null }, []>(
+        "SELECT MAX(seq) AS max_seq FROM chat_events",
+      ),
+      selectStats: db.prepare<
+        {
+          thread_count: number;
+          event_count: number;
+          attachment_count: number;
+          active_compaction_count: number;
+        },
+        []
+      >(`
+        SELECT
+          (SELECT COUNT(*) FROM chat_threads) AS thread_count,
+          (SELECT COUNT(*) FROM chat_events) AS event_count,
+          (SELECT COUNT(*) FROM chat_event_attachments) AS attachment_count,
+          (SELECT COUNT(*) FROM chat_compactions WHERE superseded_epoch IS NULL) AS active_compaction_count
+      `),
+      selectKnownUsers: db.prepare<KnownUserRow, number[]>(`
+        SELECT
+          e1.sender_id AS user_id,
+          (SELECT e2.sender_name FROM chat_events e2
+           WHERE e2.role = 'user' AND e2.sender_id = e1.sender_id
+             AND e2.sender_name IS NOT NULL AND TRIM(e2.sender_name) != ''
+           ORDER BY e2.created_at DESC, e2.seq DESC LIMIT 1) AS sender_name,
+          MAX(e1.created_at) AS last_seen_at
+        FROM chat_events e1
+        WHERE e1.role = 'user' AND e1.sender_id IS NOT NULL AND e1.sender_id > 0
+          ${syntheticFilter}
+        GROUP BY e1.sender_id
+        ORDER BY last_seen_at DESC, user_id ASC LIMIT ?
+      `),
+    };
   }
 
   private getCurrentBudgets(): ResolvedStoreBudgets {
-    if (!this.getBudgetsFn) {
-      return this.staticBudgets;
-    }
-    return resolveStoreBudgets(this.getBudgetsFn());
+    return this.getBudgetsFn
+      ? resolveStoreBudgets(this.getBudgetsFn())
+      : this.staticBudgets;
+  }
+
+  private withThread<T>(
+    threadKey: string,
+    fallback: T,
+    fn: (thread: ThreadRow) => T,
+  ): T {
+    return this.db.transaction(() => {
+      const thread = this.stmts.selectThread.get(threadKey);
+      return thread ? fn(thread) : fallback;
+    })();
+  }
+
+  private loadThreadContext(
+    threadKey: string,
+    startSeq: number,
+    preserveEpoch: number | null = null,
+  ) {
+    const compactions = this.stmts.selectActiveCompactions
+      .all(threadKey)
+      .map(mapCompactionRow);
+    const { archive, episodes } = partitionCompactions(compactions);
+    const rows = this.stmts.selectEvents.all(threadKey, startSeq);
+    const attachmentRows = this.stmts.selectAttachments.all(
+      threadKey,
+      startSeq,
+      preserveEpoch,
+    );
+    const attachmentsByEventSeq = groupBy(
+      attachmentRows.map(mapAttachmentRow),
+      (a) => a.eventSeq,
+    );
+    const voicesByEventSeq = groupBy(
+      this.stmts.selectVoicesForThread
+        .all(threadKey, startSeq, preserveEpoch)
+        .map(mapVoiceRow),
+      (v) => v.eventSeq,
+    );
+    return {
+      archive,
+      episodes,
+      rows,
+      attachmentCount: attachmentRows.length,
+      attachmentsByEventSeq,
+      voicesByEventSeq,
+    };
   }
 
   getDatabase(): Database {
@@ -1601,7 +1080,7 @@ export class ChatThreadStore {
   }
 
   getStats(): StoreStats {
-    const row = this.selectStatsStmt.get();
+    const row = this.stmts.selectStats.get();
     return {
       threadCount: row?.thread_count ?? 0,
       eventCount: row?.event_count ?? 0,
@@ -1613,49 +1092,21 @@ export class ChatThreadStore {
   private buildThreadSummary(
     thread: ThreadListRow,
     budgets: ResolvedStoreBudgets,
-  ): {
-    summary: ThreadSummary;
-    activeArchive: StoredCompaction | null;
-    activeEpisodes: StoredCompaction[];
-  } {
-    const compactions = this.selectActiveCompactionsStmt
-      .all(thread.thread_key)
-      .map(mapCompactionRow);
-    const { archive: activeArchive, episodes: activeEpisodes } =
-      partitionCompactions(compactions);
-    const rows = this.selectEventsStmt.all(thread.thread_key, thread.start_seq);
-    const attachmentRows = this.selectAttachmentsStmt.all(
-      thread.thread_key,
-      thread.start_seq,
-    );
-    const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
-    const voiceRows = this.selectVoicesForThreadStmt.all(
-      thread.thread_key,
-      thread.start_seq,
-    );
-    const voicesByEventSeq = groupVoicesByEventSeq(voiceRows);
+  ) {
+    const ctx = this.loadThreadContext(thread.thread_key, thread.start_seq);
     const renderedMessages = buildSnapshotMessages(
-      activeArchive,
-      activeEpisodes,
-      rows,
-      attachmentsByEventSeq,
-      voicesByEventSeq,
+      ctx.archive,
+      ctx.episodes,
+      ctx.rows,
+      ctx.attachmentsByEventSeq,
+      ctx.voicesByEventSeq,
     );
-
-    let activeChars = 0;
-    for (const message of renderedMessages) {
-      activeChars += message.content.length;
-    }
-    const activeImages = attachmentRows.length;
-    activeChars += activeImages * budgets.effectiveImageWeight;
-
+    const activeChars =
+      renderedMessages.reduce((sum, msg) => sum + msg.content.length, 0) +
+      ctx.attachmentCount * budgets.effectiveImageWeight;
     const totalEvents =
-      this.selectTotalEventCountStmt.get(thread.thread_key)?.count ?? 0;
+      this.stmts.selectTotalEventCount.get(thread.thread_key)?.count ?? 0;
     const { chatId, topicId } = parseThreadKey(thread.thread_key);
-    const contextUsagePercent = Math.min(
-      999,
-      Math.round((activeChars / Math.max(1, budgets.maxContextChars)) * 100),
-    );
 
     return {
       summary: {
@@ -1667,34 +1118,38 @@ export class ChatThreadStore {
         startSeq: thread.start_seq,
         updatedAt: thread.updated_at,
         totalEvents,
-        activeEvents: rows.length,
+        activeEvents: ctx.rows.length,
         activeChars,
         maxContextChars: budgets.maxContextChars,
-        contextUsagePercent,
-        activeImages,
-        hasArchive: activeArchive !== null,
-        activeEpisodeCount: activeEpisodes.length,
-      },
-      activeArchive,
-      activeEpisodes,
+        contextUsagePercent: Math.min(
+          999,
+          Math.round(
+            (activeChars / Math.max(1, budgets.maxContextChars)) * 100,
+          ),
+        ),
+        activeImages: ctx.attachmentCount,
+        hasArchive: ctx.archive !== null,
+        activeEpisodeCount: ctx.episodes.length,
+      } satisfies ThreadSummary,
+      activeArchive: ctx.archive,
+      activeEpisodes: ctx.episodes,
+      voicesByEventSeq: ctx.voicesByEventSeq,
     };
   }
 
   listThreads(): ThreadSummary[] {
     const budgets = this.getCurrentBudgets();
-    return this.db.transaction(() => {
-      const threads = this.selectAllThreadsStmt.all();
-      return threads.map(
-        (thread) => this.buildThreadSummary(thread, budgets).summary,
-      );
-    })();
+    return this.db.transaction(() =>
+      this.stmts.selectAllThreads
+        .all()
+        .map((thread) => this.buildThreadSummary(thread, budgets).summary),
+    )();
   }
 
   listKnownUsers(limit = 200): KnownUserSummary[] {
-    const safeLimit = Math.max(1, Math.floor(limit));
-    const syntheticIds = [...SYNTHETIC_TELEGRAM_SENDER_IDS];
-    const rows = this.selectKnownUsersStmt.all(...syntheticIds, safeLimit);
-    return rows
+    const safeLimit = clampInt(limit, 1, Number.MAX_SAFE_INTEGER, 200);
+    return this.stmts.selectKnownUsers
+      .all(...SYNTHETIC_TELEGRAM_SENDER_IDS, safeLimit)
       .filter(
         (row) =>
           Number.isSafeInteger(row.user_id) &&
@@ -1710,22 +1165,16 @@ export class ChatThreadStore {
 
   getThreadDetail(threadKey: string, recentLimit = 30): ThreadDetail | null {
     const budgets = this.getCurrentBudgets();
+    const safeLimit = clampInt(recentLimit, 1, Number.MAX_SAFE_INTEGER, 30);
     return this.db.transaction(() => {
-      const thread = this.selectThreadMetaStmt.get(threadKey);
-      if (!thread) {
-        return null;
-      }
+      const thread = this.stmts.selectThreadMeta.get(threadKey);
+      if (!thread) return null;
 
-      const { summary, activeArchive, activeEpisodes } =
+      const { summary, activeArchive, activeEpisodes, voicesByEventSeq } =
         this.buildThreadSummary(thread, budgets);
-      const recentRows = this.selectRecentEventsStmt
-        .all(threadKey, thread.start_seq, Math.max(1, recentLimit))
+      const recentRows = this.stmts.selectRecentEvents
+        .all(threadKey, thread.start_seq, safeLimit)
         .toReversed();
-      const voiceRows = this.selectVoicesForThreadStmt.all(
-        threadKey,
-        thread.start_seq,
-      );
-      const voicesByEventSeq = groupVoicesByEventSeq(voiceRows);
 
       return {
         ...summary,
@@ -1748,39 +1197,32 @@ export class ChatThreadStore {
   }
 
   clearThread(threadKey: string): ClearThreadResult {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return { cleared: false, epoch: 1 };
-      }
+    return this.withThread<ClearThreadResult>(
+      threadKey,
+      { cleared: false, epoch: 1 },
+      (thread) => {
+        this.stmts.deleteThreadVoices.run(threadKey);
+        this.stmts.deleteThreadAttachments.run(threadKey);
+        this.stmts.deleteThreadEvents.run(threadKey);
+        this.stmts.deleteThreadCompactions.run(threadKey);
 
-      this.deleteThreadVoicesStmt.run(threadKey);
-      this.deleteThreadAttachmentsStmt.run(threadKey);
-      this.deleteThreadEventsStmt.run(threadKey);
-      this.deleteThreadCompactionsStmt.run(threadKey);
-
-      const maxSeqRow = this.selectMaxSeqStmt.get();
-      const nextStartSeq = Math.max(
-        thread.start_seq,
-        (maxSeqRow?.max_seq ?? 0) + 1,
-      );
-      const nextEpoch = thread.epoch + 1;
-
-      this.updateThreadCompactionStmt.run(
-        nextEpoch,
-        nextStartSeq,
-        Date.now(),
-        threadKey,
-      );
-
-      return { cleared: true, epoch: nextEpoch };
-    })();
+        const maxSeq = this.stmts.selectMaxSeq.get()?.max_seq ?? 0;
+        const nextEpoch = thread.epoch + 1;
+        this.stmts.updateThreadCompaction.run(
+          nextEpoch,
+          Math.max(thread.start_seq, maxSeq + 1),
+          Date.now(),
+          threadKey,
+        );
+        return { cleared: true, epoch: nextEpoch };
+      },
+    );
   }
 
   appendEvent(input: AppendChatEventInput): AppendChatEventResult {
     const createdAt = input.createdAt ?? Date.now();
     return this.db.transaction(() => {
-      const result = this.insertEventStmt.run(
+      const result = this.stmts.insertEvent.run(
         input.threadKey,
         input.kind,
         input.role,
@@ -1793,41 +1235,39 @@ export class ChatThreadStore {
         input.isTrigger ? 1 : 0,
         input.triggerGroup ?? null,
       );
-
-      if (result.changes === 0) {
-        return { inserted: false, seq: null };
-      }
+      if (result.changes === 0) return { inserted: false, seq: null };
 
       const seq = Number(result.lastInsertRowid);
-      if (input.attachments && input.attachments.length > 0) {
+      if (input.attachments?.length) {
         this.insertAttachments(seq, input.attachments);
       }
-      if (input.voices && input.voices.length > 0) {
+      if (input.voices?.length) {
         this.insertVoices(seq, input.threadKey, input.voices, createdAt);
       }
 
-      this.upsertThreadStmt.run(
+      this.stmts.upsertThread.run(
         input.threadKey,
         createdAt,
-        input.chatTitle?.trim() || null,
+        normalizeOptionalText(input.chatTitle),
       );
 
-      if (
-        input.supersedePriorMessageAttachments &&
-        input.telegramMessageId !== undefined
-      ) {
-        this.supersedeAttachmentsInTx(
-          input.threadKey,
-          input.telegramMessageId,
-          seq,
-        );
-      }
-
-      if (
-        input.supersedePriorMessageVoices &&
-        input.telegramMessageId !== undefined
-      ) {
-        this.supersedeVoicesInTx(input.threadKey, input.telegramMessageId, seq);
+      if (input.telegramMessageId !== undefined) {
+        if (input.supersedePriorMessageAttachments) {
+          this.supersedeMediaInTx(
+            this.stmts.supersedeMessageAttachments,
+            input.threadKey,
+            input.telegramMessageId,
+            seq,
+          );
+        }
+        if (input.supersedePriorMessageVoices) {
+          this.supersedeMediaInTx(
+            this.stmts.supersedeMessageVoices,
+            input.threadKey,
+            input.telegramMessageId,
+            seq,
+          );
+        }
       }
 
       return { inserted: true, seq };
@@ -1838,18 +1278,14 @@ export class ChatThreadStore {
     eventSeq: number,
     attachments: readonly AppendChatAttachmentInput[],
   ): void {
-    if (attachments.length === 0) {
-      return;
-    }
-
+    if (attachments.length === 0) return;
     this.db.transaction(() => {
-      const eventRow = this.selectEventThreadKeyStmt.get(eventSeq);
-      if (!eventRow) {
+      if (!this.stmts.selectEventThreadKey.get(eventSeq)) {
         throw new Error(`Cannot attach to missing event seq ${eventSeq}.`);
       }
-
-      const sortRow = this.selectMaxAttachmentSortOrderStmt.get(eventSeq);
-      const startSortOrder = (sortRow?.max_sort_order ?? -1) + 1;
+      const startSortOrder =
+        (this.stmts.selectMaxAttachmentSortOrder.get(eventSeq)
+          ?.max_sort_order ?? -1) + 1;
       this.insertAttachments(eventSeq, attachments, startSortOrder);
     })();
   }
@@ -1858,19 +1294,15 @@ export class ChatThreadStore {
     eventSeq: number,
     voices: readonly AppendChatVoiceInput[],
   ): void {
-    if (voices.length === 0) {
-      return;
-    }
-
+    if (voices.length === 0) return;
     const now = Date.now();
     this.db.transaction(() => {
-      const eventRow = this.selectEventThreadKeyStmt.get(eventSeq);
+      const eventRow = this.stmts.selectEventThreadKey.get(eventSeq);
       if (!eventRow) {
         throw new Error(
           `Cannot attach voices to missing event seq ${eventSeq}.`,
         );
       }
-
       this.insertVoices(eventSeq, eventRow.thread_key, voices, now);
     })();
   }
@@ -1881,75 +1313,64 @@ export class ChatThreadStore {
     voices: readonly AppendChatVoiceInput[],
     timestampMs: number,
   ): void {
-    for (const voice of voices) {
-      this.insertVoiceStmt.run(
+    for (const v of voices) {
+      this.stmts.insertVoice.run(
         eventSeq,
         threadKey,
-        voice.fileId,
-        voice.fileUniqueId,
-        Math.max(0, Math.floor(voice.duration)),
-        voice.fileSize ?? null,
-        voice.mimeType ?? null,
-        voice.originTelegramMessageId ?? null,
-        voice.sourceRole ?? "primary",
-        voice.transcriptText ?? null,
-        voice.transcriptStatus ?? "pending",
-        voice.transcriptError ?? null,
-        voice.transcriptAttempts ?? 0,
-        voice.prefixRenderedLine ?? null,
-        voice.prefixRenderedEpoch ?? null,
-        timestampMs,
+        v.fileId,
+        v.fileUniqueId,
+        clampInt(v.duration, 0, Number.MAX_SAFE_INTEGER, 0),
+        v.fileSize ?? null,
+        v.mimeType ?? null,
+        v.originTelegramMessageId ?? null,
+        v.sourceRole ?? "primary",
+        v.transcriptText ?? null,
+        v.transcriptStatus ?? "pending",
+        v.transcriptError ?? null,
+        v.transcriptAttempts ?? 0,
+        v.prefixRenderedLine ?? null,
+        v.prefixRenderedEpoch ?? null,
         timestampMs,
       );
     }
   }
 
-  private supersedeVoicesInTx(
+  private supersedeMediaInTx(
+    stmt: Statement<never, SupersedeMediaParams>,
     threadKey: string,
     telegramMessageId: number,
     supersededBySeq: number,
   ): number {
-    const thread = this.selectThreadStmt.get(threadKey);
-    if (!thread) {
-      return 0;
-    }
+    const thread = this.stmts.selectThread.get(threadKey);
+    if (!thread) return 0;
     const lastAssistantSeq =
-      this.selectLastAssistantSeqStmt.get(threadKey, thread.start_seq)
+      this.stmts.selectLastAssistantSeq.get(threadKey, thread.start_seq)
         ?.max_seq ?? null;
-    const result = this.supersedeMessageVoicesStmt.run(
+    return stmt.run(
       supersededBySeq,
-      lastAssistantSeq,
       lastAssistantSeq,
       thread.epoch,
       threadKey,
       thread.start_seq,
       telegramMessageId,
-      supersededBySeq,
-    );
-    return result.changes;
+    ).changes;
   }
 
   getThreadEpoch(threadKey: string): number {
-    const thread = this.selectThreadStmt.get(threadKey);
-    return thread?.epoch ?? 1;
+    return this.stmts.selectThread.get(threadKey)?.epoch ?? 1;
   }
 
   getRecentWindowEvents(
     threadKey: string,
     limit = 32,
   ): { epoch: number; events: StoredProactiveWindowEvent[] } {
-    const safeLimit = Math.max(1, Math.floor(limit));
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return { epoch: 1, events: [] };
-      }
-      const rows = this.selectRecentWindowEventsStmt
+    const safeLimit = clampInt(limit, 1, Number.MAX_SAFE_INTEGER, 32);
+    return this.withThread(threadKey, { epoch: 1, events: [] }, (thread) => ({
+      epoch: thread.epoch,
+      events: this.stmts.selectRecentWindowEvents
         .all(threadKey, thread.start_seq, safeLimit)
-        .toReversed();
-      return {
-        epoch: thread.epoch,
-        events: rows.map((row) => ({
+        .toReversed()
+        .map((row) => ({
           seq: row.seq,
           kind: row.kind,
           role: row.role,
@@ -1964,92 +1385,82 @@ export class ChatThreadStore {
           primaryVoiceFileUniqueId: row.primary_voice_file_unique_id,
           primaryVoiceTranscript: row.primary_voice_transcript,
         })),
-      };
-    })();
+    }));
   }
 
   getLastAssistantSeqInEpoch(threadKey: string): number | null {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return null;
-      }
-      const row = this.selectLastAssistantSeqStmt.get(
-        threadKey,
-        thread.start_seq,
-      );
-      return row?.max_seq ?? null;
-    })();
+    return this.withThread(
+      threadKey,
+      null,
+      (thread) =>
+        this.stmts.selectLastAssistantSeq.get(threadKey, thread.start_seq)
+          ?.max_seq ?? null,
+    );
   }
 
   getLastAssistantTimestamp(threadKey: string): number | null {
-    const row = this.selectLastAssistantTimestampStmt.get(threadKey);
-    return row?.created_at ?? null;
+    return (
+      this.stmts.selectLastAssistantTimestamp.get(threadKey)?.created_at ?? null
+    );
   }
 
   hasActiveEventWithVoice(
     threadKey: string,
     telegramMessageId: number,
   ): boolean {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return false;
-      }
-      const row = this.hasActiveVoiceStmt.get(
-        threadKey,
-        thread.start_seq,
-        telegramMessageId,
-      );
-      return row !== null && row !== undefined;
-    })();
+    return this.withThread(
+      threadKey,
+      false,
+      (thread) =>
+        this.stmts.hasActiveVoice.get(
+          threadKey,
+          thread.start_seq,
+          telegramMessageId,
+        ) != null,
+    );
   }
 
   getActiveVoicesForMessage(
     threadKey: string,
     telegramMessageId: number,
   ): StoredVoice[] {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return [];
-      }
-      return this.selectActiveMessageVoicesStmt
+    return this.withThread(threadKey, [], (thread) =>
+      this.stmts.selectActiveMessageVoices
         .all(threadKey, thread.start_seq, telegramMessageId)
-        .map(mapVoiceRow);
-    })();
+        .map(mapVoiceRow),
+    );
   }
 
   getActivePrimaryVoiceForMessage(
     threadKey: string,
     telegramMessageId: number,
   ): StoredVoice | null {
-    const voices = this.getActiveVoicesForMessage(threadKey, telegramMessageId);
-    return voices.at(-1) ?? null;
+    return (
+      this.getActiveVoicesForMessage(threadKey, telegramMessageId).at(-1) ??
+      null
+    );
   }
 
   getVoicesForEventSeq(eventSeq: number): StoredVoice[] {
-    return this.selectVoicesForEventSeqStmt.all(eventSeq).map(mapVoiceRow);
+    return this.stmts.selectVoicesForEventSeq.all(eventSeq).map(mapVoiceRow);
   }
 
   getActiveVoicesForThread(threadKey: string): StoredVoice[] {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return [];
-      }
-      return this.selectVoicesForThreadStmt
-        .all(threadKey, thread.start_seq)
-        .map(mapVoiceRow);
-    })();
+    return this.withThread(threadKey, [], (thread) =>
+      this.stmts.selectVoicesForThread
+        .all(threadKey, thread.start_seq, null)
+        .map(mapVoiceRow),
+    );
   }
 
   findCachedTranscriptInThread(
     threadKey: string,
     fileUniqueId: string,
   ): string | null {
-    const row = this.selectCachedTranscriptStmt.get(threadKey, fileUniqueId);
-    return row?.transcript_text ?? null;
+    return (
+      this.stmts.selectCachedTranscript.get(threadKey, fileUniqueId)
+        ?.transcript_text ?? null
+    );
   }
 
   updateVoiceTranscription(
@@ -2057,66 +1468,37 @@ export class ChatThreadStore {
     update: UpdateVoiceTranscriptionInput,
   ): boolean {
     const updatedAt = update.updatedAt ?? Date.now();
-    const transcriptText =
-      update.transcriptText === undefined ? null : update.transcriptText;
-    const transcriptError =
-      update.transcriptError === undefined ? null : update.transcriptError;
+    const explicitAttempts =
+      update.transcriptAttempts !== undefined
+        ? clampInt(update.transcriptAttempts, 0, Number.MAX_SAFE_INTEGER, 0)
+        : null;
+    const runUpdate = (
+      preserveEpoch: number | null,
+      frozenLine: string | null,
+    ): boolean =>
+      this.stmts.updateVoiceTranscription.run(
+        update.transcriptStatus,
+        update.transcriptText ?? null,
+        update.transcriptError ?? null,
+        explicitAttempts,
+        update.incrementAttempts ? 1 : 0,
+        updatedAt,
+        preserveEpoch,
+        frozenLine,
+        voiceId,
+      ).changes > 0;
 
     if (update.preserveRenderedPrefixForEpoch !== undefined) {
       const preserveEpoch = update.preserveRenderedPrefixForEpoch;
       return this.db.transaction(() => {
-        const current = this.selectVoiceByIdStmt.get(voiceId);
-        if (!current) {
-          return false;
-        }
-        const frozenLine = formatVoiceLine(mapVoiceRow(current));
-        const result =
-          update.transcriptAttempts !== undefined
-            ? this.updateVoiceTranscriptionPreserveExplicitStmt.run(
-                update.transcriptStatus,
-                transcriptText,
-                transcriptError,
-                Math.max(0, Math.floor(update.transcriptAttempts)),
-                updatedAt,
-                preserveEpoch,
-                frozenLine,
-                preserveEpoch,
-                voiceId,
-              )
-            : this.updateVoiceTranscriptionPreserveIncrementStmt.run(
-                update.transcriptStatus,
-                transcriptText,
-                transcriptError,
-                update.incrementAttempts ? 1 : 0,
-                updatedAt,
-                preserveEpoch,
-                frozenLine,
-                preserveEpoch,
-                voiceId,
-              );
-        return result.changes > 0;
+        const current = this.stmts.selectVoiceById.get(voiceId);
+        return current
+          ? runUpdate(preserveEpoch, formatVoiceLine(mapVoiceRow(current)))
+          : false;
       })();
     }
 
-    const result =
-      update.transcriptAttempts !== undefined
-        ? this.updateVoiceTranscriptionExplicitStmt.run(
-            update.transcriptStatus,
-            transcriptText,
-            transcriptError,
-            Math.max(0, Math.floor(update.transcriptAttempts)),
-            updatedAt,
-            voiceId,
-          )
-        : this.updateVoiceTranscriptionIncrementStmt.run(
-            update.transcriptStatus,
-            transcriptText,
-            transcriptError,
-            update.incrementAttempts ? 1 : 0,
-            updatedAt,
-            voiceId,
-          );
-    return result.changes > 0;
+    return runUpdate(null, null);
   }
 
   private insertAttachments(
@@ -2124,64 +1506,35 @@ export class ChatThreadStore {
     attachments: readonly AppendChatAttachmentInput[],
     startSortOrder = 0,
   ): void {
-    for (const [index, attachment] of attachments.entries()) {
-      this.insertAttachmentStmt.run(
+    for (const [index, a] of attachments.entries()) {
+      this.stmts.insertAttachment.run(
         eventSeq,
         startSortOrder + index,
-        attachment.kind,
-        attachment.fileId,
-        attachment.fileUniqueId,
-        attachment.mimeType ?? null,
-        attachment.fileName ?? null,
-        attachment.width ?? null,
-        attachment.height ?? null,
-        attachment.fileSize ?? null,
-        attachment.hasSpoiler ? 1 : 0,
-        attachment.mediaGroupId ?? null,
-        attachment.originTelegramMessageId ?? null,
-        attachment.sourceRole ?? null,
+        a.kind,
+        a.fileId,
+        a.fileUniqueId,
+        a.mimeType ?? null,
+        a.fileName ?? null,
+        a.width ?? null,
+        a.height ?? null,
+        a.fileSize ?? null,
+        a.hasSpoiler ? 1 : 0,
+        a.mediaGroupId ?? null,
+        a.originTelegramMessageId ?? null,
+        a.sourceRole ?? null,
       );
     }
-  }
-
-  private supersedeAttachmentsInTx(
-    threadKey: string,
-    telegramMessageId: number,
-    supersededBySeq: number,
-  ): number {
-    const thread = this.selectThreadStmt.get(threadKey);
-    if (!thread) {
-      return 0;
-    }
-    const lastAssistantSeq =
-      this.selectLastAssistantSeqStmt.get(threadKey, thread.start_seq)
-        ?.max_seq ?? null;
-    const result = this.supersedeMessageAttachmentsStmt.run(
-      supersededBySeq,
-      lastAssistantSeq,
-      lastAssistantSeq,
-      thread.epoch,
-      threadKey,
-      thread.start_seq,
-      telegramMessageId,
-      supersededBySeq,
-    );
-    return result.changes;
   }
 
   getActiveAttachmentsForMessage(
     threadKey: string,
     telegramMessageId: number,
   ): StoredAttachment[] {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return [];
-      }
-      return this.selectActiveMessageAttachmentsStmt
+    return this.withThread(threadKey, [], (thread) =>
+      this.stmts.selectActiveMessageAttachments
         .all(threadKey, thread.start_seq, telegramMessageId)
-        .map(mapAttachmentRow);
-    })();
+        .map(mapAttachmentRow),
+    );
   }
 
   supersedeAttachmentsForMessage(
@@ -2190,7 +1543,8 @@ export class ChatThreadStore {
     supersededBySeq: number,
   ): number {
     return this.db.transaction(() =>
-      this.supersedeAttachmentsInTx(
+      this.supersedeMediaInTx(
+        this.stmts.supersedeMessageAttachments,
         threadKey,
         telegramMessageId,
         supersededBySeq,
@@ -2202,58 +1556,42 @@ export class ChatThreadStore {
     threadKey: string,
     telegramMessageId: number,
   ): boolean {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return false;
-      }
-      const row = this.hasActiveAttachmentStmt.get(
-        threadKey,
-        thread.start_seq,
-        telegramMessageId,
-      );
-      return row !== null && row !== undefined;
-    })();
+    return this.withThread(
+      threadKey,
+      false,
+      (thread) =>
+        this.stmts.hasActiveAttachment.get(
+          threadKey,
+          thread.start_seq,
+          telegramMessageId,
+        ) != null,
+    );
   }
 
   getPromptSnapshot(threadKey: string): PromptSnapshot {
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return { threadKey, epoch: 1, messages: [] };
-      }
-
-      const compactions = this.selectActiveCompactionsStmt
-        .all(threadKey)
-        .map(mapCompactionRow);
-      const { archive, episodes } = partitionCompactions(compactions);
-      const rows = this.selectEventsStmt.all(threadKey, thread.start_seq);
-      const attachmentRows = this.selectPromptAttachmentsStmt.all(
-        threadKey,
-        thread.start_seq,
-        thread.epoch,
-      );
-      const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
-      const voiceRows = this.selectPromptVoicesStmt.all(
-        threadKey,
-        thread.start_seq,
-        thread.epoch,
-      );
-      const voicesByEventSeq = groupVoicesByEventSeq(voiceRows);
-
-      return {
-        threadKey,
-        epoch: thread.epoch,
-        messages: buildSnapshotMessages(
-          archive,
-          episodes,
-          rows,
-          attachmentsByEventSeq,
-          voicesByEventSeq,
+    return this.withThread(
+      threadKey,
+      { threadKey, epoch: 1, messages: [] },
+      (thread) => {
+        const ctx = this.loadThreadContext(
+          threadKey,
+          thread.start_seq,
           thread.epoch,
-        ),
-      };
-    })();
+        );
+        return {
+          threadKey,
+          epoch: thread.epoch,
+          messages: buildSnapshotMessages(
+            ctx.archive,
+            ctx.episodes,
+            ctx.rows,
+            ctx.attachmentsByEventSeq,
+            ctx.voicesByEventSeq,
+            thread.epoch,
+          ),
+        };
+      },
+    );
   }
 
   getPromptMessageForEvents(
@@ -2261,87 +1599,43 @@ export class ChatThreadStore {
     header: string,
   ): PromptMessage | null {
     const uniqueSeqs = Array.from(new Set(eventSeqs));
-    if (uniqueSeqs.length === 0) {
-      return null;
-    }
+    if (uniqueSeqs.length === 0) return null;
 
     return this.db.transaction(() => {
       const placeholders = uniqueSeqs.map(() => "?").join(", ");
       const rows = this.db
         .query<EventRow, number[]>(
-          `SELECT seq, role, content, is_trigger, trigger_group
-           FROM chat_events
-           WHERE seq IN (${placeholders})
-           ORDER BY seq ASC`,
+          `SELECT seq, role, content, is_trigger, trigger_group FROM chat_events
+           WHERE seq IN (${placeholders}) ORDER BY seq ASC`,
         )
         .all(...uniqueSeqs);
+      if (rows.length === 0) return null;
 
-      if (rows.length === 0) {
-        return null;
-      }
+      const attachmentsByEventSeq = groupBy(
+        this.db
+          .query<AttachmentRow, number[]>(
+            `${ATTACHMENT_SELECT} WHERE a.event_seq IN (${placeholders}) AND a.superseded_by_seq IS NULL
+             ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC`,
+          )
+          .all(...uniqueSeqs)
+          .map(mapAttachmentRow),
+        (a) => a.eventSeq,
+      );
+      const voicesByEventSeq = groupBy(
+        this.db
+          .query<VoiceRow, number[]>(
+            `${VOICE_SELECT} WHERE v.event_seq IN (${placeholders}) AND v.superseded_by_seq IS NULL
+             ORDER BY v.event_seq ASC, v.id ASC`,
+          )
+          .all(...uniqueSeqs)
+          .map(mapVoiceRow),
+        (v) => v.eventSeq,
+      );
 
-      const attachmentRows = this.db
-        .query<AttachmentRow, number[]>(
-          `SELECT
-             a.id,
-             a.event_seq,
-             e.telegram_message_id,
-             a.origin_telegram_message_id,
-             a.source_role,
-             a.kind,
-             a.file_id,
-             a.file_unique_id,
-             a.mime_type,
-             a.file_name,
-             a.width,
-             a.height,
-             a.file_size,
-             a.has_spoiler,
-             a.media_group_id
-           FROM chat_event_attachments a
-           INNER JOIN chat_events e ON e.seq = a.event_seq
-           WHERE a.event_seq IN (${placeholders}) AND a.superseded_by_seq IS NULL
-           ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC`,
-        )
-        .all(...uniqueSeqs);
-      const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
-
-      const voiceRows = this.db
-        .query<VoiceRow, number[]>(
-          `SELECT
-             v.id,
-             v.event_seq,
-             v.thread_key,
-             e.telegram_message_id,
-             e.created_at AS event_created_at,
-             v.file_id,
-             v.file_unique_id,
-             v.duration,
-             v.file_size,
-             v.mime_type,
-             v.origin_telegram_message_id,
-             v.source_role,
-             v.superseded_by_seq,
-             v.transcript_text,
-             v.transcript_status,
-             v.transcript_error,
-             v.transcript_attempts,
-             v.prefix_rendered_line,
-             v.prefix_rendered_epoch,
-             v.created_at,
-             v.updated_at
-           FROM chat_event_voices v
-           INNER JOIN chat_events e ON e.seq = v.event_seq
-           WHERE v.event_seq IN (${placeholders}) AND v.superseded_by_seq IS NULL
-           ORDER BY v.event_seq ASC, v.id ASC`,
-        )
-        .all(...uniqueSeqs);
-      const voicesByEventSeq = groupVoicesByEventSeq(voiceRows);
-      const eventThread = this.selectEventThreadKeyStmt.get(uniqueSeqs[0]!);
+      const eventThread = this.stmts.selectEventThreadKey.get(uniqueSeqs[0]!);
       const promptEpoch = eventThread
-        ? this.selectThreadStmt.get(eventThread.thread_key)?.epoch
+        ? this.stmts.selectThread.get(eventThread.thread_key)?.epoch
         : undefined;
-
       const lines = rows.map((row) =>
         sanitizeSectionContent(
           getRenderedRowContent(row, voicesByEventSeq, promptEpoch),
@@ -2351,10 +1645,7 @@ export class ChatThreadStore {
       const hasAnyAttachments = rows.some(
         (row) => (attachmentsByEventSeq.get(row.seq)?.length ?? 0) > 0,
       );
-
-      if (!hasAnyAttachments) {
-        return { role: "user" as const, content };
-      }
+      if (!hasAnyAttachments) return { role: "user" as const, content };
 
       const parts: PromptMessagePart[] = [{ type: "text", text: header }];
       appendRowGroupToParts(
@@ -2375,86 +1666,54 @@ export class ChatThreadStore {
   ): CompactionPlan | null {
     const budgets = this.getCurrentBudgets();
     const ratio = options?.thresholdRatio;
-    const useSoftThreshold =
+    const useSoft =
       ratio !== undefined && Number.isFinite(ratio) && ratio > 0 && ratio < 1;
-    const useEmergencyThreshold =
+    const useEmergency =
       ratio !== undefined && Number.isFinite(ratio) && ratio > 1;
-    return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(threadKey);
-      if (!thread) {
-        return null;
-      }
 
-      const compactions = this.selectActiveCompactionsStmt
-        .all(threadKey)
-        .map(mapCompactionRow);
-      const { archive: activeArchive, episodes: activeEpisodes } =
-        partitionCompactions(compactions);
-      const allRows = this.selectEventsStmt.all(threadKey, thread.start_seq);
+    return this.withThread(threadKey, null, (thread) => {
+      const ctx = this.loadThreadContext(threadKey, thread.start_seq);
       const rows =
         options?.upToSeq !== undefined
-          ? allRows.filter((row) => row.seq <= options.upToSeq!)
-          : allRows;
-      const attachmentRows = this.selectAttachmentsStmt.all(
-        threadKey,
-        thread.start_seq,
-      );
-      const attachmentsByEventSeq = groupAttachmentsByEventSeq(attachmentRows);
-      const voiceRows = this.selectVoicesForThreadStmt.all(
-        threadKey,
-        thread.start_seq,
-      );
-      const voicesByEventSeq = groupVoicesByEventSeq(voiceRows);
-
+          ? ctx.rows.filter((row) => row.seq <= options.upToSeq!)
+          : ctx.rows;
+      const { archive: activeArchive, episodes: activeEpisodes } = ctx;
       const renderedMessages = buildSnapshotMessages(
         activeArchive,
         activeEpisodes,
         rows,
-        attachmentsByEventSeq,
-        voicesByEventSeq,
+        ctx.attachmentsByEventSeq,
+        ctx.voicesByEventSeq,
       );
-      let totalChars = 0;
-      for (const message of renderedMessages) {
-        totalChars += message.content.length;
-      }
+      const totalActiveImages = rows.reduce(
+        (sum, row) =>
+          sum + (ctx.attachmentsByEventSeq.get(row.seq)?.length ?? 0),
+        0,
+      );
+      const totalChars =
+        renderedMessages.reduce((sum, msg) => sum + msg.content.length, 0) +
+        totalActiveImages * budgets.effectiveImageWeight;
+      const activeSummaryChars =
+        (activeArchive?.content.length ?? 0) +
+        activeEpisodes.reduce((sum, ep) => sum + ep.content.length, 0);
 
-      let totalActiveImages = 0;
-      for (const row of rows) {
-        totalActiveImages += attachmentsByEventSeq.get(row.seq)?.length ?? 0;
-      }
-      totalChars += totalActiveImages * budgets.effectiveImageWeight;
-
-      let activeSummaryChars = activeArchive?.content.length ?? 0;
-      for (const episode of activeEpisodes) {
-        activeSummaryChars += episode.content.length;
-      }
-
-      const hasActiveSummaries =
-        activeArchive !== null || activeEpisodes.length > 0;
-      const softCharThreshold = useSoftThreshold
+      const softCharThreshold = useSoft
         ? Math.max(1, Math.floor(budgets.maxContextChars * ratio))
         : null;
-      const softImageThreshold = useSoftThreshold
+      const softImageThreshold = useSoft
         ? Math.min(
             budgets.maxActiveImages + 1,
             Math.max(2, Math.ceil(budgets.maxActiveImages * ratio)),
           )
         : null;
-      const emergencyCharThreshold = useEmergencyThreshold
-        ? Math.floor(budgets.maxContextChars * ratio)
-        : null;
-      const emergencyImageThreshold =
-        useEmergencyThreshold && budgets.maxActiveImages > 0
-          ? Math.ceil(budgets.maxActiveImages * ratio)
-          : null;
       const exceedsRawThreshold =
         softCharThreshold !== null && softImageThreshold !== null
           ? totalChars >= softCharThreshold ||
             totalActiveImages >= softImageThreshold
-          : emergencyCharThreshold !== null
-            ? totalChars > emergencyCharThreshold ||
-              (emergencyImageThreshold !== null &&
-                totalActiveImages > emergencyImageThreshold)
+          : useEmergency
+            ? totalChars > Math.floor(budgets.maxContextChars * ratio) ||
+              (budgets.maxActiveImages > 0 &&
+                totalActiveImages > Math.ceil(budgets.maxActiveImages * ratio))
             : totalChars > budgets.maxContextChars ||
               totalActiveImages > budgets.maxActiveImages;
       const needsRawCompaction = exceedsRawThreshold && rows.length > 1;
@@ -2465,14 +1724,12 @@ export class ChatThreadStore {
           activeSummaryChars > budgets.maxSummaryChars);
       const needsArchiveFold =
         budgets.maxSummaryChars === 0
-          ? hasActiveSummaries
+          ? activeArchive !== null || activeEpisodes.length > 0
           : (activeEpisodes.length > budgets.maxRecentSummaries ||
               activeSummaryChars > budgets.maxSummaryChars) &&
             canFoldArchive;
 
-      if (!needsRawCompaction && !needsArchiveFold) {
-        return null;
-      }
+      if (!needsRawCompaction && !needsArchiveFold) return null;
 
       let evictedEvents: CompactionEvent[] = [];
       let nextStartSeq = thread.start_seq;
@@ -2494,21 +1751,18 @@ export class ChatThreadStore {
                     budgets.memoryOverheadChars,
                 ),
               );
-        const baseRetainImageTarget = Math.max(
+        const baseRetainImages = Math.max(
           1,
           Math.floor(budgets.maxActiveImages * 0.5),
         );
         const retainImageTarget =
           softImageThreshold !== null
-            ? Math.max(
-                0,
-                Math.min(baseRetainImageTarget, softImageThreshold - 1),
-              )
-            : baseRetainImageTarget;
+            ? Math.max(0, Math.min(baseRetainImages, softImageThreshold - 1))
+            : baseRetainImages;
         const cutIndex = findCompactionCutIndex(
           rows,
-          attachmentsByEventSeq,
-          voicesByEventSeq,
+          ctx.attachmentsByEventSeq,
+          ctx.voicesByEventSeq,
           retainTarget,
           retainImageTarget,
           budgets.effectiveImageWeight,
@@ -2518,7 +1772,7 @@ export class ChatThreadStore {
           role: row.role,
           content: renderEventContentWithVoices(
             row.content,
-            voicesByEventSeq.get(row.seq) ?? [],
+            ctx.voicesByEventSeq.get(row.seq) ?? [],
           ),
         }));
         nextStartSeq = rows[cutIndex]!.seq;
@@ -2539,12 +1793,12 @@ export class ChatThreadStore {
           maxRecentSummaries: budgets.maxRecentSummaries,
         },
       };
-    })();
+    });
   }
 
   commitCompaction(commit: CompactionCommit): CompactionCommitResult {
     return this.db.transaction(() => {
-      const thread = this.selectThreadStmt.get(commit.threadKey);
+      const thread = this.stmts.selectThread.get(commit.threadKey);
       if (
         !thread ||
         thread.epoch !== commit.expectedEpoch ||
@@ -2555,38 +1809,35 @@ export class ChatThreadStore {
 
       const nextEpoch = thread.epoch + 1;
       const now = Date.now();
-
-      this.updateThreadCompactionStmt.run(
+      this.stmts.updateThreadCompaction.run(
         nextEpoch,
         commit.nextStartSeq,
         now,
         commit.threadKey,
       );
-
       for (const id of commit.supersedeIds) {
-        this.supersedeCompactionStmt.run(nextEpoch, id, commit.threadKey);
+        this.stmts.supersedeCompaction.run(nextEpoch, id, commit.threadKey);
       }
-
-      for (const summary of commit.insertSummaries) {
-        this.insertCompactionStmt.run(
+      for (const s of commit.insertSummaries) {
+        this.stmts.insertCompaction.run(
           commit.threadKey,
-          summary.tier,
-          summary.seqFrom,
-          summary.seqTo,
-          summary.content,
+          s.tier,
+          s.seqFrom,
+          s.seqTo,
+          s.content,
           nextEpoch,
           now,
         );
       }
-
       return { committed: true, epoch: nextEpoch };
     })();
   }
 
   ping(): boolean {
     try {
-      const row = this.db.query<{ ok: number }, []>("SELECT 1 AS ok").get();
-      return row?.ok === 1;
+      return (
+        this.db.query<{ ok: number }, []>("SELECT 1 AS ok").get()?.ok === 1
+      );
     } catch {
       return false;
     }
@@ -2617,22 +1868,6 @@ function mapAttachmentRow(row: AttachmentRow): StoredAttachment {
   };
 }
 
-function groupAttachmentsByEventSeq(
-  attachmentRows: readonly AttachmentRow[],
-): Map<number, StoredAttachment[]> {
-  const bySeq = new Map<number, StoredAttachment[]>();
-  for (const row of attachmentRows) {
-    const attachment = mapAttachmentRow(row);
-    const list = bySeq.get(attachment.eventSeq);
-    if (list) {
-      list.push(attachment);
-    } else {
-      bySeq.set(attachment.eventSeq, [attachment]);
-    }
-  }
-  return bySeq;
-}
-
 function mapVoiceRow(row: VoiceRow): StoredVoice {
   return {
     id: row.id,
@@ -2659,42 +1894,19 @@ function mapVoiceRow(row: VoiceRow): StoredVoice {
   };
 }
 
-function groupVoicesByEventSeq(
-  voiceRows: readonly VoiceRow[],
-): Map<number, StoredVoice[]> {
-  const bySeq = new Map<number, StoredVoice[]>();
-  for (const row of voiceRows) {
-    const voice = mapVoiceRow(row);
-    const list = bySeq.get(voice.eventSeq);
-    if (list) {
-      list.push(voice);
-    } else {
-      bySeq.set(voice.eventSeq, [voice]);
-    }
-  }
-  return bySeq;
-}
-
 export function formatVoiceDuration(durationSec: number): string {
   const totalSeconds =
     Number.isFinite(durationSec) && durationSec > 0
       ? Math.floor(durationSec)
       : 0;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
 }
 
-function getVoiceRoleLabel(sourceRole: AttachmentSourceRole): string {
-  switch (sourceRole) {
-    case "primary":
-      return "voice";
-    case "reply":
-      return "replied voice";
-    case "external_reply":
-      return "quoted voice";
-  }
-}
+const VOICE_ROLE_LABELS: Record<AttachmentSourceRole, string> = {
+  primary: "voice",
+  reply: "replied voice",
+  external_reply: "quoted voice",
+};
 
 function formatSkippedVoiceReason(transcriptError: string | null): string {
   const normalized = transcriptError?.trim().toLowerCase() ?? "";
@@ -2724,94 +1936,55 @@ function formatSkippedVoiceReason(transcriptError: string | null): string {
   return "not transcribed";
 }
 
-function formatVoiceLine(
-  voice: Pick<
-    StoredVoice,
-    | "duration"
-    | "sourceRole"
-    | "transcriptStatus"
-    | "transcriptText"
-    | "transcriptError"
-  >,
-): string {
-  const label = getVoiceRoleLabel(voice.sourceRole);
-  const duration = formatVoiceDuration(voice.duration);
+type VoiceFormatFields = Pick<
+  StoredVoice,
+  | "duration"
+  | "sourceRole"
+  | "transcriptStatus"
+  | "transcriptText"
+  | "transcriptError"
+>;
 
+function formatVoiceLine(voice: VoiceFormatFields): string {
+  const prefix = `${VOICE_ROLE_LABELS[voice.sourceRole]} ${formatVoiceDuration(voice.duration)}`;
   switch (voice.transcriptStatus) {
     case "pending":
-      return `[${label} ${duration}]`;
+      return `[${prefix}]`;
     case "done": {
       const sanitized = sanitizeVoiceTranscript(voice.transcriptText ?? "");
       return sanitized
-        ? `[${label} ${duration}]: ${sanitized}`
-        : `[${label} ${duration} (no speech)]`;
+        ? `[${prefix}]: ${sanitized}`
+        : `[${prefix} (no speech)]`;
     }
-    case "skipped": {
-      const reason = formatSkippedVoiceReason(voice.transcriptError);
-      return `[${label} ${duration} (${reason})]`;
-    }
+    case "skipped":
+      return `[${prefix} (${formatSkippedVoiceReason(voice.transcriptError)})]`;
     case "failed_permanent":
     case "failed_transient":
-      return `[${label} ${duration} (transcription unavailable)]`;
+      return `[${prefix} (transcription unavailable)]`;
   }
-}
-
-function formatVoiceLineForPrompt(
-  voice: Pick<
-    StoredVoice,
-    | "duration"
-    | "sourceRole"
-    | "transcriptStatus"
-    | "transcriptText"
-    | "transcriptError"
-    | "prefixRenderedLine"
-    | "prefixRenderedEpoch"
-  >,
-  promptEpoch: number | undefined,
-): string {
-  if (
-    promptEpoch !== undefined &&
-    voice.prefixRenderedLine !== null &&
-    voice.prefixRenderedLine !== undefined &&
-    voice.prefixRenderedEpoch === promptEpoch
-  ) {
-    return voice.prefixRenderedLine;
-  }
-  return formatVoiceLine(voice);
 }
 
 export function renderEventContentWithVoices(
   baseContent: string,
-  voices: readonly Pick<
-    StoredVoice,
-    | "duration"
-    | "sourceRole"
-    | "transcriptStatus"
-    | "transcriptText"
-    | "transcriptError"
-    | "prefixRenderedLine"
-    | "prefixRenderedEpoch"
-  >[],
+  voices: readonly (VoiceFormatFields &
+    Pick<StoredVoice, "prefixRenderedLine" | "prefixRenderedEpoch">)[],
   promptEpoch?: number,
 ): string {
-  if (voices.length === 0) {
-    return baseContent;
-  }
-
+  if (voices.length === 0) return baseContent;
   const voiceLines = voices.map((voice) =>
-    formatVoiceLineForPrompt(voice, promptEpoch),
+    promptEpoch !== undefined &&
+    voice.prefixRenderedLine != null &&
+    voice.prefixRenderedEpoch === promptEpoch
+      ? voice.prefixRenderedLine
+      : formatVoiceLine(voice),
   );
-  if (!baseContent) {
-    return voiceLines.join("\n");
-  }
-
+  if (!baseContent) return voiceLines.join("\n");
   if (baseContent.endsWith(":")) {
     const first = `${baseContent} ${voiceLines[0]!}`;
     return voiceLines.length > 1
       ? `${first}\n${voiceLines.slice(1).join("\n")}`
       : first;
   }
-
   return `${baseContent}\n${voiceLines.join("\n")}`;
 }
 
@@ -2832,17 +2005,10 @@ function partitionCompactions(compactions: readonly StoredCompaction[]): {
 } {
   let archive: StoredCompaction | null = null;
   const episodes: StoredCompaction[] = [];
-
-  for (const compaction of compactions) {
-    if (compaction.tier === 2) {
-      if (archive === null) {
-        archive = compaction;
-      }
-    } else {
-      episodes.push(compaction);
-    }
+  for (const c of compactions) {
+    if (c.tier === 2) archive ??= c;
+    else episodes.push(c);
   }
-
   return { archive, episodes };
 }
 
@@ -2850,21 +2016,15 @@ function formatMemoryBlock(
   archive: StoredCompaction | null,
   episodes: readonly StoredCompaction[],
 ): string {
-  if (!archive && episodes.length === 0) {
-    return "";
-  }
-
+  if (!archive && episodes.length === 0) return "";
   const sections: string[] = [];
-  if (archive) {
-    sections.push(`[Earlier background]\n${archive.content}`);
-  }
+  if (archive) sections.push(`[Earlier background]\n${archive.content}`);
   if (episodes.length > 0) {
-    const formattedEpisodes = episodes
-      .map((episode, index) => `(Episode ${index + 1})\n${episode.content}`)
+    const formatted = episodes
+      .map((ep, i) => `(Episode ${i + 1})\n${ep.content}`)
       .join("\n\n");
-    sections.push(`[Recent episodes (oldest to newest)]\n${formattedEpisodes}`);
+    sections.push(`[Recent episodes (oldest to newest)]\n${formatted}`);
   }
-
   return [
     "[Conversation memory — earlier messages compacted for context]",
     sections.join("\n\n"),
@@ -2872,30 +2032,25 @@ function formatMemoryBlock(
   ].join("\n");
 }
 
+function makeEmptyCompaction(
+  id: number,
+  tier: CompactionTier,
+): StoredCompaction {
+  return { id, tier, seqFrom: 0, seqTo: 0, content: "", createdEpoch: 0 };
+}
+
 function computeMaxMemoryFormattingOverhead(
   maxRecentSummaries: number,
 ): number {
-  const emptyArchive: StoredCompaction = {
-    id: 0,
-    tier: 2,
-    seqFrom: 0,
-    seqTo: 0,
-    content: "",
-    createdEpoch: 0,
-  };
-  const emptyEpisodes: StoredCompaction[] = Array.from(
-    { length: maxRecentSummaries },
-    (_, index) => ({
-      id: index + 1,
-      tier: 1,
-      seqFrom: 0,
-      seqTo: 0,
-      content: "",
-      createdEpoch: 0,
-    }),
-  );
   // +2 accounts for the "\n\n" separator before the first retained raw user message.
-  return formatMemoryBlock(emptyArchive, emptyEpisodes).length + 2;
+  return (
+    formatMemoryBlock(
+      makeEmptyCompaction(0, 2),
+      Array.from({ length: maxRecentSummaries }, (_, i) =>
+        makeEmptyCompaction(i + 1, 1),
+      ),
+    ).length + 2
+  );
 }
 
 function buildSnapshotMessages(
@@ -2913,9 +2068,7 @@ function buildSnapshotMessages(
     promptEpoch,
   );
   const memoryBlock = formatMemoryBlock(archive, episodes);
-  if (!memoryBlock) {
-    return messages;
-  }
+  if (!memoryBlock) return messages;
 
   const first = messages[0];
   if (first?.role === "user") {
@@ -2931,7 +2084,6 @@ function buildSnapshotMessages(
   } else {
     messages.unshift({ role: "user", content: memoryBlock });
   }
-
   return messages;
 }
 
@@ -2941,7 +2093,7 @@ function getRenderedRowContent(
   promptEpoch?: number,
 ): string {
   const voices = voicesByEventSeq.get(row.seq);
-  return voices && voices.length > 0
+  return voices?.length
     ? renderEventContentWithVoices(row.content, voices, promptEpoch)
     : row.content;
 }
@@ -2984,16 +2136,10 @@ function findCompactionCutIndex(
     }
   }
 
-  if (minCutIndex === 0) {
-    minCutIndex = 1;
-  }
-
+  if (minCutIndex === 0) minCutIndex = 1;
   for (let j = minCutIndex; j <= lastIndex; j += 1) {
-    if (rows[j]!.role === "user") {
-      return j;
-    }
+    if (rows[j]!.role === "user") return j;
   }
-
   return minCutIndex;
 }
 
@@ -3002,9 +2148,7 @@ function appendTextToParts(
   text: string,
   separator = "\n",
 ): void {
-  if (text.length === 0) {
-    return;
-  }
+  if (text.length === 0) return;
   const previousPart = parts.at(-1);
   if (previousPart?.type === "text") {
     previousPart.text = `${previousPart.text}${separator}${text}`;
@@ -3023,13 +2167,13 @@ function appendRowGroupToParts(
 ): void {
   for (const row of rows) {
     const rendered = getRenderedRowContent(row, voicesByEventSeq, promptEpoch);
-    const text = sanitize ? sanitizeSectionContent(rendered) : rendered;
-    appendTextToParts(parts, text, "\n");
-    const attachments = attachmentsByEventSeq.get(row.seq);
-    if (attachments) {
-      for (const attachment of attachments) {
-        parts.push({ type: "image", attachment });
-      }
+    appendTextToParts(
+      parts,
+      sanitize ? sanitizeSectionContent(rendered) : rendered,
+      "\n",
+    );
+    for (const attachment of attachmentsByEventSeq.get(row.seq) ?? []) {
+      parts.push({ type: "image", attachment });
     }
   }
 }
@@ -3043,16 +2187,24 @@ function coalescePromptMessages(
   const groups: EventRow[][] = [];
   for (const row of rows) {
     const lastGroup = groups.at(-1);
-    if (
-      row.role === "user" &&
-      lastGroup !== undefined &&
-      lastGroup[0]!.role === "user"
-    ) {
+    if (row.role === "user" && lastGroup?.[0]!.role === "user") {
       lastGroup.push(row);
     } else {
       groups.push([row]);
     }
   }
+
+  const renderRows = (list: readonly EventRow[], sanitize: boolean): string =>
+    list
+      .map((row) => {
+        const rendered = getRenderedRowContent(
+          row,
+          voicesByEventSeq,
+          promptEpoch,
+        );
+        return sanitize ? sanitizeSectionContent(rendered) : rendered;
+      })
+      .join("\n");
 
   return groups.map((group) => {
     const role = group[0]!.role;
@@ -3062,11 +2214,9 @@ function coalescePromptMessages(
     const lastRow = group.at(-1);
 
     if (role === "user" && lastRow?.is_trigger === 1) {
-      let backgroundRows: EventRow[];
-      let triggerRows: EventRow[];
+      const backgroundRows: EventRow[] = [];
+      const triggerRows: EventRow[] = [];
       if (lastRow.trigger_group !== null) {
-        backgroundRows = [];
-        triggerRows = [];
         for (const row of group) {
           if (
             row.is_trigger === 1 &&
@@ -3078,24 +2228,16 @@ function coalescePromptMessages(
           }
         }
       } else {
-        backgroundRows = group.slice(0, -1);
-        triggerRows = [lastRow];
+        backgroundRows.push(...group.slice(0, -1));
+        triggerRows.push(lastRow);
       }
-      const triggerLines = triggerRows
-        .map((row) =>
-          sanitizeSectionContent(
-            getRenderedRowContent(row, voicesByEventSeq, promptEpoch),
-          ),
-        )
-        .join("\n");
+
+      const triggerLines = renderRows(triggerRows, true);
       const content =
         backgroundRows.length > 0
-          ? `[Background group chat]\n${backgroundRows.map((row) => sanitizeSectionContent(getRenderedRowContent(row, voicesByEventSeq, promptEpoch))).join("\n")}\n\n[Triggering message]\n${triggerLines}`
+          ? `[Background group chat]\n${renderRows(backgroundRows, true)}\n\n[Triggering message]\n${triggerLines}`
           : `[Triggering message]\n${triggerLines}`;
-
-      if (!hasAnyAttachments) {
-        return { role, content };
-      }
+      if (!hasAnyAttachments) return { role, content };
 
       const parts: PromptMessagePart[] = [];
       if (backgroundRows.length > 0) {
@@ -3108,10 +2250,8 @@ function coalescePromptMessages(
           true,
           promptEpoch,
         );
-        appendTextToParts(parts, "[Triggering message]", "\n\n");
-      } else {
-        parts.push({ type: "text", text: "[Triggering message]" });
       }
+      appendTextToParts(parts, "[Triggering message]", "\n\n");
       appendRowGroupToParts(
         parts,
         triggerRows,
@@ -3124,19 +2264,8 @@ function coalescePromptMessages(
     }
 
     const shouldSanitize = role === "user";
-    const content = group
-      .map((row) => {
-        const rendered = getRenderedRowContent(
-          row,
-          voicesByEventSeq,
-          promptEpoch,
-        );
-        return shouldSanitize ? sanitizeSectionContent(rendered) : rendered;
-      })
-      .join("\n");
-    if (!hasAnyAttachments) {
-      return { role, content };
-    }
+    const content = renderRows(group, shouldSanitize);
+    if (!hasAnyAttachments) return { role, content };
 
     const parts: PromptMessagePart[] = [];
     appendRowGroupToParts(

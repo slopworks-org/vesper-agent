@@ -13,9 +13,12 @@ const publicLookup: DnsLookupFn = async () => [
   { address: "93.184.216.34", family: 4 },
 ];
 
+const redirect = (location: string, status = 302) =>
+  new Response(null, { status, headers: { location } });
+
 describe("isBlockedIpAddress", () => {
   test("blocks private, loopback, link-local, CGNAT, multicast, and reserved IPv4", () => {
-    const blocked = [
+    for (const ip of [
       "0.0.0.0",
       "0.1.2.3",
       "10.0.0.1",
@@ -38,14 +41,13 @@ describe("isBlockedIpAddress", () => {
       "239.255.255.255",
       "240.0.0.1",
       "255.255.255.255",
-    ];
-    for (const ip of blocked) {
+    ]) {
       expect(isBlockedIpAddress(ip)).toBe(true);
     }
   });
 
   test("allows public IPv4 addresses", () => {
-    const allowed = [
+    for (const ip of [
       "1.1.1.1",
       "8.8.8.8",
       "93.184.216.34",
@@ -55,14 +57,13 @@ describe("isBlockedIpAddress", () => {
       "172.32.0.1",
       "192.167.1.1",
       "198.20.0.1",
-    ];
-    for (const ip of allowed) {
+    ]) {
       expect(isBlockedIpAddress(ip)).toBe(false);
     }
   });
 
   test("blocks loopback, ULA, link-local, multicast, and IPv4-mapped private IPv6", () => {
-    const blocked = [
+    for (const ip of [
       "::",
       "::1",
       "[::1]",
@@ -81,25 +82,23 @@ describe("isBlockedIpAddress", () => {
       "::ffff:10.0.0.5",
       "::ffff:169.254.169.254",
       "::ffff:192.168.1.10",
-    ];
-    for (const ip of blocked) {
+    ]) {
       expect(isBlockedIpAddress(ip)).toBe(true);
     }
   });
 
   test("allows public IPv6 and IPv4-mapped public IPv6", () => {
-    const allowed = [
+    for (const ip of [
       "2606:2800:220:1:248:1893:25c8:1946",
       "2001:4860:4860::8888",
       "::ffff:93.184.216.34",
-    ];
-    for (const ip of allowed) {
+    ]) {
       expect(isBlockedIpAddress(ip)).toBe(false);
     }
   });
 
   test("fails closed on empty or unparseable IP strings", () => {
-    const invalid = [
+    for (const value of [
       "",
       "   ",
       "not-an-ip",
@@ -107,8 +106,7 @@ describe("isBlockedIpAddress", () => {
       "127.0.0.1.5",
       "2001:db8:::1",
       "gggg::1",
-    ];
-    for (const value of invalid) {
+    ]) {
       expect(isBlockedIpAddress(value)).toBe(true);
     }
   });
@@ -119,11 +117,15 @@ describe("normalizeDomain and matchesDomainList", () => {
     expect(normalizeDomain("Example.COM.")).toBe("example.com");
     expect(normalizeDomain("*.docs.example.com")).toBe("docs.example.com");
     expect(normalizeDomain(".example.org")).toBe("example.org");
-    expect(normalizeDomain("")).toBeNull();
-    expect(normalizeDomain("   ")).toBeNull();
-    expect(normalizeDomain("-bad.com")).toBeNull();
-    expect(normalizeDomain("bad..com")).toBeNull();
-    expect(normalizeDomain("https://example.com")).toBeNull();
+    for (const bad of [
+      "",
+      "   ",
+      "-bad.com",
+      "bad..com",
+      "https://example.com",
+    ]) {
+      expect(normalizeDomain(bad)).toBeNull();
+    }
   });
 
   test("matches exact domain and subdomains without partial suffix confusion", () => {
@@ -139,38 +141,30 @@ describe("normalizeDomain and matchesDomainList", () => {
 
 describe("validateHttpUrl", () => {
   test("rejects non-HTTP protocols and embedded credentials", async () => {
-    await expect(
-      validateHttpUrl("file:///etc/passwd", { lookupFn: publicLookup }),
-    ).rejects.toThrow("Unsupported URL protocol");
-    await expect(
-      validateHttpUrl("ftp://example.com/file", { lookupFn: publicLookup }),
-    ).rejects.toThrow("Unsupported URL protocol");
-    await expect(
-      validateHttpUrl("https://user:pass@example.com/", {
-        lookupFn: publicLookup,
-      }),
-    ).rejects.toThrow("embedded credentials");
-    await expect(
-      validateHttpUrl("https://token@example.com/", { lookupFn: publicLookup }),
-    ).rejects.toThrow("embedded credentials");
+    for (const [url, err] of [
+      ["file:///etc/passwd", "Unsupported URL protocol"],
+      ["ftp://example.com/file", "Unsupported URL protocol"],
+      ["https://user:pass@example.com/", "embedded credentials"],
+      ["https://token@example.com/", "embedded credentials"],
+    ] as const) {
+      await expect(
+        validateHttpUrl(url, { lookupFn: publicLookup }),
+      ).rejects.toThrow(err);
+    }
   });
 
   test("rejects localhost, internal hostnames, and DNS resolving to private IPs", async () => {
-    await expect(
-      validateHttpUrl("http://localhost:8080/admin"),
-    ).rejects.toThrow("local or internal host");
-    await expect(
-      validateHttpUrl("http://app.localhost/secret"),
-    ).rejects.toThrow("local or internal host");
-    await expect(validateHttpUrl("http://printer.local/")).rejects.toThrow(
-      "local or internal host",
-    );
-    await expect(
-      validateHttpUrl("http://metadata.google.internal/"),
-    ).rejects.toThrow("local or internal host");
-    await expect(validateHttpUrl("http://router.home.arpa/")).rejects.toThrow(
-      "local or internal host",
-    );
+    for (const url of [
+      "http://localhost:8080/admin",
+      "http://app.localhost/secret",
+      "http://printer.local/",
+      "http://metadata.google.internal/",
+      "http://router.home.arpa/",
+    ]) {
+      await expect(validateHttpUrl(url)).rejects.toThrow(
+        "local or internal host",
+      );
+    }
     await expect(
       validateHttpUrl("http://169.254.169.254/latest/meta-data/"),
     ).rejects.toThrow("private or reserved IP");
@@ -202,7 +196,6 @@ describe("validateHttpUrl", () => {
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("not in the allowed domains");
-
     await expect(
       validateHttpUrl("https://secret.example.com/data", {
         domainPolicy: policy,
@@ -236,63 +229,48 @@ describe("safeFetch", () => {
     const fetchFn: FetchLike = async (input) => {
       const target = String(input);
       calls.push(target);
-      if (target === "https://example.com/start") {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "/final" },
-        });
-      }
-      return new Response("hello world", {
-        status: 200,
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      return target === "https://example.com/start"
+        ? redirect("/final")
+        : new Response("hello world", {
+            status: 200,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
     };
 
     const result = await safeFetch("https://example.com/start", {
       fetchFn,
       lookupFn: publicLookup,
     });
-
     expect(calls).toEqual([
       "https://example.com/start",
       "https://example.com/final",
     ]);
-    expect(result.url).toBe("https://example.com/final");
-    expect(result.status).toBe(200);
-    expect(result.body).toBe("hello world");
-    expect(result.truncated).toBe(false);
+    expect(result).toMatchObject({
+      url: "https://example.com/final",
+      status: 200,
+      body: "hello world",
+      truncated: false,
+    });
   });
 
   test("blocks redirect to private IP or disallowed domain", async () => {
     await expect(
       safeFetch("https://example.com/redirect", {
-        fetchFn: async () =>
-          new Response(null, {
-            status: 302,
-            headers: { location: "http://127.0.0.1:9000/internal" },
-          }),
+        fetchFn: async () => redirect("http://127.0.0.1:9000/internal"),
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("private or reserved IP");
   });
 
   test("strips default and custom sensitive headers on cross-origin redirect and downgrade, while preserving on same-origin redirect", async () => {
-    const captured: Array<{ url: string; headers: Headers }> = [];
+    const captured: Headers[] = [];
     const fetchFn: FetchLike = async (input, init) => {
       const target = String(input);
-      captured.push({ url: target, headers: new Headers(init?.headers) });
-      if (target === "https://a.example.com/start") {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "https://a.example.com/same-origin" },
-        });
-      }
-      if (target === "https://a.example.com/same-origin") {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "https://b.example.com/cross-origin" },
-        });
-      }
+      captured.push(new Headers(init?.headers));
+      if (target === "https://a.example.com/start")
+        return redirect("https://a.example.com/same-origin");
+      if (target === "https://a.example.com/same-origin")
+        return redirect("https://b.example.com/cross-origin");
       return new Response("done", { status: 200 });
     };
 
@@ -311,31 +289,28 @@ describe("safeFetch", () => {
 
     expect(result.body).toBe("done");
     expect(captured).toHaveLength(3);
+    expect(captured[1]?.get("authorization")).toBe("Bearer top-secret");
+    expect(captured[1]?.get("x-api-key")).toBe("custom-secret");
+    expect(captured[1]?.get("x-safe-header")).toBe("keep-me");
 
-    // Same-origin hop keeps all headers
-    expect(captured[1]?.headers.get("authorization")).toBe("Bearer top-secret");
-    expect(captured[1]?.headers.get("x-api-key")).toBe("custom-secret");
-    expect(captured[1]?.headers.get("x-safe-header")).toBe("keep-me");
-
-    // Cross-origin hop strips default & custom sensitive headers but keeps non-sensitive ones
-    expect(captured[2]?.headers.get("authorization")).toBeNull();
-    expect(captured[2]?.headers.get("proxy-authorization")).toBeNull();
-    expect(captured[2]?.headers.get("cookie")).toBeNull();
-    expect(captured[2]?.headers.get("x-api-key")).toBeNull();
-    expect(captured[2]?.headers.get("x-safe-header")).toBe("keep-me");
+    for (const h of [
+      "authorization",
+      "proxy-authorization",
+      "cookie",
+      "x-api-key",
+    ]) {
+      expect(captured[2]?.get(h)).toBeNull();
+    }
+    expect(captured[2]?.get("x-safe-header")).toBe("keep-me");
   });
 
   test("strips sensitive headers on HTTPS-to-HTTP downgrade redirect", async () => {
     const captured: Headers[] = [];
     const fetchFn: FetchLike = async (input, init) => {
       captured.push(new Headers(init?.headers));
-      if (String(input).startsWith("https://")) {
-        return new Response(null, {
-          status: 302,
-          headers: { location: "http://example.com/downgraded" },
-        });
-      }
-      return new Response("ok", { status: 200 });
+      return String(input).startsWith("https://")
+        ? redirect("http://example.com/downgraded")
+        : new Response("ok", { status: 200 });
     };
 
     await safeFetch("https://example.com/start", {
@@ -360,11 +335,7 @@ describe("safeFetch", () => {
     await expect(
       safeFetch("https://a.example.com/start", {
         allowCrossOriginRedirects: false,
-        fetchFn: async () =>
-          new Response(null, {
-            status: 307,
-            headers: { location: "https://b.example.com/other" },
-          }),
+        fetchFn: async () => redirect("https://b.example.com/other", 307),
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("Cross-origin redirect");
@@ -372,11 +343,7 @@ describe("safeFetch", () => {
     await expect(
       safeFetch("https://a.example.com/start", {
         allowCrossOriginRedirects: false,
-        fetchFn: async () =>
-          new Response(null, {
-            status: 302,
-            headers: { location: "http://a.example.com/plain" },
-          }),
+        fetchFn: async () => redirect("http://a.example.com/plain"),
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("Redirect protocol downgrade");
@@ -384,18 +351,10 @@ describe("safeFetch", () => {
 
   test("stops after exceeding maxRedirects", async () => {
     let hop = 0;
-    const fetchFn: FetchLike = async () => {
-      hop++;
-      return new Response(null, {
-        status: 302,
-        headers: { location: `https://example.com/hop/${hop}` },
-      });
-    };
-
     await expect(
       safeFetch("https://example.com/hop/0", {
         maxRedirects: 2,
-        fetchFn,
+        fetchFn: async () => redirect(`https://example.com/hop/${++hop}`),
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("Too many redirects");
@@ -409,21 +368,19 @@ describe("safeFetch", () => {
         controller.close();
       },
     });
-    const fetchFn: FetchLike = async () => {
-      return new Response(stream, {
-        status: 200,
-        headers: { "content-type": "text/plain" },
-      });
-    };
-
     const result = await safeFetch("https://example.com/large", {
       maxBytes: 8,
-      fetchFn,
+      fetchFn: async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/plain" },
+        }),
       lookupFn: publicLookup,
     });
-
-    expect(result.body).toBe("abcdefgh");
-    expect(result.byteLength).toBe(8);
-    expect(result.truncated).toBe(true);
+    expect(result).toMatchObject({
+      body: "abcdefgh",
+      byteLength: 8,
+      truncated: true,
+    });
   });
 });

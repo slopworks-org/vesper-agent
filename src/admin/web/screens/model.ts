@@ -12,6 +12,7 @@ import {
   createSection,
   createToggleRow,
   el,
+  firstError,
   openSheet,
   type ValueTone,
 } from "../components.ts";
@@ -407,6 +408,112 @@ function formatProviderSubtitle(
   return `${provider} · ${allowFallbacks ? "Fallbacks allowed" : "Strict pin"}`;
 }
 
+function createProviderNavRow(
+  ctx: ScreenContext,
+  target: "primary" | "compaction",
+  modelId: string,
+): HTMLButtonElement {
+  const provider =
+    target === "compaction"
+      ? ctx.data.draft.compactionProvider
+      : ctx.data.draft.modelProvider;
+  const allowFallbacks =
+    target === "compaction"
+      ? ctx.data.draft.compactionProviderAllowFallbacks
+      : ctx.data.draft.modelProviderAllowFallbacks;
+  const endpoints = ctx.data.modelEndpointsByModel.get(modelId)?.endpoints;
+  const row = createNavRow({
+    label: "Provider",
+    subtitle: formatProviderSubtitle(provider, allowFallbacks),
+    value: formatProviderSummaryValue(provider, endpoints),
+    valueTone: provider ? "accent" : "default",
+    onClick: () => ctx.navigate({ name: "provider", target }),
+  });
+  row.classList.add("tg-model-provider-row");
+  return row;
+}
+
+function handleModelFieldChange(
+  ctx: ScreenContext,
+  catalogById: ReadonlyMap<string, AdminModelInfo>,
+  target: "primary" | "compaction",
+  val: string,
+  save: "immediate" | "debounced" | "deferred",
+): void {
+  const isCompaction = target === "compaction";
+  const modelKey = isCompaction ? "compactionModel" : "model";
+  const providerKey = isCompaction ? "compactionProvider" : "modelProvider";
+  const effortKey = isCompaction
+    ? "compactionReasoningEffort"
+    : "modelReasoningEffort";
+  const tierKey = isCompaction ? "compactionServiceTier" : "modelServiceTier";
+  const trimmed = val.trim();
+  const prev = (ctx.data.draft[modelKey] ?? "").trim();
+  const switchedModel =
+    trimmed !== prev && (save === "immediate" || catalogById.has(trimmed));
+
+  if (switchedModel) {
+    const nextModel = catalogById.get(trimmed);
+    const nextEndpoints = ctx.data.modelEndpointsByModel.get(trimmed);
+    const patch: Partial<RuntimeSettings> = { [modelKey]: val };
+    const clearedLabels: string[] = [];
+
+    if (ctx.data.draft[providerKey] !== null) {
+      patch[providerKey] = null;
+      clearedLabels.push("provider pin");
+    }
+    if (
+      ctx.data.draft[effortKey] !== null &&
+      !isReasoningEffortCompatible(nextModel, ctx.data.draft[effortKey])
+    ) {
+      patch[effortKey] =
+        isCompaction &&
+        resolveModelReasoningCapabilities(nextModel).allowedEfforts.includes(
+          "none",
+        )
+          ? "none"
+          : null;
+      clearedLabels.push("reasoning effort");
+    }
+    if (
+      ctx.data.draft[tierKey] !== "auto" &&
+      !isServiceTierCompatible(nextEndpoints, ctx.data.draft[tierKey])
+    ) {
+      patch[tierKey] = "auto";
+      clearedLabels.push("service tier");
+    }
+    if (
+      !isCompaction &&
+      ctx.data.draft.compactionModel === null &&
+      ctx.data.draft.compactionReasoningEffort !== null &&
+      !isReasoningEffortCompatible(
+        nextModel,
+        ctx.data.draft.compactionReasoningEffort,
+      )
+    ) {
+      patch.compactionReasoningEffort = null;
+    }
+
+    if (Object.keys(patch).length > 1) {
+      ctx.updateDraftBatch(patch, { rerender: save === "immediate", save });
+    } else {
+      ctx.updateDraft(modelKey, val, { rerender: save === "immediate", save });
+    }
+    if (save === "immediate" && clearedLabels.length > 0) {
+      const summary = clearedLabels.join(" & ");
+      ctx.showToast(
+        `${summary.charAt(0).toUpperCase()}${summary.slice(1)} reset for new ${isCompaction ? "compaction " : ""}model`,
+      );
+    }
+  } else {
+    ctx.updateDraft(modelKey, val, { save });
+  }
+
+  if (switchedModel && trimmed) {
+    void ctx.loadModelEndpoints(trimmed);
+  }
+}
+
 export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   screenAbortController?.abort();
   screenAbortController = new AbortController();
@@ -417,28 +524,22 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const { draft, modelCatalog, modelCatalogStatus, modelEndpointsByModel } =
     ctx.data;
 
-  const catalogById = new Map<string, AdminModelInfo>();
-  for (const item of modelCatalog) {
-    catalogById.set(item.id, item);
-  }
+  const catalogById = new Map(modelCatalog.map((item) => [item.id, item]));
 
   container.appendChild(el("div", "tg-subscreen-heading", "AI & Model"));
 
   // Primary Model Section
+  const primaryErrorKeys = [
+    "model",
+    "modelProvider",
+    "modelReasoningEffort",
+    "modelServiceTier",
+  ] as const;
   const primarySection = createSection({
     header: "Primary Model",
     rows: [],
-    errorKeys: [
-      "model",
-      "modelProvider",
-      "modelReasoningEffort",
-      "modelServiceTier",
-    ],
-    errorFooter:
-      ctx.errors.model ??
-      ctx.errors.modelProvider ??
-      ctx.errors.modelReasoningEffort ??
-      ctx.errors.modelServiceTier,
+    errorKeys: primaryErrorKeys,
+    errorFooter: firstError(ctx.errors, primaryErrorKeys),
   });
   const primaryCard = primarySection.querySelector(
     ".tg-section",
@@ -457,71 +558,7 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
     initialError: ctx.errors.model,
     signal,
     onValueChange: (val, save) => {
-      const trimmed = val.trim();
-      const switchedModel =
-        trimmed !== ctx.data.draft.model.trim() &&
-        (save === "immediate" || catalogById.has(trimmed));
-      if (switchedModel) {
-        const nextModel = catalogById.get(trimmed);
-        const nextEndpoints = modelEndpointsByModel.get(trimmed);
-        const patch: Partial<RuntimeSettings> = { model: val };
-        const clearedLabels: string[] = [];
-
-        if (ctx.data.draft.modelProvider !== null) {
-          patch.modelProvider = null;
-          clearedLabels.push("provider pin");
-        }
-        if (
-          ctx.data.draft.modelReasoningEffort !== null &&
-          !isReasoningEffortCompatible(
-            nextModel,
-            ctx.data.draft.modelReasoningEffort,
-          )
-        ) {
-          patch.modelReasoningEffort = null;
-          clearedLabels.push("reasoning effort");
-        }
-        if (
-          ctx.data.draft.modelServiceTier !== "auto" &&
-          !isServiceTierCompatible(
-            nextEndpoints,
-            ctx.data.draft.modelServiceTier,
-          )
-        ) {
-          patch.modelServiceTier = "auto";
-          clearedLabels.push("service tier");
-        }
-        if (
-          ctx.data.draft.compactionModel === null &&
-          ctx.data.draft.compactionReasoningEffort !== null &&
-          !isReasoningEffortCompatible(
-            nextModel,
-            ctx.data.draft.compactionReasoningEffort,
-          )
-        ) {
-          patch.compactionReasoningEffort = null;
-        }
-
-        if (Object.keys(patch).length > 1) {
-          ctx.updateDraftBatch(patch, { rerender: save === "immediate", save });
-        } else {
-          ctx.updateDraft("model", val, {
-            rerender: save === "immediate",
-            save,
-          });
-        }
-        if (save === "immediate" && clearedLabels.length > 0) {
-          const summary = clearedLabels.join(" & ");
-          ctx.showToast(
-            `${summary.charAt(0).toUpperCase()}${summary.slice(1)} reset for new model`,
-          );
-        }
-      } else {
-        ctx.updateDraft("model", val, { save });
-      }
-      if (switchedModel && trimmed) {
-        void ctx.loadModelEndpoints(trimmed);
-      }
+      handleModelFieldChange(ctx, catalogById, "primary", val, save);
       if (
         ctx.data.draft.compactionModel === null &&
         compactionToggleSubtitleEl
@@ -539,19 +576,7 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   const primaryModelId = draft.model.trim();
   const primaryModelInfo = catalogById.get(primaryModelId);
   const primaryEndpointsEntry = modelEndpointsByModel.get(primaryModelId);
-  const primaryEndpoints = primaryEndpointsEntry?.endpoints;
-  const primaryProviderRow = createNavRow({
-    label: "Provider",
-    subtitle: formatProviderSubtitle(
-      draft.modelProvider,
-      draft.modelProviderAllowFallbacks,
-    ),
-    value: formatProviderSummaryValue(draft.modelProvider, primaryEndpoints),
-    valueTone: draft.modelProvider ? "accent" : "default",
-    onClick: () => ctx.navigate({ name: "provider", target: "primary" }),
-  });
-  primaryProviderRow.classList.add("tg-model-provider-row");
-  primaryCard.appendChild(primaryProviderRow);
+  primaryCard.appendChild(createProviderNavRow(ctx, "primary", primaryModelId));
 
   primaryCard.appendChild(
     createReasoningEffortRow({
@@ -637,21 +662,17 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
   compactionToggleSubtitleEl =
     compactionToggleRow.querySelector(".tg-row-subtitle");
 
-  const compactionRows: HTMLElement[] = [compactionToggleRow];
+  const compactionErrorKeys = [
+    "compactionModel",
+    "compactionProvider",
+    "compactionReasoningEffort",
+    "compactionServiceTier",
+  ] as const;
   const compactionSection = createSection({
     header: "Compaction Model",
-    rows: compactionRows,
-    errorKeys: [
-      "compactionModel",
-      "compactionProvider",
-      "compactionReasoningEffort",
-      "compactionServiceTier",
-    ],
-    errorFooter:
-      ctx.errors.compactionModel ??
-      ctx.errors.compactionProvider ??
-      ctx.errors.compactionReasoningEffort ??
-      ctx.errors.compactionServiceTier,
+    rows: [compactionToggleRow],
+    errorKeys: compactionErrorKeys,
+    errorFooter: firstError(ctx.errors, compactionErrorKeys),
     footer:
       "Used to summarize older group messages into Tier 1 episodes and Tier 2 archives.",
   });
@@ -671,93 +692,18 @@ export function renderModelScreen(ctx: ScreenContext): HTMLElement {
       initialError: ctx.errors.compactionModel,
       signal,
       onValueChange: (val, save) => {
-        const trimmed = val.trim();
-        const prev = ctx.data.draft.compactionModel?.trim() ?? "";
-        const switchedModel =
-          trimmed !== prev &&
-          (save === "immediate" || catalogById.has(trimmed));
-        if (switchedModel) {
-          const nextModel = catalogById.get(trimmed);
-          const nextEndpoints = modelEndpointsByModel.get(trimmed);
-          const patch: Partial<RuntimeSettings> = { compactionModel: val };
-          const clearedLabels: string[] = [];
-
-          if (ctx.data.draft.compactionProvider !== null) {
-            patch.compactionProvider = null;
-            clearedLabels.push("provider pin");
-          }
-          if (
-            ctx.data.draft.compactionReasoningEffort !== null &&
-            !isReasoningEffortCompatible(
-              nextModel,
-              ctx.data.draft.compactionReasoningEffort,
-            )
-          ) {
-            const nextCaps = resolveModelReasoningCapabilities(nextModel);
-            patch.compactionReasoningEffort = nextCaps.allowedEfforts.includes(
-              "none",
-            )
-              ? "none"
-              : null;
-            clearedLabels.push("reasoning effort");
-          }
-          if (
-            ctx.data.draft.compactionServiceTier !== "auto" &&
-            !isServiceTierCompatible(
-              nextEndpoints,
-              ctx.data.draft.compactionServiceTier,
-            )
-          ) {
-            patch.compactionServiceTier = "auto";
-            clearedLabels.push("service tier");
-          }
-
-          if (Object.keys(patch).length > 1) {
-            ctx.updateDraftBatch(patch, {
-              rerender: save === "immediate",
-              save,
-            });
-          } else {
-            ctx.updateDraft("compactionModel", val, {
-              rerender: save === "immediate",
-              save,
-            });
-          }
-          if (save === "immediate" && clearedLabels.length > 0) {
-            const summary = clearedLabels.join(" & ");
-            ctx.showToast(
-              `${summary.charAt(0).toUpperCase()}${summary.slice(1)} reset for new compaction model`,
-            );
-          }
-        } else {
-          ctx.updateDraft("compactionModel", val, { save });
-        }
-        if (switchedModel && trimmed) {
-          void ctx.loadModelEndpoints(trimmed);
-        }
+        handleModelFieldChange(ctx, catalogById, "compaction", val, save);
       },
       onBlur: ctx.flushSave,
     });
     compactionCard.append(...compactionCombobox.elements);
-
-    const compactionModelId = (draft.compactionModel ?? "").trim();
-    const compactionEndpoints =
-      modelEndpointsByModel.get(compactionModelId)?.endpoints;
-    const compactionProviderRow = createNavRow({
-      label: "Provider",
-      subtitle: formatProviderSubtitle(
-        draft.compactionProvider,
-        draft.compactionProviderAllowFallbacks,
+    compactionCard.appendChild(
+      createProviderNavRow(
+        ctx,
+        "compaction",
+        (draft.compactionModel ?? "").trim(),
       ),
-      value: formatProviderSummaryValue(
-        draft.compactionProvider,
-        compactionEndpoints,
-      ),
-      valueTone: draft.compactionProvider ? "accent" : "default",
-      onClick: () => ctx.navigate({ name: "provider", target: "compaction" }),
-    });
-    compactionProviderRow.classList.add("tg-model-provider-row");
-    compactionCard.appendChild(compactionProviderRow);
+    );
   }
 
   const effectiveCompactionModelId = inheritsPrimary

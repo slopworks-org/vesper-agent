@@ -1,20 +1,13 @@
 import {
   createChipRow,
-  createInputRow,
+  createNumericSettingRow,
   createSection,
   createStepperRow,
   el,
+  firstError,
 } from "../components.ts";
 import { formatCompactNumber } from "../state.ts";
 import type { ScreenContext } from "./context-types.ts";
-
-function parseIntOrNaN(raw: string): number {
-  const cleaned = raw.replace(/[,\s]/g, "");
-  if (!/^\d+$/.test(cleaned)) {
-    return Number.NaN;
-  }
-  return Number(cleaned);
-}
 
 function makeLegend(
   color: string,
@@ -84,31 +77,22 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
   );
 
   // Context Limits
-  const contextError =
-    ctx.errors.maxContextChars ??
-    ctx.errors.retainContextPercent ??
-    ctx.errors.maxSummaryPercent ??
-    ctx.errors.maxRecentSummaries;
+  const contextErrorKeys = [
+    "maxContextChars",
+    "retainContextPercent",
+    "maxSummaryPercent",
+    "maxRecentSummaries",
+  ] as const;
 
   container.appendChild(
     createSection({
       header: "Context Limits",
       rows: [
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Max Context Budget",
-          fieldKey: "maxContextChars",
-          value: Number.isFinite(draft.maxContextChars)
-            ? String(draft.maxContextChars)
-            : "",
+          key: "maxContextChars",
           unit: "chars",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.maxContextChars),
-          onInput: (val) => {
-            const next = parseIntOrNaN(val);
-            ctx.updateDraft("maxContextChars", next);
-            updateBudgetLegend(next);
-          },
-          onBlur: ctx.flushSave,
+          onAfterChange: updateBudgetLegend,
         }),
         createChipRow({
           items: [
@@ -157,21 +141,15 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
           },
         }),
       ],
-      errorKeys: [
-        "maxContextChars",
-        "retainContextPercent",
-        "maxSummaryPercent",
-        "maxRecentSummaries",
-      ],
-      errorFooter: contextError,
+      errorKeys: contextErrorKeys,
+      errorFooter: firstError(ctx.errors, contextErrorKeys),
       footer:
         "Older turns compact into summaries when context exceeds the max budget.",
     }),
   );
 
   // Image accounting for compaction
-  const imageAccountingError =
-    ctx.errors.maxActiveImages ?? ctx.errors.imageContextCharWeight;
+  const imageErrorKeys = ["maxActiveImages", "imageContextCharWeight"] as const;
 
   container.appendChild(
     createSection({
@@ -186,23 +164,14 @@ export function renderContextScreen(ctx: ScreenContext): HTMLElement {
             ctx.updateDraft("maxActiveImages", value, { rerender: true });
           },
         }),
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Image Context Weight",
-          fieldKey: "imageContextCharWeight",
-          value: Number.isFinite(draft.imageContextCharWeight)
-            ? String(draft.imageContextCharWeight)
-            : "",
+          key: "imageContextCharWeight",
           unit: "chars",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.imageContextCharWeight),
-          onInput: (val) => {
-            ctx.updateDraft("imageContextCharWeight", parseIntOrNaN(val));
-          },
-          onBlur: ctx.flushSave,
         }),
       ],
-      errorKeys: ["maxActiveImages", "imageContextCharWeight"],
-      errorFooter: imageAccountingError,
+      errorKeys: imageErrorKeys,
+      errorFooter: firstError(ctx.errors, imageErrorKeys),
       footer:
         "Character weight counted per active image toward the context budget.",
     }),

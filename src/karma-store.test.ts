@@ -19,32 +19,70 @@ const DAY_MS = 86_400_000;
 const MINUTE_MS = 60_000;
 const BASE_NOW = 1_700_000_000_000;
 
-function createTestStore(initialNow = BASE_NOW): {
-  db: Database;
-  store: KarmaStore;
-  advance: (ms: number) => number;
-  setNow: (ms: number) => void;
-} {
-  let now = initialNow;
+function withStore(
+  fn: (ctx: {
+    db: Database;
+    store: KarmaStore;
+    advance: (ms: number) => number;
+  }) => void,
+): void {
+  let now = BASE_NOW;
   const db = new Database(":memory:");
-  const store = new KarmaStore(db, () => now);
-  return {
-    db,
-    store,
-    advance: (ms: number) => {
-      now += ms;
-      return now;
+  try {
+    fn({
+      db,
+      store: new KarmaStore(db, () => now),
+      advance: (ms) => {
+        now += ms;
+        return now;
+      },
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function recordOffense(
+  store: KarmaStore,
+  userId: number,
+  severity: KarmaSeverity,
+  overrides: {
+    category?: KarmaCategory;
+    confidence?: number;
+    senderName?: string;
+    threadKey?: string;
+    excerpt?: string;
+  } = {},
+  policy: KarmaPolicy = DEFAULT_KARMA_POLICY,
+) {
+  return store.recordOffense(
+    {
+      userId,
+      severity,
+      category: overrides.category ?? "insult",
+      confidence: overrides.confidence ?? 0.9,
+      senderName: overrides.senderName,
+      threadKey: overrides.threadKey,
+      excerpt: overrides.excerpt,
     },
-    setNow: (ms: number) => {
-      now = ms;
-    },
+    policy,
+  );
+}
+
+function readRawFlags(db: Database, userId: number) {
+  return db
+    .query(
+      "SELECT warning_sent, last_cooldown_reply_at FROM user_karma WHERE user_id = ?",
+    )
+    .get(userId) as {
+    warning_sent: number;
+    last_cooldown_reply_at: number | null;
   };
 }
 
 describe("KarmaStore", () => {
   test("returns default normal state for untracked users", () => {
-    const { db, store } = createTestStore();
-    try {
+    withStore(({ store }) => {
       const state: KarmaUserState | null = store.getUserState(
         101,
         DEFAULT_KARMA_POLICY,
@@ -81,30 +119,21 @@ describe("KarmaStore", () => {
       expect(detail.user.senderName).toBe("Alice");
       expect(detail.user.score).toBe(100);
       expect(detail.events).toEqual([]);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("applies severity penalties, 7-day repeat multipliers, and 200-codepoint excerpt truncation", () => {
-    const { db, store, advance } = createTestStore();
-    try {
-      const longEmojiExcerpt = `${"😡".repeat(205)} trailing`;
-      const r1 = store.recordOffense(
-        {
-          userId: 1,
-          senderName: "Bob",
-          threadKey: "-100:1",
-          severity: "mild",
-          category: "insult",
-          confidence: 0.9,
-          excerpt: longEmojiExcerpt,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r1.penalty).toBe(10);
-      expect(r1.multiplier).toBe(1.0);
-      expect(r1.cliffTriggered).toBe(false);
+    withStore(({ store, advance }) => {
+      const r1 = recordOffense(store, 1, "mild", {
+        senderName: "Bob",
+        threadKey: "-100:1",
+        excerpt: `${"😡".repeat(205)} trailing`,
+      });
+      expect(r1).toMatchObject({
+        penalty: 10,
+        multiplier: 1.0,
+        cliffTriggered: false,
+      });
       expect(r1.state.score).toBe(90);
       expect(r1.state.status).toBe("normal");
 
@@ -114,119 +143,63 @@ describe("KarmaStore", () => {
       expect(firstEvent?.excerpt).toBe("😡".repeat(200));
       expect(Array.from(firstEvent?.excerpt ?? "")).toHaveLength(200);
 
-      advance(1 * DAY_MS);
-      const r2 = store.recordOffense(
-        {
-          userId: 1,
-          severity: "moderate",
-          category: "harassment",
-          confidence: 0.85,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
       // Pause is 24h; offense happened at exact 24h boundary -> no recovery yet
-      expect(r2.multiplier).toBe(1.2);
-      expect(r2.penalty).toBe(21.6);
+      advance(1 * DAY_MS);
+      const r2 = recordOffense(store, 1, "moderate", {
+        category: "harassment",
+        confidence: 0.85,
+      });
+      expect(r2).toMatchObject({ multiplier: 1.2, penalty: 21.6 });
       expect(r2.state.score).toBe(68.4);
 
       advance(1 * HOUR_MS);
-      const r3 = store.recordOffense(
-        {
-          userId: 1,
-          severity: "mild",
-          category: "provocation",
-          confidence: 0.8,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r3.multiplier).toBe(1.4);
-      expect(r3.penalty).toBe(14);
+      const r3 = recordOffense(store, 1, "mild", {
+        category: "provocation",
+        confidence: 0.8,
+      });
+      expect(r3).toMatchObject({ multiplier: 1.4, penalty: 14 });
       expect(r3.state.score).toBe(54.4);
 
       advance(1 * HOUR_MS);
-      const r4 = store.recordOffense(
-        {
-          userId: 1,
-          severity: "mild",
-          category: "insult",
-          confidence: 0.92,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r4.multiplier).toBe(1.75);
-      expect(r4.penalty).toBe(17.5);
+      const r4 = recordOffense(store, 1, "mild", { confidence: 0.92 });
+      expect(r4).toMatchObject({ multiplier: 1.75, penalty: 17.5 });
       expect(r4.state.score).toBe(36.9);
 
       // Advance 8 days: prior offenses fall out of 7-day repeat window,
       // and recovery adds (8d - 1d pause) * 2/day = 14 pts -> 50.9
       advance(8 * DAY_MS);
-      const r5 = store.recordOffense(
-        {
-          userId: 1,
-          severity: "mild",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r5.multiplier).toBe(1.0);
-      expect(r5.penalty).toBe(10);
+      const r5 = recordOffense(store, 1, "mild");
+      expect(r5).toMatchObject({ multiplier: 1.0, penalty: 10 });
       expect(r5.state.score).toBe(40.9);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("validates positive safe integer userId", () => {
-    const { db, store } = createTestStore();
-    try {
-      expect(() =>
-        store.recordOffense(
-          {
-            userId: 0,
-            severity: "mild",
-            category: "insult",
-            confidence: 0.9,
-          },
-          DEFAULT_KARMA_POLICY,
-        ),
-      ).toThrow("Invalid userId");
+    withStore(({ store }) => {
+      expect(() => recordOffense(store, 0, "mild")).toThrow("Invalid userId");
       expect(() =>
         store.adjustUser({ userId: -5, delta: 10 }, DEFAULT_KARMA_POLICY),
       ).toThrow("Invalid userId");
       expect(() =>
         store.resetUser({ userId: 1.5 }, DEFAULT_KARMA_POLICY),
       ).toThrow("Invalid userId");
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("handles warning tone, warn-once flag, recovery reset, and cooldown rate limits", () => {
-    const { db, store, advance } = createTestStore();
-    try {
+    withStore(({ store, advance }) => {
       // Score: 100 - 35 (severe * 1.0) = 65 -> normal
-      store.recordOffense(
-        {
-          userId: 2,
-          senderName: "Charlie",
-          severity: "severe",
-          category: "harassment",
-          confidence: 0.95,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      recordOffense(store, 2, "severe", {
+        senderName: "Charlie",
+        category: "harassment",
+        confidence: 0.95,
+      });
       // Wait 1h (still in pause), 2nd offense: 35 * 1.2 = 42 -> score 23 (warning <= 35)
       advance(1 * HOUR_MS);
-      const warnOffense = store.recordOffense(
-        {
-          userId: 2,
-          severity: "severe",
-          category: "harassment",
-          confidence: 0.95,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      const warnOffense = recordOffense(store, 2, "severe", {
+        category: "harassment",
+        confidence: 0.95,
+      });
       expect(warnOffense.state.score).toBe(23);
       expect(warnOffense.state.status).toBe("warning");
 
@@ -270,13 +243,11 @@ describe("KarmaStore", () => {
         ...DEFAULT_KARMA_POLICY,
         penaltyModerate: 25,
       };
-      const cdOffense = store.recordOffense(
-        {
-          userId: 2,
-          severity: "moderate",
-          category: "provocation",
-          confidence: 0.9,
-        },
+      const cdOffense = recordOffense(
+        store,
+        2,
+        "moderate",
+        { category: "provocation" },
         policyLowPenalty,
       );
       expect(cdOffense.state.score).toBe(12);
@@ -320,52 +291,25 @@ describe("KarmaStore", () => {
         inCooldown: true,
       });
       expect(store.getUserState(999_999, DEFAULT_KARMA_POLICY)).toBeNull();
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("escalates strikes across cliffs, applies probation + recovery, decays strikes after 60 clean days, and enforces permanent block on strike 3", () => {
-    const { db, store, advance } = createTestStore();
-    try {
+    withStore(({ store, advance }) => {
       // Strike 1: 3 severe offenses -> 100 - 35 = 65, - 42 = 23, - 49 = 0
-      store.recordOffense(
-        {
-          userId: 3,
-          severity: "severe",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      recordOffense(store, 3, "severe");
       advance(1 * HOUR_MS);
-      store.recordOffense(
-        {
-          userId: 3,
-          severity: "severe",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      recordOffense(store, 3, "severe");
       advance(1 * HOUR_MS);
-      const strike1 = store.recordOffense(
-        {
-          userId: 3,
-          severity: "severe",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      const strike1 = recordOffense(store, 3, "severe");
       expect(strike1.cliffTriggered).toBe(true);
-      expect(strike1.state.score).toBe(0);
-      expect(strike1.state.status).toBe("blocked");
-      expect(strike1.state.strikeCount).toBe(1);
-      expect(strike1.state.permanentlyBlocked).toBe(false);
-      expect(strike1.state.blockedUntil).toBe(
-        BASE_NOW + 2 * HOUR_MS + 7 * DAY_MS,
-      );
+      expect(strike1.state).toMatchObject({
+        score: 0,
+        status: "blocked",
+        strikeCount: 1,
+        permanentlyBlocked: false,
+        blockedUntil: BASE_NOW + 2 * HOUR_MS + 7 * DAY_MS,
+      });
 
       // While blocked: reply denied and additional offense ignored
       const blockedAccess = store.evaluateReplyAccess(3, DEFAULT_KARMA_POLICY);
@@ -374,89 +318,66 @@ describe("KarmaStore", () => {
         expect(blockedAccess.reason).toBe("blocked");
       }
 
-      const ignoredOffense = store.recordOffense(
-        {
-          userId: 3,
-          severity: "severe",
-          category: "harassment",
-          confidence: 0.99,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(ignoredOffense.cliffTriggered).toBe(false);
-      expect(ignoredOffense.penalty).toBe(0);
+      const ignoredOffense = recordOffense(store, 3, "severe", {
+        category: "harassment",
+        confidence: 0.99,
+      });
+      expect(ignoredOffense).toMatchObject({
+        cliffTriggered: false,
+        penalty: 0,
+      });
 
       // Advance 7 days -> block expires to probationScore (40)
       advance(7 * DAY_MS);
-      const postBlock = store.getUserState(3, DEFAULT_KARMA_POLICY);
-      expect(postBlock?.status).toBe("normal");
-      expect(postBlock?.score).toBe(40);
-      expect(postBlock?.blockedUntil).toBeNull();
-      expect(postBlock?.strikeCount).toBe(1);
+      expect(store.getUserState(3, DEFAULT_KARMA_POLICY)).toMatchObject({
+        status: "normal",
+        score: 40,
+        blockedUntil: null,
+        strikeCount: 1,
+      });
 
       // Advance 5 days after block end -> recovers 10 pts -> score 50
       advance(5 * DAY_MS);
       expect(store.getUserState(3, DEFAULT_KARMA_POLICY)?.score).toBe(50);
 
-      // Day 59 after block end -> strikeCount still 1
+      // Day 59 after block end -> strikeCount still 1; Day 60 -> decays to 0
       advance(54 * DAY_MS);
       expect(store.getUserState(3, DEFAULT_KARMA_POLICY)?.strikeCount).toBe(1);
-
-      // Day 60 after block end -> strikeCount decays to 0
       advance(1 * DAY_MS);
-      const decayed = store.getUserState(3, DEFAULT_KARMA_POLICY);
-      expect(decayed?.strikeCount).toBe(0);
-      expect(decayed?.score).toBe(100);
+      expect(store.getUserState(3, DEFAULT_KARMA_POLICY)).toMatchObject({
+        strikeCount: 0,
+        score: 100,
+      });
 
-      // Now test Strike 1 -> Strike 2 -> Strike 3 without 60-day decay
-      store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
-      store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
-      const s1 = store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(s1.state.strikeCount).toBe(1);
+      // Strike 1 -> Strike 2 -> Strike 3 without 60-day decay
+      recordOffense(store, 4, "severe", { confidence: 0.95 });
+      recordOffense(store, 4, "severe", { confidence: 0.95 });
+      expect(
+        recordOffense(store, 4, "severe", { confidence: 0.95 }).state
+          .strikeCount,
+      ).toBe(1);
 
-      // Expire 7d block -> probation 40
-      advance(7 * DAY_MS);
-      // 2 severe offenses from 40 (no recent offenses in 7d except 7d ago - wait exact 7d ago IS in <= 7d window!)
-      // Advance 1 day so probation recovers to 42 and 7d window clears -> 42 - 35 = 7, then - 42 = 0
-      advance(1 * DAY_MS);
-      store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
-      const s2 = store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
+      // Expire 7d block + 1d so probation recovers to 42 and 7d window clears -> 42 - 35 = 7, then - 42 = 0
+      advance(8 * DAY_MS);
+      recordOffense(store, 4, "severe", { confidence: 0.95 });
+      const s2 = recordOffense(store, 4, "severe", { confidence: 0.95 });
       expect(s2.cliffTriggered).toBe(true);
-      expect(s2.state.strikeCount).toBe(2);
-      expect(s2.state.permanentlyBlocked).toBe(false);
-      expect(s2.state.blockedUntil).toBe(
-        (s2.state.lastStrikeAt ?? 0) + 30 * DAY_MS,
-      );
+      expect(s2.state).toMatchObject({
+        strikeCount: 2,
+        permanentlyBlocked: false,
+        blockedUntil: (s2.state.lastStrikeAt ?? 0) + 30 * DAY_MS,
+      });
 
       // Expire 30d block -> probation 40, then trigger Strike 3
       advance(31 * DAY_MS);
-      store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
-      const s3 = store.recordOffense(
-        { userId: 4, severity: "severe", category: "insult", confidence: 0.95 },
-        DEFAULT_KARMA_POLICY,
-      );
+      recordOffense(store, 4, "severe", { confidence: 0.95 });
+      const s3 = recordOffense(store, 4, "severe", { confidence: 0.95 });
       expect(s3.cliffTriggered).toBe(true);
-      expect(s3.state.strikeCount).toBe(3);
-      expect(s3.state.permanentlyBlocked).toBe(true);
-      expect(s3.state.blockedUntil).toBeNull();
+      expect(s3.state).toMatchObject({
+        strikeCount: 3,
+        permanentlyBlocked: true,
+        blockedUntil: null,
+      });
 
       // Even 365 days later, permanent block persists
       advance(365 * DAY_MS);
@@ -466,50 +387,30 @@ describe("KarmaStore", () => {
         expect(stillBlocked.reason).toBe("blocked");
         expect(stillBlocked.state.permanentlyBlocked).toBe(true);
       }
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("supports recoveryPerDay = 0 without passive recovery", () => {
-    const { db, store, advance } = createTestStore();
     const noRecoveryPolicy: KarmaPolicy = {
       ...DEFAULT_KARMA_POLICY,
       recoveryPerDay: 0,
     };
-    try {
-      store.recordOffense(
-        {
-          userId: 5,
-          severity: "mild",
-          category: "insult",
-          confidence: 0.9,
-        },
-        noRecoveryPolicy,
-      );
+    withStore(({ store, advance }) => {
+      recordOffense(store, 5, "mild", {}, noRecoveryPolicy);
       advance(30 * DAY_MS);
       expect(store.getUserState(5, noRecoveryPolicy)?.score).toBe(90);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("provides admin summary, priority sorting, adjustUser, unblock, and resetUser", () => {
-    const { db, store, advance } = createTestStore();
-    try {
+    withStore(({ store, advance }) => {
       // User 10: normal (score 90)
-      store.recordOffense(
-        {
-          userId: 10,
-          senderName: "NormalUser",
-          severity: "mild",
-          category: "insult",
-          confidence: 0.8,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      recordOffense(store, 10, "mild", {
+        senderName: "NormalUser",
+        confidence: 0.8,
+      });
 
-      // User 20: warning (score 30 via adjustUser)
+      // User 20: warning (score 30), User 30: cooldown (score 10)
       store.adjustUser(
         {
           userId: 20,
@@ -519,8 +420,6 @@ describe("KarmaStore", () => {
         },
         DEFAULT_KARMA_POLICY,
       );
-
-      // User 30: cooldown (score 10 via adjustUser)
       store.adjustUser(
         { userId: 30, score: 10, senderName: "CooldownUser" },
         DEFAULT_KARMA_POLICY,
@@ -531,25 +430,17 @@ describe("KarmaStore", () => {
         { userId: 40, score: 1, senderName: "TempBlockedUser" },
         DEFAULT_KARMA_POLICY,
       );
-      store.recordOffense(
-        {
-          userId: 40,
-          severity: "mild",
-          category: "harassment",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      recordOffense(store, 40, "mild", { category: "harassment" });
 
-      // User 50: permanently blocked (adjust score=0 does NOT fabricate strikes; use cliff)
+      // User 50: adjust score=0 does NOT fabricate strikes
       store.adjustUser(
         { userId: 50, score: 0, senderName: "ZeroNotBlocked" },
         DEFAULT_KARMA_POLICY,
       );
-      expect(store.getUserState(50, DEFAULT_KARMA_POLICY)?.status).toBe(
-        "cooldown",
-      );
-      expect(store.getUserState(50, DEFAULT_KARMA_POLICY)?.strikeCount).toBe(0);
+      expect(store.getUserState(50, DEFAULT_KARMA_POLICY)).toMatchObject({
+        status: "cooldown",
+        strikeCount: 0,
+      });
 
       // Drive User 51 to permanent block (3 strikes)
       for (let i = 0; i < 3; i++) {
@@ -557,15 +448,10 @@ describe("KarmaStore", () => {
           { userId: 51, score: 5, senderName: "PermBlockedUser" },
           DEFAULT_KARMA_POLICY,
         );
-        store.recordOffense(
-          {
-            userId: 51,
-            severity: "severe",
-            category: "harassment",
-            confidence: 0.99,
-          },
-          DEFAULT_KARMA_POLICY,
-        );
+        recordOffense(store, 51, "severe", {
+          category: "harassment",
+          confidence: 0.99,
+        });
         if (i < 2) {
           store.adjustUser({ userId: 51, unblock: true }, DEFAULT_KARMA_POLICY);
         }
@@ -580,9 +466,8 @@ describe("KarmaStore", () => {
       });
 
       const ordered = store.listUsers(DEFAULT_KARMA_POLICY);
-      const orderedIds = ordered.map((u) => u.userId);
       const orderedStatuses: KarmaStatus[] = ordered.map((u) => u.status);
-      expect(orderedIds).toEqual([51, 40, 50, 30, 20, 10]);
+      expect(ordered.map((u) => u.userId)).toEqual([51, 40, 50, 30, 20, 10]);
       expect(orderedStatuses).toEqual([
         "blocked",
         "blocked",
@@ -591,7 +476,6 @@ describe("KarmaStore", () => {
         "warning",
         "normal",
       ]);
-
       expect(
         store
           .listUsers(DEFAULT_KARMA_POLICY, { limit: 2 })
@@ -604,10 +488,12 @@ describe("KarmaStore", () => {
         { userId: 51, unblock: true, note: "Forgiven" },
         DEFAULT_KARMA_POLICY,
       );
-      expect(unblocked.user.status).toBe("normal");
-      expect(unblocked.user.score).toBe(40);
-      expect(unblocked.user.permanentlyBlocked).toBe(false);
-      expect(unblocked.user.blockedUntil).toBeNull();
+      expect(unblocked.user).toMatchObject({
+        status: "normal",
+        score: 40,
+        permanentlyBlocked: false,
+        blockedUntil: null,
+      });
       const latestEventKind: KarmaEventKind | undefined =
         unblocked.events[0]?.kind;
       expect(latestEventKind).toBe("admin_unblock");
@@ -627,19 +513,25 @@ describe("KarmaStore", () => {
         DEFAULT_KARMA_POLICY,
       );
       expect(adjustedDelta.user.score).toBe(100);
-      expect(adjustedDelta.events[0]?.kind).toBe("admin_adjust");
-      expect(adjustedDelta.events[0]?.delta).toBe(89.9);
+      expect(adjustedDelta.events[0]).toMatchObject({
+        kind: "admin_adjust",
+        delta: 89.9,
+      });
 
       const reset = store.resetUser(
         { userId: 51, note: "Full clean slate" },
         DEFAULT_KARMA_POLICY,
       );
-      expect(reset.user.score).toBe(100);
-      expect(reset.user.strikeCount).toBe(0);
-      expect(reset.user.lastOffenseAt).toBeNull();
-      expect(reset.user.lastStrikeAt).toBeNull();
-      expect(reset.events[0]?.kind).toBe("admin_reset");
-      expect(reset.events[0]?.excerpt).toBe("Full clean slate");
+      expect(reset.user).toMatchObject({
+        score: 100,
+        strikeCount: 0,
+        lastOffenseAt: null,
+        lastStrikeAt: null,
+      });
+      expect(reset.events[0]).toMatchObject({
+        kind: "admin_reset",
+        excerpt: "Full clean slate",
+      });
 
       // Verify severity/category types remain covered
       const categories: KarmaCategory[] = [
@@ -650,50 +542,20 @@ describe("KarmaStore", () => {
       const severities: KarmaSeverity[] = ["mild", "moderate", "severe"];
       expect(categories).toHaveLength(3);
       expect(severities).toHaveLength(3);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("resetUser clears 7-day repeat offense multiplier window while preserving audit history", () => {
-    const { db, store, advance } = createTestStore();
-    try {
+    withStore(({ store, advance }) => {
       // Record 3 offenses within 7 days -> multipliers 1.0, 1.2, 1.4
-      const r1 = store.recordOffense(
-        {
-          userId: 60,
-          senderName: "RepeatUser",
-          severity: "mild",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r1.multiplier).toBe(1.0);
-
+      expect(
+        recordOffense(store, 60, "mild", { senderName: "RepeatUser" })
+          .multiplier,
+      ).toBe(1.0);
       advance(1 * HOUR_MS);
-      const r2 = store.recordOffense(
-        {
-          userId: 60,
-          severity: "mild",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r2.multiplier).toBe(1.2);
-
+      expect(recordOffense(store, 60, "mild").multiplier).toBe(1.2);
       advance(1 * HOUR_MS);
-      const r3 = store.recordOffense(
-        {
-          userId: 60,
-          severity: "mild",
-          category: "insult",
-          confidence: 0.9,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(r3.multiplier).toBe(1.4);
+      expect(recordOffense(store, 60, "mild").multiplier).toBe(1.4);
 
       // Admin reset gives a clean slate
       advance(1 * HOUR_MS);
@@ -704,36 +566,24 @@ describe("KarmaStore", () => {
 
       // Next offense within 7 days uses multiplier 1.0 (not 1.75)
       advance(1 * HOUR_MS);
-      const postReset = store.recordOffense(
-        {
-          userId: 60,
-          severity: "mild",
-          category: "provocation",
-          confidence: 0.85,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
-      expect(postReset.multiplier).toBe(1.0);
-      expect(postReset.penalty).toBe(10);
+      const postReset = recordOffense(store, 60, "mild", {
+        category: "provocation",
+        confidence: 0.85,
+      });
+      expect(postReset).toMatchObject({ multiplier: 1.0, penalty: 10 });
       expect(postReset.state.score).toBe(90);
 
       // Full audit history is preserved
-      const detail = store.getUserDetail(60, DEFAULT_KARMA_POLICY);
-      expect(detail.events.map((ev) => ev.kind)).toEqual([
-        "offense",
-        "admin_reset",
-        "offense",
-        "offense",
-        "offense",
-      ]);
-    } finally {
-      db.close();
-    }
+      expect(
+        store
+          .getUserDetail(60, DEFAULT_KARMA_POLICY)
+          .events.map((ev) => ev.kind),
+      ).toEqual(["offense", "admin_reset", "offense", "offense", "offense"]);
+    });
   });
 
   test("ignores stale warning_sent and last_cooldown_reply_at in late markReplySent after reset or cliff", () => {
-    const { db, store, advance } = createTestStore();
-    try {
+    withStore(({ db, store, advance }) => {
       // Scenario 1: User in cooldown gets reset before late markReplySent arrives
       store.adjustUser(
         { userId: 70, score: 12, senderName: "LateResetUser" },
@@ -758,17 +608,10 @@ describe("KarmaStore", () => {
         warned: true,
         inCooldown: true,
       });
-
-      const resetRow = db
-        .query(
-          "SELECT warning_sent, last_cooldown_reply_at FROM user_karma WHERE user_id = ?",
-        )
-        .get(70) as {
-        warning_sent: number;
-        last_cooldown_reply_at: number | null;
-      };
-      expect(resetRow.warning_sent).toBe(0);
-      expect(resetRow.last_cooldown_reply_at).toBeNull();
+      expect(readRawFlags(db, 70)).toEqual({
+        warning_sent: 0,
+        last_cooldown_reply_at: null,
+      });
 
       // If user later drops to cooldown, neither warning nor cooldown rate-limit is suppressed by the stale write
       store.adjustUser({ userId: 70, score: 10 }, DEFAULT_KARMA_POLICY);
@@ -786,22 +629,15 @@ describe("KarmaStore", () => {
         { userId: 71, score: 12, senderName: "LateCliffUser" },
         DEFAULT_KARMA_POLICY,
       );
-      const preCliffDecision = store.evaluateReplyAccess(
-        71,
-        DEFAULT_KARMA_POLICY,
+      expect(store.evaluateReplyAccess(71, DEFAULT_KARMA_POLICY).allowed).toBe(
+        true,
       );
-      expect(preCliffDecision.allowed).toBe(true);
 
       advance(1 * MINUTE_MS);
-      const cliff = store.recordOffense(
-        {
-          userId: 71,
-          severity: "severe",
-          category: "harassment",
-          confidence: 0.99,
-        },
-        DEFAULT_KARMA_POLICY,
-      );
+      const cliff = recordOffense(store, 71, "severe", {
+        category: "harassment",
+        confidence: 0.99,
+      });
       expect(cliff.cliffTriggered).toBe(true);
       expect(cliff.state.status).toBe("blocked");
 
@@ -811,19 +647,10 @@ describe("KarmaStore", () => {
         warned: true,
         inCooldown: true,
       });
-
-      const cliffRow = db
-        .query(
-          "SELECT warning_sent, last_cooldown_reply_at FROM user_karma WHERE user_id = ?",
-        )
-        .get(71) as {
-        warning_sent: number;
-        last_cooldown_reply_at: number | null;
-      };
-      expect(cliffRow.warning_sent).toBe(0);
-      expect(cliffRow.last_cooldown_reply_at).toBeNull();
-    } finally {
-      db.close();
-    }
+      expect(readRawFlags(db, 71)).toEqual({
+        warning_sent: 0,
+        last_cooldown_reply_at: null,
+      });
+    });
   });
 });

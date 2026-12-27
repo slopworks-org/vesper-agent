@@ -138,9 +138,14 @@ export interface ModelComboboxOptions {
   catalogComplete?: boolean | undefined;
   initialError?: string | undefined;
   signal: AbortSignal;
+  label?: string | undefined;
+  rowClassName?: string | undefined;
   ariaLabel?: string | undefined;
+  clearAriaLabel?: string | undefined;
   loadingText?: string | undefined;
   emptyText?: string | undefined;
+  notInCatalogText?: string | undefined;
+  showModalities?: boolean | undefined;
   legendModalities?: readonly KnownInputModality[] | undefined;
   sttModelIds?: ReadonlySet<string> | undefined;
   onValueChange: (value: string, save: DraftSaveMode) => void;
@@ -151,6 +156,7 @@ export function createModelCombobox(options: ModelComboboxOptions): {
   elements: HTMLElement[];
 } {
   const listboxId = `model-listbox-${options.field}`;
+  const showModalities = options.showModalities ?? true;
   const catalogComplete =
     options.catalogComplete ?? options.catalogStatus === "ready";
   const canShowList =
@@ -161,7 +167,13 @@ export function createModelCombobox(options: ModelComboboxOptions): {
   let activeIndex = -1;
   let visibleModels: AdminModelInfo[] = [];
 
-  const inputRow = el("div", "tg-row tg-model-combobox-row");
+  const inputRow = el(
+    "div",
+    options.rowClassName ?? "tg-row tg-model-combobox-row",
+  );
+  if (options.label) {
+    inputRow.appendChild(el("span", "tg-row-label", options.label));
+  }
   const inputWrap = el("div", "tg-model-input-wrap");
 
   const input = el(
@@ -177,6 +189,9 @@ export function createModelCombobox(options: ModelComboboxOptions): {
   input.autocapitalize = "off";
   input.spellcheck = false;
   input.setAttribute("autocorrect", "off");
+  if (options.label) {
+    input.setAttribute("aria-label", options.label);
+  }
   input.setAttribute("role", "combobox");
   input.setAttribute("aria-autocomplete", "list");
   input.setAttribute("aria-expanded", "false");
@@ -186,7 +201,7 @@ export function createModelCombobox(options: ModelComboboxOptions): {
 
   const clearBtn = el("button", "tg-model-clear-btn", "×");
   clearBtn.type = "button";
-  clearBtn.setAttribute("aria-label", "Clear model");
+  clearBtn.setAttribute("aria-label", options.clearAriaLabel ?? "Clear model");
   clearBtn.hidden = input.value.length === 0;
 
   inputWrap.append(input, clearBtn);
@@ -219,11 +234,19 @@ export function createModelCombobox(options: ModelComboboxOptions): {
     const trimmed = input.value.trim();
     const matched = options.catalogById.get(trimmed);
     if (matched) {
-      renderResolvedModelSummary(
-        metaRow,
-        matched,
-        options.sttModelIds?.has(matched.id) ?? false,
-      );
+      if (showModalities) {
+        renderResolvedModelSummary(
+          metaRow,
+          matched,
+          options.sttModelIds?.has(matched.id) ?? false,
+        );
+      } else {
+        const parts = [matched.name];
+        if (matched.contextLength !== null) {
+          parts.push(`${formatCompactNumber(matched.contextLength)} ctx`);
+        }
+        metaRow.textContent = parts.join(" · ");
+      }
       metaRow.hidden = false;
       return;
     }
@@ -234,7 +257,8 @@ export function createModelCombobox(options: ModelComboboxOptions): {
       savedValue !== null &&
       trimmed === savedValue.trim()
     ) {
-      metaRow.textContent = "Not in current OpenRouter catalog";
+      metaRow.textContent =
+        options.notInCatalogText ?? "Not in current OpenRouter catalog";
       metaRow.hidden = false;
       return;
     }
@@ -319,7 +343,9 @@ export function createModelCombobox(options: ModelComboboxOptions): {
       return;
     }
 
-    legend.hidden = false;
+    if (showModalities) {
+      legend.hidden = false;
+    }
 
     if (activeIndex >= visibleModels.length) {
       activeIndex = visibleModels.length - 1;
@@ -355,37 +381,40 @@ export function createModelCombobox(options: ModelComboboxOptions): {
         );
       }
 
-      const modalities = getDisplayInputModalities(model);
-      const icons = el("span", "tg-model-option-icons");
-      icons.setAttribute("role", "img");
-      const ariaParts = modalities.map((m) => m.label);
-      if (isStt) {
-        ariaParts.push("STT");
-      }
-      icons.setAttribute(
-        "aria-label",
-        ariaParts.length > 0 ? ariaParts.join(", ") : "Text only",
-      );
-      if (isStt) {
-        icons.appendChild(el("span", "tg-model-modality-fallback", "STT"));
-      }
-      for (const modality of modalities) {
-        if (isKnownInputModality(modality.key)) {
-          icons.insertAdjacentHTML(
-            "beforeend",
-            INPUT_MODALITY_ICONS[modality.key],
-          );
-        } else {
-          icons.appendChild(
-            el("span", "tg-model-modality-fallback", modality.label),
-          );
+      if (showModalities) {
+        const modalities = getDisplayInputModalities(model);
+        const icons = el("span", "tg-model-option-icons");
+        icons.setAttribute("role", "img");
+        const ariaParts = modalities.map((m) => m.label);
+        if (isStt) {
+          ariaParts.push("STT");
         }
+        icons.setAttribute(
+          "aria-label",
+          ariaParts.length > 0 ? ariaParts.join(", ") : "Text only",
+        );
+        if (isStt) {
+          icons.appendChild(el("span", "tg-model-modality-fallback", "STT"));
+        }
+        for (const modality of modalities) {
+          if (isKnownInputModality(modality.key)) {
+            icons.insertAdjacentHTML(
+              "beforeend",
+              INPUT_MODALITY_ICONS[modality.key],
+            );
+          } else {
+            icons.appendChild(
+              el("span", "tg-model-modality-fallback", modality.label),
+            );
+          }
+        }
+
+        const bottom = el("span", "tg-model-option-bottom");
+        bottom.append(el("span", "tg-model-option-id", model.id), icons);
+        option.append(top, bottom);
+      } else {
+        option.append(top, el("span", "tg-model-option-id", model.id));
       }
-
-      const bottom = el("span", "tg-model-option-bottom");
-      bottom.append(el("span", "tg-model-option-id", model.id), icons);
-
-      option.append(top, bottom);
 
       option.addEventListener("mousedown", (event) => {
         // Prevent blur before click so touch & desktop taps always select cleanly.
@@ -415,6 +444,7 @@ export function createModelCombobox(options: ModelComboboxOptions): {
   };
 
   const isInsideCombobox = (target: EventTarget | null): boolean =>
+    typeof Node !== "undefined" &&
     target instanceof Node &&
     (inputRow.contains(target) ||
       listbox.contains(target) ||
@@ -539,6 +569,8 @@ export function createModelCombobox(options: ModelComboboxOptions): {
   syncMetaRow();
 
   return {
-    elements: [inputRow, metaRow, listbox, legend],
+    elements: showModalities
+      ? [inputRow, metaRow, listbox, legend]
+      : [inputRow, metaRow, listbox],
   };
 }

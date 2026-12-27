@@ -18,34 +18,65 @@ import {
   PromptPrefixGuard,
   PromptPrefixMutationError,
   type PromptPrefixViolation,
-  type PromptPrefixViolationSection,
   parsePromptScope,
   serializeInputMessageForHash,
   serializeToolsForHash,
 } from "./prompt-prefix-guard.ts";
 
-function makeUserMessage(text: string): EasyInputMessage {
-  return { type: "message", role: "user", content: text };
-}
+const userMsg = (text: string): EasyInputMessage => ({
+  type: "message",
+  role: "user",
+  content: text,
+});
 
-function makeAssistantMessage(text: string): EasyInputMessage {
-  return { type: "message", role: "assistant", content: text };
-}
+const asstMsg = (text: string): EasyInputMessage => ({
+  type: "message",
+  role: "assistant",
+  content: text,
+});
 
-function createCapturingLogger(): {
-  logger: Logger;
-  warnings: Array<{ msg: string; fields: LogFields | undefined }>;
-} {
+const makeSimpleTool = (name: string, field: string, ret = field) =>
+  tool({
+    name,
+    description: `Tool ${name}`,
+    inputSchema: z.object({ [field]: z.string() }),
+    execute: () => ret,
+  });
+
+const makeMcp = (properties: Record<string, unknown>) =>
+  markMcp(
+    tool({
+      name: "mcp__srv__lookup",
+      description: "Lookup",
+      inputSchema: z.object({}).catchall(z.unknown()),
+      execute: () => "ok",
+    }),
+    { wireInputSchema: { type: "object", properties } },
+  );
+
+function createCapturingLogger() {
   const warnings: Array<{ msg: string; fields: LogFields | undefined }> = [];
   const logger: Logger = {
     debug: () => {},
     info: () => {},
-    warn: (msg, fields) => {
-      warnings.push({ msg, fields });
-    },
+    warn: (msg, fields) => warnings.push({ msg, fields }),
     error: () => {},
   };
   return { logger, warnings };
+}
+
+function catchMutationError(fn: () => void): PromptPrefixMutationError {
+  try {
+    fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(PromptPrefixMutationError);
+    return error as PromptPrefixMutationError;
+  }
+  throw new Error("Expected PromptPrefixMutationError");
+}
+
+function httpError(message: string, statusCode: number): Error {
+  return Object.assign(new Error(message), { statusCode });
 }
 
 describe("parsePromptScope", () => {
@@ -55,7 +86,6 @@ describe("parsePromptScope", () => {
       epoch: 1,
       scopeKey: "tg:-1001:e1",
     });
-
     expect(parsePromptScope("tg:-1001:42", "tg:-1001:42:e3")).toEqual({
       threadKey: "-1001:42",
       epoch: 3,
@@ -69,7 +99,6 @@ describe("parsePromptScope", () => {
       epoch: undefined,
       scopeKey: "custom:scope",
     });
-
     expect(parsePromptScope("", "custom:scope")).toEqual({
       threadKey: "custom:scope",
       epoch: undefined,
@@ -87,49 +116,20 @@ describe("serializeToolsForHash and serializeInputMessageForHash", () => {
       type: "openrouter:web_search",
       parameters: { engine: "auto", maxResults: 5 },
     });
-    const clientA = tool({
-      name: "alpha",
-      description: "Alpha tool",
-      inputSchema: z.object({ query: z.string() }),
-      execute: () => "a",
+    const clientA = makeSimpleTool("alpha", "query", "a");
+    const clientASameWire = makeSimpleTool("alpha", "query", "different-fn");
+
+    const mcpKeyOrder1 = makeMcp({
+      a: { type: "string" },
+      b: { type: "number" },
     });
-    const clientASameWireDiffExecute = tool({
-      name: "alpha",
-      description: "Alpha tool",
-      inputSchema: z.object({ query: z.string() }),
-      execute: () => "different-fn",
+    const mcpKeyOrder2 = makeMcp({
+      b: { type: "number" },
+      a: { type: "string" },
     });
-    const mcpKeyOrder1 = markMcp(
-      tool({
-        name: "mcp__srv__lookup",
-        description: "Lookup",
-        inputSchema: z.object({}).catchall(z.unknown()),
-        execute: () => "ok",
-      }),
-      {
-        wireInputSchema: {
-          type: "object",
-          properties: { a: { type: "string" }, b: { type: "number" } },
-        },
-      },
-    );
-    const mcpKeyOrder2 = markMcp(
-      tool({
-        name: "mcp__srv__lookup",
-        description: "Lookup",
-        inputSchema: z.object({}).catchall(z.unknown()),
-        execute: () => "ok",
-      }),
-      {
-        wireInputSchema: {
-          type: "object",
-          properties: { b: { type: "number" }, a: { type: "string" } },
-        },
-      },
-    );
 
     expect(serializeToolsForHash([search, clientA])).toBe(
-      serializeToolsForHash([search, clientASameWireDiffExecute]),
+      serializeToolsForHash([search, clientASameWire]),
     );
     expect(serializeToolsForHash([search, clientA])).not.toBe(
       serializeToolsForHash([clientA, search]),
@@ -140,10 +140,7 @@ describe("serializeToolsForHash and serializeInputMessageForHash", () => {
 
     const strictClientA = {
       ...clientA,
-      function: {
-        ...clientA.function,
-        strict: true,
-      },
+      function: { ...clientA.function, strict: true },
     } as Tool;
     expect(serializeToolsForHash([clientA])).not.toBe(
       serializeToolsForHash([strictClientA]),
@@ -151,7 +148,7 @@ describe("serializeToolsForHash and serializeInputMessageForHash", () => {
   });
 
   test("serializes EasyInputMessage preserving exact content parts and key order", () => {
-    const textMsg = makeUserMessage("Alice: hello");
+    const textMsg = userMsg("Alice: hello");
     const imageMsg: EasyInputMessage = {
       type: "message",
       role: "user",
@@ -174,44 +171,33 @@ describe("serializeToolsForHash and serializeInputMessageForHash", () => {
 describe("PromptPrefixGuard", () => {
   test("passes consecutive append-only turns and allows ephemeral tail mutation on prev[prevLen - 1]", () => {
     const guard = new PromptPrefixGuard({ mode: "throw" });
-    const baseScope = parsePromptScope("tg:-1001", "tg:-1001:e1");
+    const scope = parsePromptScope("tg:-1001", "tg:-1001:e1");
 
-    const turn1 = guard.checkAndStage({
-      ...baseScope,
-      instructions: "System prompt",
-      input: [makeUserMessage("Alice: turn 1\n\n[Internal guidance]")],
-    });
-    expect(turn1.violations).toEqual([]);
-    turn1.commit();
-
-    // Turn 2 removes the ephemeral guidance from Turn 1's tail (index 0 was prev[prevLen - 1])
-    // and appends assistant reply + Turn 2 user message (with its own ephemeral tail guidance).
-    const turn2 = guard.checkAndStage({
-      ...baseScope,
-      instructions: "System prompt",
-      input: [
-        makeUserMessage("Alice: turn 1"),
-        makeAssistantMessage("Reply 1"),
-        makeUserMessage("Alice: turn 2\n\n[Internal guidance]"),
+    const turns: EasyInputMessage[][] = [
+      [userMsg("Alice: turn 1\n\n[Internal guidance]")],
+      [
+        userMsg("Alice: turn 1"),
+        asstMsg("Reply 1"),
+        userMsg("Alice: turn 2\n\n[Internal guidance]"),
       ],
-    });
-    expect(turn2.violations).toEqual([]);
-    turn2.commit();
-
-    // Turn 3 keeps indices 0..1 identical; index 2 was Turn 2's tail so ephemeral suffix removal is allowed.
-    const turn3 = guard.checkAndStage({
-      ...baseScope,
-      instructions: "System prompt",
-      input: [
-        makeUserMessage("Alice: turn 1"),
-        makeAssistantMessage("Reply 1"),
-        makeUserMessage("Alice: turn 2"),
-        makeAssistantMessage("Reply 2"),
-        makeUserMessage("Alice: turn 3"),
+      [
+        userMsg("Alice: turn 1"),
+        asstMsg("Reply 1"),
+        userMsg("Alice: turn 2"),
+        asstMsg("Reply 2"),
+        userMsg("Alice: turn 3"),
       ],
-    });
-    expect(turn3.violations).toEqual([]);
-    turn3.commit();
+    ];
+
+    for (const input of turns) {
+      const staged = guard.checkAndStage({
+        ...scope,
+        instructions: "System prompt",
+        input,
+      });
+      expect(staged.violations).toEqual([]);
+      staged.commit();
+    }
   });
 
   test("throws PromptPrefixMutationError in strict mode for instructions, tools, message index, and input_length mutations", () => {
@@ -221,118 +207,73 @@ describe("PromptPrefixGuard", () => {
       onViolation: (v) => observed.push(v),
     });
     const scope = parsePromptScope("tg:-1001", "tg:-1001:e1");
-    const toolA = tool({
-      name: "tool_a",
-      description: "Tool A",
-      inputSchema: z.object({ a: z.string() }),
-      execute: () => "a",
-    });
-    const toolB = tool({
-      name: "tool_b",
-      description: "Tool B",
-      inputSchema: z.object({ b: z.string() }),
-      execute: () => "b",
-    });
+    const toolA = makeSimpleTool("tool_a", "a");
+    const toolB = makeSimpleTool("tool_b", "b");
+    const baseInput = [userMsg("u0"), asstMsg("a0"), userMsg("u1")];
+    const extendedInput = [...baseInput, asstMsg("a1"), userMsg("u2")];
 
     guard
       .checkAndStage({
         ...scope,
         instructions: "System v1",
         tools: [toolA, toolB],
-        input: [
-          makeUserMessage("u0"),
-          makeAssistantMessage("a0"),
-          makeUserMessage("u1"),
-        ],
+        input: baseInput,
       })
       .commit();
 
-    // 1. Instructions mutation
-    try {
+    const instErr = catchMutationError(() =>
       guard.checkAndStage({
         ...scope,
         instructions: "System v2",
         tools: [toolA, toolB],
-        input: [
-          makeUserMessage("u0"),
-          makeAssistantMessage("a0"),
-          makeUserMessage("u1"),
-          makeAssistantMessage("a1"),
-          makeUserMessage("u2"),
-        ],
-      });
-      throw new Error("Expected PromptPrefixMutationError");
-    } catch (error) {
-      expect(error).toBeInstanceOf(PromptPrefixMutationError);
-      const err = error as PromptPrefixMutationError;
-      expect(err.threadKey).toBe("-1001");
-      expect(err.epoch).toBe(1);
-      expect(err.message).toContain("thread -1001 (epoch 1): instructions");
-      const expectedSections: PromptPrefixViolationSection[] = ["instructions"];
-      expect(err.violations.map((v) => v.section)).toEqual(expectedSections);
-    }
+        input: extendedInput,
+      }),
+    );
+    expect(instErr.threadKey).toBe("-1001");
+    expect(instErr.epoch).toBe(1);
+    expect(instErr.message).toContain("thread -1001 (epoch 1): instructions");
+    expect(instErr.violations.map((v) => v.section)).toEqual(["instructions"]);
 
-    // 2. Tools mutation (reordered)
-    try {
+    const toolsErr = catchMutationError(() =>
       guard.checkAndStage({
         ...scope,
         instructions: "System v1",
         tools: [toolB, toolA],
-        input: [
-          makeUserMessage("u0"),
-          makeAssistantMessage("a0"),
-          makeUserMessage("u1"),
-          makeAssistantMessage("a1"),
-          makeUserMessage("u2"),
-        ],
-      });
-      throw new Error("Expected PromptPrefixMutationError");
-    } catch (error) {
-      expect(error).toBeInstanceOf(PromptPrefixMutationError);
-      const err = error as PromptPrefixMutationError;
-      expect(err.violations.map((v) => v.section)).toEqual(["tools"]);
-    }
+        input: extendedInput,
+      }),
+    );
+    expect(toolsErr.violations.map((v) => v.section)).toEqual(["tools"]);
 
-    // 3. Prior message mutation in messages[0..prevLen-2]
-    try {
+    const msgErr = catchMutationError(() =>
       guard.checkAndStage({
         ...scope,
         instructions: "System v1",
         tools: [toolA, toolB],
         input: [
-          makeUserMessage("u0-mutated"),
-          makeAssistantMessage("a0"),
-          makeUserMessage("u1"),
-          makeAssistantMessage("a1"),
-          makeUserMessage("u2"),
+          userMsg("u0-mutated"),
+          asstMsg("a0"),
+          userMsg("u1"),
+          asstMsg("a1"),
+          userMsg("u2"),
         ],
-      });
-      throw new Error("Expected PromptPrefixMutationError");
-    } catch (error) {
-      expect(error).toBeInstanceOf(PromptPrefixMutationError);
-      const err = error as PromptPrefixMutationError;
-      expect(err.message).toContain("input_message[0]");
-      expect(err.violations).toHaveLength(1);
-      expect(err.violations[0]?.section).toBe("input_message");
-      expect(err.violations[0]?.messageIndex).toBe(0);
-    }
+      }),
+    );
+    expect(msgErr.message).toContain("input_message[0]");
+    expect(msgErr.violations).toHaveLength(1);
+    expect(msgErr.violations[0]?.section).toBe("input_message");
+    expect(msgErr.violations[0]?.messageIndex).toBe(0);
 
-    // 4. Input shrinkage below prevLen - 1
-    try {
+    const lenErr = catchMutationError(() =>
       guard.checkAndStage({
         ...scope,
         instructions: "System v1",
         tools: [toolA, toolB],
-        input: [makeUserMessage("u0")],
-      });
-      throw new Error("Expected PromptPrefixMutationError");
-    } catch (error) {
-      expect(error).toBeInstanceOf(PromptPrefixMutationError);
-      const err = error as PromptPrefixMutationError;
-      expect(err.violations.map((v) => v.section)).toEqual(["input_length"]);
-      expect(err.violations[0]?.previousMessageCount).toBe(3);
-      expect(err.violations[0]?.currentMessageCount).toBe(1);
-    }
+        input: [userMsg("u0")],
+      }),
+    );
+    expect(lenErr.violations.map((v) => v.section)).toEqual(["input_length"]);
+    expect(lenErr.violations[0]?.previousMessageCount).toBe(3);
+    expect(lenErr.violations[0]?.currentMessageCount).toBe(1);
 
     expect(observed).toHaveLength(4);
   });
@@ -347,18 +288,13 @@ describe("PromptPrefixGuard", () => {
     const scopeE1 = parsePromptScope("tg:-1001:7", "tg:-1001:7:e1");
     const scopeE2 = parsePromptScope("tg:-1001:7", "tg:-1001:7:e2");
 
-    const beforeFirst = guard.snapshotThread(scopeE1.threadKey);
-    expect(beforeFirst).toBeUndefined();
+    expect(guard.snapshotThread(scopeE1.threadKey)).toBeUndefined();
 
     guard
       .checkAndStage({
         ...scopeE1,
         instructions: "Prompt v1",
-        input: [
-          makeUserMessage("u0"),
-          makeAssistantMessage("a0"),
-          makeUserMessage("u1"),
-        ],
+        input: [userMsg("u0"), asstMsg("a0"), userMsg("u1")],
       })
       .commit();
 
@@ -369,11 +305,7 @@ describe("PromptPrefixGuard", () => {
     const warnResult = guard.checkAndStage({
       ...scopeE1,
       instructions: "Prompt v2",
-      input: [
-        makeUserMessage("u0-changed"),
-        makeAssistantMessage("a0"),
-        makeUserMessage("u1"),
-      ],
+      input: [userMsg("u0-changed"), asstMsg("a0"), userMsg("u1")],
     });
     expect(warnResult.violations).toHaveLength(2);
     expect(warnings).toHaveLength(1);
@@ -390,11 +322,11 @@ describe("PromptPrefixGuard", () => {
       ...scopeE1,
       instructions: "Prompt v1",
       input: [
-        makeUserMessage("u0"),
-        makeAssistantMessage("a0"),
-        makeUserMessage("u1"),
-        makeAssistantMessage("a1"),
-        makeUserMessage("u2"),
+        userMsg("u0"),
+        asstMsg("a0"),
+        userMsg("u1"),
+        asstMsg("a1"),
+        userMsg("u2"),
       ],
     });
     expect(cleanAfterRestore.violations).toEqual([]);
@@ -404,27 +336,25 @@ describe("PromptPrefixGuard", () => {
     const e2Result = guard.checkAndStage({
       ...scopeE2,
       instructions: "Completely new instructions",
-      input: [makeUserMessage("Compacted memory + new turn")],
+      input: [userMsg("Compacted memory + new turn")],
     });
     expect(e2Result.violations).toEqual([]);
     e2Result.commit();
     expect(warnings).toHaveLength(1);
 
     // LRU eviction with maxThreads = 2
-    guard
-      .checkAndStage({
-        ...parsePromptScope("tg:-2002", "tg:-2002:e1"),
-        instructions: "A",
-        input: [makeUserMessage("m")],
-      })
-      .commit();
-    guard
-      .checkAndStage({
-        ...parsePromptScope("tg:-3003", "tg:-3003:e1"),
-        instructions: "B",
-        input: [makeUserMessage("m")],
-      })
-      .commit();
+    for (const [id, instructions] of [
+      ["-2002", "A"],
+      ["-3003", "B"],
+    ] as const) {
+      guard
+        .checkAndStage({
+          ...parsePromptScope(`tg:${id}`, `tg:${id}:e1`),
+          instructions,
+          input: [userMsg("m")],
+        })
+        .commit();
+    }
     expect(guard.snapshotThread(scopeE2.threadKey)).toBeUndefined();
     expect(guard.snapshotThread("-2002")).toBeDefined();
     expect(guard.snapshotThread("-3003")).toBeDefined();
@@ -441,16 +371,12 @@ describe("PromptPrefixGuard", () => {
       const guard = new PromptPrefixGuard({ mode: "warn" });
       const scope = parsePromptScope("tg:-555", "tg:-555:e1");
       guard
-        .checkAndStage({
-          ...scope,
-          instructions: "v1",
-          input: [makeUserMessage("a")],
-        })
+        .checkAndStage({ ...scope, instructions: "v1", input: [userMsg("a")] })
         .commit();
       guard.checkAndStage({
         ...scope,
         instructions: "v2",
-        input: [makeUserMessage("a")],
+        input: [userMsg("a")],
       });
       expect(warnSpy).toHaveBeenCalledTimes(1);
       expect(warnSpy.mock.calls[0]?.[0]).toBe("prompt_prefix_mutated");
@@ -470,12 +396,24 @@ describe("createAgent PromptPrefixGuard integration", () => {
       },
     };
 
-    const strictGuard = new PromptPrefixGuard({ mode: "throw" });
+    const baseMessages = [
+      { role: "user" as const, content: "u0" },
+      { role: "assistant" as const, content: "a0" },
+      { role: "user" as const, content: "u1" },
+    ];
+    const mutatedMessages = [
+      { role: "user" as const, content: "u0-mutated" },
+      { role: "assistant" as const, content: "a0" },
+      { role: "user" as const, content: "u1" },
+      { role: "assistant" as const, content: "a1" },
+      { role: "user" as const, content: "u2" },
+    ];
+
     const strictAgent = createAgent(
       {
         apiKey: "test-key",
         model: DEFAULT_MODEL,
-        prefixGuard: strictGuard,
+        prefixGuard: new PromptPrefixGuard({ mode: "throw" }),
       },
       client,
     );
@@ -483,11 +421,7 @@ describe("createAgent PromptPrefixGuard integration", () => {
     await strictAgent.reply({
       sessionId: "tg:-1001",
       cacheKey: "tg:-1001:e1",
-      messages: [
-        { role: "user", content: "u0" },
-        { role: "assistant", content: "a0" },
-        { role: "user", content: "u1" },
-      ],
+      messages: baseMessages,
     });
     expect(callCount).toBe(1);
 
@@ -495,26 +429,17 @@ describe("createAgent PromptPrefixGuard integration", () => {
       strictAgent.reply({
         sessionId: "tg:-1001",
         cacheKey: "tg:-1001:e1",
-        messages: [
-          { role: "user", content: "u0-mutated" },
-          { role: "assistant", content: "a0" },
-          { role: "user", content: "u1" },
-          { role: "assistant", content: "a1" },
-          { role: "user", content: "u2" },
-        ],
+        messages: mutatedMessages,
       }),
     ).rejects.toBeInstanceOf(PromptPrefixMutationError);
-    // Must not dispatch to OpenRouter when strict guard rejects the mutated prefix
     expect(callCount).toBe(1);
 
-    // Warn mode logs warning and still dispatches reply
     const { logger, warnings } = createCapturingLogger();
-    const warnGuard = new PromptPrefixGuard({ mode: "warn", logger });
     const warnAgent = createAgent(
       {
         apiKey: "test-key",
         model: DEFAULT_MODEL,
-        prefixGuard: warnGuard,
+        prefixGuard: new PromptPrefixGuard({ mode: "warn", logger }),
         logger,
       },
       client,
@@ -523,22 +448,12 @@ describe("createAgent PromptPrefixGuard integration", () => {
     await warnAgent.reply({
       sessionId: "tg:-1002",
       cacheKey: "tg:-1002:e1",
-      messages: [
-        { role: "user", content: "u0" },
-        { role: "assistant", content: "a0" },
-        { role: "user", content: "u1" },
-      ],
+      messages: baseMessages,
     });
     const reply = await warnAgent.reply({
       sessionId: "tg:-1002",
       cacheKey: "tg:-1002:e1",
-      messages: [
-        { role: "user", content: "u0-mutated" },
-        { role: "assistant", content: "a0" },
-        { role: "user", content: "u1" },
-        { role: "assistant", content: "a1" },
-        { role: "user", content: "u2" },
-      ],
+      messages: mutatedMessages,
     });
     expect(reply).toBe("reply-3");
     expect(warnings).toHaveLength(1);
@@ -549,63 +464,42 @@ describe("createAgent PromptPrefixGuard integration", () => {
     const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const captured: ModelCallRequest[] = [];
-      let mode:
+      type AttemptMode =
         | "throw"
         | "empty"
         | "rate_limit_once"
         | "vision_reject_once"
         | "tools_reject_once"
-        | "ok" = "throw";
+        | "ok";
+      let mode: AttemptMode = "throw";
       let callsInAttempt = 0;
+
+      const failOnceErrors: Partial<Record<AttemptMode, Error>> = {
+        rate_limit_once: httpError("rate limited", 429),
+        vision_reject_once: httpError("vision unsupported", 400),
+        tools_reject_once: httpError("tools unsupported", 422),
+      };
 
       const client: ModelClient = {
         callModel: (request) => {
           captured.push(request);
           callsInAttempt += 1;
-          if (mode === "throw") {
-            return {
-              getText: async () => {
+          return {
+            getText: async () => {
+              if (mode === "throw") {
                 throw new Error("upstream 500");
-              },
-            };
-          }
-          if (mode === "empty") {
-            return { getText: async () => "   " };
-          }
-          if (mode === "rate_limit_once" && callsInAttempt === 1) {
-            return {
-              getText: async () => {
-                const err = new Error("rate limited") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 429;
+              }
+              if (mode === "empty") {
+                return "   ";
+              }
+              const err =
+                callsInAttempt === 1 ? failOnceErrors[mode] : undefined;
+              if (err) {
                 throw err;
-              },
-            };
-          }
-          if (mode === "vision_reject_once" && callsInAttempt === 1) {
-            return {
-              getText: async () => {
-                const err = new Error("vision unsupported") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 400;
-                throw err;
-              },
-            };
-          }
-          if (mode === "tools_reject_once" && callsInAttempt === 1) {
-            return {
-              getText: async () => {
-                const err = new Error("tools unsupported") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 422;
-                throw err;
-              },
-            };
-          }
-          return { getText: async () => "ok" };
+              }
+              return "ok";
+            },
+          };
         },
       };
 
@@ -642,13 +536,14 @@ describe("createAgent PromptPrefixGuard integration", () => {
         client,
       );
 
+      const base = { sessionId: "tg:-1001", cacheKey: "tg:-1001:e1" };
+
       // 1. Thrown error must not commit baseline
       mode = "throw";
       callsInAttempt = 0;
       await expect(
         agent.reply({
-          sessionId: "tg:-1001",
-          cacheKey: "tg:-1001:e1",
+          ...base,
           messages: [{ role: "user", content: "initial-failed" }],
         }),
       ).rejects.toThrow("upstream 500");
@@ -657,76 +552,73 @@ describe("createAgent PromptPrefixGuard integration", () => {
       // 2. Empty response must not commit baseline
       mode = "empty";
       callsInAttempt = 0;
-      const emptyAnswer = await agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [{ role: "user", content: "initial-empty" }],
-      });
-      expect(emptyAnswer).toBe("");
+      expect(
+        await agent.reply({
+          ...base,
+          messages: [{ role: "user", content: "initial-empty" }],
+        }),
+      ).toBe("");
       expect(guard.snapshotThread("-1001")).toBeUndefined();
 
-      // 3. Degraded vision fallback must not commit degraded baseline or false-positive
+      // 3. Degraded vision fallback must not commit degraded baseline
       mode = "vision_reject_once";
       callsInAttempt = 0;
-      const visionFallback = await agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Alice: photo" },
-              {
-                type: "image",
-                imageUrl: "data:image/jpeg;base64,AAA",
-                detail: "auto",
-              },
-            ],
-          },
-        ],
-      });
-      expect(visionFallback).toBe("ok");
+      expect(
+        await agent.reply({
+          ...base,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Alice: photo" },
+                {
+                  type: "image",
+                  imageUrl: "data:image/jpeg;base64,AAA",
+                  detail: "auto",
+                },
+              ],
+            },
+          ],
+        }),
+      ).toBe("ok");
       expect(callsInAttempt).toBe(2);
       expect(guard.snapshotThread("-1001")).toBeUndefined();
 
-      // 4. Degraded tools fallback must not commit degraded baseline or false-positive
+      // 4. Degraded tools fallback must not commit degraded baseline
       mode = "tools_reject_once";
       callsInAttempt = 0;
-      const toolsFallback = await agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [{ role: "user", content: "Alice: with tools" }],
-        toolContext: {
-          threadKey: "-1001",
-          chatId: -1001,
-          topicId: null,
-        },
-      });
-      expect(toolsFallback).toBe("ok");
+      expect(
+        await agent.reply({
+          ...base,
+          messages: [{ role: "user", content: "Alice: with tools" }],
+          toolContext: { threadKey: "-1001", chatId: -1001, topicId: null },
+        }),
+      ).toBe("ok");
       expect(callsInAttempt).toBe(2);
       expect(guard.snapshotThread("-1001")).toBeUndefined();
 
       // 5. 429 retry does NOT false-positive and DOES commit baseline when succeeding cleanly
       mode = "rate_limit_once";
       callsInAttempt = 0;
-      const retried = await agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [{ role: "user", content: "Alice: clean turn 1" }],
-      });
-      expect(retried).toBe("ok");
+      expect(
+        await agent.reply({
+          ...base,
+          messages: [{ role: "user", content: "Alice: clean turn 1" }],
+        }),
+      ).toBe("ok");
       expect(callsInAttempt).toBe(2);
       expect(guard.snapshotThread("-1001")).toBeDefined();
 
       // 6. Epoch reset clears baseline cleanly
       mode = "ok";
       callsInAttempt = 0;
-      const nextEpoch = await agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e2",
-        messages: [{ role: "user", content: "Compacted epoch 2" }],
-      });
-      expect(nextEpoch).toBe("ok");
+      expect(
+        await agent.reply({
+          sessionId: "tg:-1001",
+          cacheKey: "tg:-1001:e2",
+          messages: [{ role: "user", content: "Compacted epoch 2" }],
+        }),
+      ).toBe("ok");
       expect(guard.snapshotThread("-1001")?.epoch).toBe(2);
       expect(captured.length).toBeGreaterThanOrEqual(8);
     } finally {

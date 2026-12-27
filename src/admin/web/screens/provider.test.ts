@@ -1,231 +1,16 @@
-import {
-  afterAll,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-} from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { RuntimeSettings } from "../../settings-store.ts";
 import type { AdminModelEndpointInfo } from "../../types.ts";
 import type { ModelEndpointsEntry, ProviderTarget } from "../state.ts";
-import type { ScreenContext } from "./context-types.ts";
 import { renderProviderScreen, resetProviderScreenState } from "./provider.ts";
+import {
+  createMockScreenContext,
+  installMockDom,
+  makeDefaultSettings,
+  type MockElement,
+} from "./test-helpers.ts";
 
-class MockClassList {
-  private readonly tokens = new Set<string>();
-
-  syncFromString(value: string): void {
-    this.tokens.clear();
-    for (const part of value.split(/\s+/)) {
-      if (part) {
-        this.tokens.add(part);
-      }
-    }
-  }
-
-  toString(): string {
-    return [...this.tokens].join(" ");
-  }
-
-  add(...names: string[]): void {
-    for (const name of names) {
-      if (name) {
-        this.tokens.add(name);
-      }
-    }
-  }
-
-  remove(...names: string[]): void {
-    for (const name of names) {
-      this.tokens.delete(name);
-    }
-  }
-
-  contains(name: string): boolean {
-    return this.tokens.has(name);
-  }
-}
-
-class MockElement {
-  readonly tagName: string;
-  readonly classList = new MockClassList();
-  readonly children: MockElement[] = [];
-  readonly attributes = new Map<string, string>();
-  readonly dataset: Record<string, string> = {};
-  private readonly listeners = new Map<
-    string,
-    Array<(event: Record<string, unknown>) => void>
-  >();
-  private ownText = "";
-
-  type = "";
-  value = "";
-  checked = false;
-  disabled = false;
-  placeholder = "";
-  title = "";
-  autocapitalize = "";
-  autocomplete = "";
-  spellcheck = false;
-
-  constructor(tagName: string) {
-    this.tagName = tagName.toLowerCase();
-  }
-
-  get className(): string {
-    return this.classList.toString();
-  }
-
-  set className(value: string) {
-    this.classList.syncFromString(value);
-  }
-
-  get textContent(): string {
-    if (this.children.length === 0) {
-      return this.ownText;
-    }
-    return (
-      this.ownText + this.children.map((child) => child.textContent).join("")
-    );
-  }
-
-  set textContent(value: string) {
-    this.ownText = value;
-    this.children.length = 0;
-  }
-
-  get lastElementChild(): MockElement | null {
-    return this.children.at(-1) ?? null;
-  }
-
-  appendChild(child: MockElement): MockElement {
-    this.children.push(child);
-    return child;
-  }
-
-  append(...nodes: MockElement[]): void {
-    for (const node of nodes) {
-      this.children.push(node);
-    }
-  }
-
-  replaceChildren(...nodes: MockElement[]): void {
-    this.children.length = 0;
-    this.ownText = "";
-    this.append(...nodes);
-  }
-
-  setAttribute(name: string, value: string): void {
-    this.attributes.set(name, value);
-  }
-
-  getAttribute(name: string): string | null {
-    return this.attributes.get(name) ?? null;
-  }
-
-  insertAdjacentHTML(_position: string, html: string): void {
-    const classMatch = /class="([^"]+)"/.exec(html);
-    const node = new MockElement("svg");
-    if (classMatch?.[1]) {
-      node.className = classMatch[1];
-    }
-    this.children.push(node);
-  }
-
-  addEventListener(
-    type: string,
-    listener: (event: Record<string, unknown>) => void,
-  ): void {
-    const existing = this.listeners.get(type);
-    if (existing) {
-      existing.push(listener);
-    } else {
-      this.listeners.set(type, [listener]);
-    }
-  }
-
-  dispatch(type: string, event: Record<string, unknown> = {}): void {
-    for (const listener of this.listeners.get(type) ?? []) {
-      listener(event);
-    }
-  }
-
-  focus(): void {
-    mockDocument.activeElement = this;
-  }
-
-  click(): void {
-    this.dispatch("click", { preventDefault() {} });
-  }
-
-  querySelector(selector: string): MockElement | null {
-    return this.querySelectorAll(selector)[0] ?? null;
-  }
-
-  querySelectorAll(selector: string): MockElement[] {
-    const results: MockElement[] = [];
-    const visit = (node: MockElement): void => {
-      for (const child of node.children) {
-        if (selector.split(", ").some((part) => matchesSelector(child, part))) {
-          results.push(child);
-        }
-        visit(child);
-      }
-    };
-    visit(this);
-    return results;
-  }
-}
-
-function matchesSelector(node: MockElement, selector: string): boolean {
-  if (selector.startsWith(".")) {
-    return node.classList.contains(selector.slice(1));
-  }
-  const attrMatch = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(selector);
-  if (attrMatch) {
-    const attrName = attrMatch[1]!;
-    const expected = attrMatch[2];
-    const actual = node.getAttribute(attrName);
-    if (actual === null) {
-      return false;
-    }
-    return expected === undefined ? true : actual === expected;
-  }
-  return node.tagName === selector.toLowerCase();
-}
-
-const mockDocument = {
-  activeElement: null as MockElement | null,
-  createElement(tag: string): MockElement {
-    return new MockElement(tag);
-  },
-};
-
-const originalDocument = (globalThis as Record<string, unknown>).document;
-const originalWindow = (globalThis as Record<string, unknown>).window;
-
-beforeAll(() => {
-  (globalThis as Record<string, unknown>).document = mockDocument;
-  (globalThis as Record<string, unknown>).window = {};
-});
-
-afterAll(() => {
-  if (originalDocument === undefined) {
-    delete (globalThis as Record<string, unknown>).document;
-  } else {
-    (globalThis as Record<string, unknown>).document = originalDocument;
-  }
-  if (originalWindow === undefined) {
-    delete (globalThis as Record<string, unknown>).window;
-  } else {
-    (globalThis as Record<string, unknown>).window = originalWindow;
-  }
-});
-
-beforeEach(() => {
-  resetProviderScreenState();
-});
+const mockDocument = installMockDom(resetProviderScreenState);
 
 const SAMPLE_ENDPOINTS: AdminModelEndpointInfo[] = [
   {
@@ -256,87 +41,13 @@ const SAMPLE_ENDPOINTS: AdminModelEndpointInfo[] = [
   },
 ];
 
-function makeSettings(
-  overrides: Partial<RuntimeSettings> = {},
-): RuntimeSettings {
-  return {
-    model: "deepseek/deepseek-v4.1-flash",
-    modelProvider: null,
-    modelProviderAllowFallbacks: true,
-    modelReasoningEffort: null,
-    modelServiceTier: "auto",
-    compactionModel: null,
-    compactionProvider: null,
-    compactionProviderAllowFallbacks: true,
-    compactionReasoningEffort: "none",
-    compactionServiceTier: "auto",
-    customInstructions: "",
-    repliesEnabled: true,
-    allowedChatIds: [],
-    allowedUserIds: [],
-    maxContextChars: 120_000,
-    retainContextPercent: 50,
-    maxSummaryPercent: 25,
-    maxRecentSummaries: 4,
-    maxActiveImages: 10,
-    imageContextCharWeight: 4_000,
-    imagesEnabled: true,
-    imageDetail: "auto",
-    maxImagesPerRequest: 4,
-    maxImageBytes: 5_242_880,
-    maxTotalImageBytesPerRequest: 15_728_640,
-    maxPhotoDimension: 1_536,
-    mediaGroupDebounceMs: 650,
-    mediaGroupMaxWaitMs: 2_500,
-    audioEnabled: true,
-    transcriptionModel: "google/gemini-3.1-flash-lite",
-    passiveAudioLookbackCount: 2,
-    karmaEnabled: true,
-    karmaModel: "google/gemini-decision-2",
-    karmaWarningThreshold: 35,
-    karmaCooldownThreshold: 15,
-    karmaCooldownMinutes: 15,
-    karmaRecoveryPerDay: 2,
-    karmaRecoveryPauseHours: 24,
-    karmaPenaltyMild: 10,
-    karmaPenaltyModerate: 18,
-    karmaPenaltySevere: 35,
-    karmaFirstBlockDays: 7,
-    karmaSecondBlockDays: 30,
-    karmaProbationScore: 40,
-    karmaConfidenceThreshold: 75,
-    toolsEnabled: true,
-    toolsMaxSteps: 5,
-    toolsTimeoutMs: 15_000,
-    toolsMaxOutputChars: 8_000,
-    toolWebSearchEnabled: true,
-    toolWebSearchMaxResults: 5,
-    toolUrlFetchEnabled: true,
-    toolUrlFetchAllowedDomains: [],
-    toolUrlFetchBlockedDomains: [],
-    toolRemindersEnabled: true,
-    toolRemindersMaxPerChat: 10,
-    proactiveMode: "off",
-    proactiveReactEnabled: true,
-    proactiveReactThreshold: 40,
-    proactiveWorldEnabled: true,
-    proactiveWorldThreshold: 50,
-    proactiveMemoryEnabled: true,
-    proactiveMemoryThreshold: 40,
-    proactiveSocialEnabled: true,
-    proactiveSocialThreshold: 35,
-    proactiveLogSilent: false,
-    ...overrides,
-  };
-}
-
 function createHarness(options?: {
   target?: ProviderTarget;
   settings?: Partial<RuntimeSettings>;
   endpointsEntry?: ModelEndpointsEntry;
 }) {
   const target = options?.target ?? "primary";
-  const settings = makeSettings(options?.settings);
+  const settings = makeDefaultSettings(options?.settings);
   const endpointsMap = new Map<string, ModelEndpointsEntry>();
   if (options?.endpointsEntry) {
     const modelId =
@@ -345,160 +56,29 @@ function createHarness(options?: {
         : settings.model;
     endpointsMap.set(modelId, options.endpointsEntry);
   }
-
-  const updateCalls: Array<{ key: string; value: unknown }> = [];
   const loadCalls: Array<{ model: string; force?: boolean | undefined }> = [];
   let root: MockElement | undefined;
 
-  const ctx: ScreenContext = {
-    data: {
-      status: {
-        appVersion: "0.1.0",
-        bunVersion: "1.4.5",
-        startedAt: 0,
-        uptimeSeconds: 10,
-        ownerId: 1,
-        webAppUrl: "https://demo.vesper.local",
-        databasePath: ":memory:",
-        dbSizeBytes: 1024,
-        bot: {
-          id: 99,
-          username: "vesper_bot",
-          firstName: "Vesper",
-          canJoinGroups: true,
-          canReadAllGroupMessages: true,
-        },
-        stats: {
-          threadCount: 0,
-          eventCount: 0,
-          attachmentCount: 0,
-          activeCompactionCount: 0,
-        },
-      },
-      saved: { ...settings },
-      draft: settings,
-      defaults: makeSettings(),
-      overriddenKeys: [],
-      coreInstructions: "",
-      threads: [],
-      knownUsers: [],
-      threadDetails: new Map(),
-      modelCatalog: [],
-      modelCatalogStatus: "idle",
-      transcriptionModels: [],
-      transcriptionModelsStatus: "idle",
-      modelEndpointsByModel: endpointsMap,
-      karmaSummary: {
-        trackedCount: 0,
-        warningCount: 0,
-        cooldownCount: 0,
-        blockedCount: 0,
-      },
-      karmaUsers: [],
-      karmaUsersLoaded: false,
-      karmaUsersLoading: false,
-      karmaUsersError: null,
-      decisionModels: [],
-      decisionModelsAvailable: false,
-      decisionModelsLoading: false,
-      karmaUserDetails: {},
-      karmaUserDetailLoading: null,
-      karmaUserDetailError: null,
-      karmaUserBusy: false,
-      toolsSummary: {
-        enabled: true,
-        activeBuiltinCount: 3,
-        mcpServerCount: 0,
-        activeMcpServerCount: 0,
-        activeMcpToolCount: 0,
-        mcpErrorCount: 0,
-        pendingReminderCount: 0,
-      },
-      mcpServers: null,
-      mcpServersLoaded: false,
-      mcpServersLoading: false,
-      mcpServersError: null,
-      reminders: null,
-      remindersLoading: false,
-      remindersError: null,
-      mcpBusy: false,
-      mcpTestingId: null,
-      reminderBusyId: null,
-      proactiveSummary: {
-        configured: false,
-        totalEvaluated: 0,
-        triggeredCount: 0,
-        errorCount: 0,
-        lastEvaluatedAt: null,
-        byAction: {
-          react: 0,
-          reply_world: 0,
-          reply_memory: 0,
-          reply_social: 0,
-        },
-      },
-      proactiveHealth: null,
-      proactiveTriggers: [],
-      proactiveFilter: "all",
-      proactiveLoaded: false,
-      proactiveLoading: false,
-      proactiveError: null,
-      proactiveBusy: false,
-    },
-    errors: {},
-    navigate: () => {},
-    updateDraft: (key, value, opts) => {
-      ctx.data.draft[key] = value;
-      updateCalls.push({ key, value });
-      if (opts?.rerender) {
-        root = renderProviderScreen(ctx, target) as unknown as MockElement;
-      }
-    },
-    updateDraftBatch: (patch, opts) => {
-      for (const [key, value] of Object.entries(patch)) {
-        (ctx.data.draft as unknown as Record<string, unknown>)[key] = value;
-        updateCalls.push({ key, value });
-      }
-      if (opts?.rerender) {
-        root = renderProviderScreen(ctx, target) as unknown as MockElement;
-      }
-    },
-    flushSave: () => {},
-    rerender: () => {
+  const { ctx, updates } = createMockScreenContext({
+    settings,
+    data: { modelEndpointsByModel: endpointsMap },
+    onRerender: () => {
       root = renderProviderScreen(ctx, target) as unknown as MockElement;
     },
-    showToast: () => {},
-    resetAllSettings: async () => {},
-    reapplyGroupSettings: async () => {},
-    refreshThreads: async () => {},
-    compactThread: async () => {},
-    clearThread: async () => {},
-    loadModelCatalog: async () => {},
-    loadTranscriptionModels: async () => {},
-    loadModelEndpoints: async (model, opts) => {
-      loadCalls.push({ model, force: opts?.force });
+    overrides: {
+      loadModelEndpoints: async (model, opts) => {
+        loadCalls.push({ model, force: opts?.force });
+      },
     },
-    loadKarmaUsers: async () => {},
-    loadDecisionModels: async () => {},
-    loadKarmaUserDetail: async () => {},
-    adjustKarmaUser: async () => true,
-    resetKarmaUser: async () => true,
-    loadMcpServers: async () => {},
-    createMcpServer: async () => ({ ok: false, error: "not mocked" }),
-    updateMcpServer: async () => ({ ok: false, error: "not mocked" }),
-    deleteMcpServer: async () => false,
-    testMcpServer: async () => null,
-    loadReminders: async () => {},
-    cancelReminder: async () => false,
-    loadProactiveTriggers: async () => {},
-    clearProactiveTriggers: async () => false,
-  };
+  });
 
   root = renderProviderScreen(ctx, target) as unknown as MockElement;
   return {
     ctx,
     getRoot: () => root!,
-    updateCalls,
+    get updateCalls() {
+      return updates.map(({ key, value }) => ({ key, value }));
+    },
     loadCalls,
   };
 }

@@ -1,3 +1,5 @@
+import type { RuntimeSettings } from "../settings-schema.ts";
+import type { ScreenContext } from "./screens/context-types.ts";
 import { haptics } from "./tg.ts";
 
 export type IconTone =
@@ -34,7 +36,7 @@ const ICON_SVG: Record<IconName, string> = {
   alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.5" r="0.6" fill="currentColor"/></svg>`,
 };
 
-const CHEVRON_SVG = `<svg class="tg-chevron" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 1.5L6.5 7l-5 5.5"/></svg>`;
+export const CHEVRON_SVG = `<svg class="tg-chevron" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 1.5L6.5 7l-5 5.5"/></svg>`;
 
 const CHECKMARK_SVG = `<svg class="tg-checkmark" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5l4 4 8-8.5"/></svg>`;
 
@@ -512,4 +514,192 @@ export function openSheet(
       }
     });
   }
+}
+
+export function parseIntOrNaN(raw: string): number {
+  const cleaned = raw.replace(/[,\s]/g, "");
+  return /^\d+$/.test(cleaned) ? Number(cleaned) : Number.NaN;
+}
+
+export function firstError(
+  errors: Record<string, string>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    if (errors[key]) {
+      return errors[key];
+    }
+  }
+  return undefined;
+}
+
+export function createHeaderRefreshButton(
+  loading: boolean,
+  onClick: () => void,
+  disabled = loading,
+): HTMLButtonElement {
+  const btn = el("button", "tg-text-btn", loading ? "Refreshing…" : "Refresh");
+  btn.type = "button";
+  btn.disabled = disabled;
+  btn.addEventListener("click", () => {
+    haptics.impactLight();
+    onClick();
+  });
+  return btn;
+}
+
+export function createEmptyRow(
+  text: string,
+  subtitleClassName = "tg-row-subtitle",
+): HTMLElement {
+  const row = el("div", "tg-row tg-row--empty");
+  row.appendChild(el("span", subtitleClassName, text));
+  return row;
+}
+
+export function createSkeletonRows(count = 3): HTMLElement[] {
+  return Array.from({ length: count }, () => {
+    const row = el("div", "tg-row");
+    const bar = el("div", "tg-skeleton-bar");
+    bar.style.width = "65%";
+    bar.style.height = "16px";
+    row.appendChild(bar);
+    return row;
+  });
+}
+
+export function createRemovableListRow(
+  label: string,
+  onRemove: () => void,
+  options?: {
+    monospace?: boolean | undefined;
+    removeAriaLabel?: string | undefined;
+  },
+): HTMLElement {
+  const row = el("div", "tg-row tg-list-item-row");
+  const main = el("div", "tg-row-main");
+  main.appendChild(
+    el(
+      "span",
+      options?.monospace ? "tg-row-label tg-row-label--mono" : "tg-row-label",
+      label,
+    ),
+  );
+  row.appendChild(main);
+
+  const removeBtn = el(
+    "button",
+    "tg-text-btn tg-text-btn--destructive",
+    "Remove",
+  );
+  removeBtn.type = "button";
+  removeBtn.setAttribute(
+    "aria-label",
+    options?.removeAriaLabel ?? `Remove ${label}`,
+  );
+  removeBtn.addEventListener("click", () => {
+    haptics.impactLight();
+    onRemove();
+  });
+  row.appendChild(removeBtn);
+  return row;
+}
+
+export function createAddRow(options: {
+  value: string;
+  placeholder: string;
+  buttonLabel: string;
+  ariaLabel?: string | undefined;
+  inputMode?: "text" | "numeric" | "decimal" | undefined;
+  fieldKey?: string | undefined;
+  error?: boolean | undefined;
+  disabled?: boolean | undefined;
+  disableSubmitWhenEmpty?: boolean | undefined;
+  onInput: (value: string) => void;
+  onSubmit: (value: string) => void;
+}): {
+  row: HTMLElement;
+  input: HTMLInputElement;
+  button: HTMLButtonElement;
+} {
+  const row = el("div", "tg-row tg-add-row");
+  const input = el(
+    "input",
+    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
+      options.error ? " tg-inline-input--error" : ""
+    }`,
+  );
+  input.type = "text";
+  if (options.inputMode) {
+    input.inputMode = options.inputMode;
+  }
+  input.placeholder = options.placeholder;
+  input.value = options.value;
+  input.disabled = Boolean(options.disabled);
+  input.autocapitalize = "off";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  if (options.ariaLabel) {
+    input.setAttribute("aria-label", options.ariaLabel);
+  }
+  if (options.fieldKey) {
+    input.dataset.fieldKey = options.fieldKey;
+  }
+
+  const button = el("button", "tg-primary-btn-sm", options.buttonLabel);
+  button.type = "button";
+  button.disabled =
+    Boolean(options.disabled) ||
+    (Boolean(options.disableSubmitWhenEmpty) &&
+      options.value.trim().length === 0);
+
+  input.addEventListener("input", () => {
+    if (options.disableSubmitWhenEmpty) {
+      button.disabled =
+        Boolean(options.disabled) || input.value.trim().length === 0;
+    }
+    options.onInput(input.value);
+  });
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      options.onSubmit(input.value);
+    }
+  });
+  button.addEventListener("click", () => {
+    options.onSubmit(input.value);
+  });
+
+  row.append(input, button);
+  return { row, input, button };
+}
+
+type NumericSettingKey = {
+  [K in keyof RuntimeSettings]: RuntimeSettings[K] extends number ? K : never;
+}[keyof RuntimeSettings];
+
+export function createNumericSettingRow(
+  ctx: ScreenContext,
+  options: {
+    label: string;
+    key: NumericSettingKey;
+    unit: string;
+    onAfterChange?: ((val: number) => void) | undefined;
+  },
+): HTMLElement {
+  const val = ctx.data.draft[options.key];
+  return createInputRow({
+    label: options.label,
+    fieldKey: options.key,
+    value: Number.isFinite(val) ? String(val) : "",
+    unit: options.unit,
+    inputMode: "numeric",
+    error: Boolean(ctx.errors[options.key]),
+    onInput: (raw) => {
+      const next = parseIntOrNaN(raw);
+      ctx.updateDraft(options.key, next);
+      options.onAfterChange?.(next);
+    },
+    onBlur: ctx.flushSave,
+  });
 }

@@ -18,12 +18,7 @@ export interface ProactiveProbabilities {
   reply_social: number;
 }
 
-export interface ProactiveThresholds {
-  react: number;
-  reply_world: number;
-  reply_memory: number;
-  reply_social: number;
-}
+export type ProactiveThresholds = ProactiveProbabilities;
 
 export interface ProactiveWindowMessage {
   msgId: number;
@@ -118,32 +113,14 @@ function unescapePromptQuote(value: string): string {
   return value.replace(/\\(["\\])/g, "$1");
 }
 
+const ESCAPED_PROMPT_QUOTE_RE = /^(?:[^"\\]|\\["\\])+$/;
+
 function countPrecedingBackslashes(value: string, index: number): number {
   let count = 0;
   for (let i = index - 1; i >= 0 && value[i] === "\\"; i -= 1) {
     count += 1;
   }
   return count;
-}
-
-function isValidEscapedPromptQuote(raw: string): boolean {
-  if (raw.length === 0) {
-    return false;
-  }
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!;
-    if (ch === '"') {
-      return false;
-    }
-    if (ch === "\\") {
-      const next = raw[i + 1];
-      if (next !== "\\" && next !== '"') {
-        return false;
-      }
-      i += 1;
-    }
-  }
-  return true;
 }
 
 function splitTrailingQuotedExcerpt(
@@ -160,11 +137,9 @@ function splitTrailingQuotedExcerpt(
     if (clause[i] === '"' && countPrecedingBackslashes(clause, i) % 2 === 0) {
       if (clause[i - 2] === ":" && clause[i - 1] === " ") {
         const rawQuote = clause.slice(i + 1, closeQuoteIndex);
-        if (isValidEscapedPromptQuote(rawQuote)) {
-          const prefix = clause.slice(0, i - 2);
-          if (prefix.length > 0) {
-            return { prefix, quote: unescapePromptQuote(rawQuote) };
-          }
+        const prefix = clause.slice(0, i - 2);
+        if (prefix.length > 0 && ESCAPED_PROMPT_QUOTE_RE.test(rawQuote)) {
+          return { prefix, quote: unescapePromptQuote(rawQuote) };
         }
       }
       return null;
@@ -294,48 +269,22 @@ function parseAnnotations(annotations: string): ParsedAnnotations | null {
   return null;
 }
 
-const LEADING_MEDIA_CUE_SPECS: ReadonlyArray<{
-  pattern: RegExp;
-  media: string | null;
-}> = [
-  {
-    pattern: /^\[(?:spoiler )?photo(?: \d+\/\d+)?\]\s*/i,
-    media: "photo",
-  },
-  {
-    pattern:
-      /^\[(?:(?:spoiler )?image(?: \d+\/\d+)?(?:: [^\]]+| \(preview\))?|image too large(?:: [^\]]+)?|unsupported image[^\]]*|document(?:: [^\]]+)?)\]\s*/i,
-    media: "file",
-  },
-  {
-    pattern: /^\[sticker\]\s*/i,
-    media: "sticker",
-  },
-  {
-    pattern: /^\[video\]\s*/i,
-    media: "video_file",
-  },
-  {
-    pattern: /^\[video note\]\s*/i,
-    media: "video_message",
-  },
-  {
-    pattern: /^\[GIF\]\s*/,
-    media: "animation",
-  },
-  {
-    pattern: /^\[audio\]\s*/i,
-    media: "audio_file",
-  },
-  {
-    pattern: /^\[voice message\]\s*/i,
-    media: "voice_message",
-  },
-  {
-    pattern:
-      /^\[(?:external )?replied (?:photo|sticker|image(?:: [^\]]+| \(preview\))?)\]\s*/i,
-    media: null,
-  },
+const LEADING_MEDIA_CUE_SPECS: ReadonlyArray<[RegExp, string | null]> = [
+  [/^\[(?:spoiler )?photo(?: \d+\/\d+)?\]\s*/i, "photo"],
+  [
+    /^\[(?:(?:spoiler )?image(?: \d+\/\d+)?(?:: [^\]]+| \(preview\))?|image too large(?:: [^\]]+)?|unsupported image[^\]]*|document(?:: [^\]]+)?)\]\s*/i,
+    "file",
+  ],
+  [/^\[sticker\]\s*/i, "sticker"],
+  [/^\[video\]\s*/i, "video_file"],
+  [/^\[video note\]\s*/i, "video_message"],
+  [/^\[GIF\]\s*/, "animation"],
+  [/^\[audio\]\s*/i, "audio_file"],
+  [/^\[voice message\]\s*/i, "voice_message"],
+  [
+    /^\[(?:external )?replied (?:photo|sticker|image(?:: [^\]]+| \(preview\))?)\]\s*/i,
+    null,
+  ],
 ];
 
 function stripLeadingMediaCues(rawBody: string): {
@@ -348,12 +297,10 @@ function stripLeadingMediaCues(rawBody: string): {
   let matched = true;
   while (matched && remaining.startsWith("[")) {
     matched = false;
-    for (const spec of LEADING_MEDIA_CUE_SPECS) {
-      const match = remaining.match(spec.pattern);
+    for (const [pattern, media] of LEADING_MEDIA_CUE_SPECS) {
+      const match = remaining.match(pattern);
       if (match) {
-        if (inferredMedia === null && spec.media !== null) {
-          inferredMedia = spec.media;
-        }
+        inferredMedia ??= media;
         remaining = remaining.slice(match[0].length);
         matched = true;
         break;
@@ -371,16 +318,13 @@ function matchSenderPrefix(
   if (!senderName) {
     return null;
   }
-  const candidates: string[] = [];
   const sanitized = sanitizePromptLabel(senderName);
-  if (sanitized.length > 0) {
-    candidates.push(sanitized);
-  }
-  if (senderName.length > 0 && senderName !== sanitized) {
-    candidates.push(senderName);
-  }
+  const candidates =
+    sanitized.length > 0 && sanitized !== senderName
+      ? [sanitized, senderName]
+      : [sanitized || senderName];
   for (const candidate of candidates) {
-    if (!content.startsWith(candidate)) {
+    if (!candidate || !content.startsWith(candidate)) {
       continue;
     }
     const rest = content.slice(candidate.length);
@@ -394,6 +338,17 @@ function matchSenderPrefix(
     }
   }
   return null;
+}
+
+function extractBodyAfterParen(
+  afterName: string,
+  closeIndex: number,
+): string | null {
+  const rest = afterName.slice(closeIndex + 1);
+  if (rest === "" || rest === ":") {
+    return "";
+  }
+  return rest.startsWith(": ") ? rest.slice(2) : null;
 }
 
 function parseStoredUserEventContent(
@@ -420,45 +375,27 @@ function parseStoredUserEventContent(
       const firstLineEnd =
         newlineIndex === -1 ? afterName.length : newlineIndex;
 
-      let firstValid: { parsed: ParsedAnnotations; body: string } | null = null;
-      let firstAnchored: { parsed: ParsedAnnotations; body: string } | null =
-        null;
-
+      let chosen: { parsed: ParsedAnnotations; body: string } | null = null;
       for (let closeIndex = 2; closeIndex < firstLineEnd; closeIndex += 1) {
         if (afterName[closeIndex] !== ")") {
           continue;
         }
-        let candidateBody: string | null = null;
-        if (closeIndex === afterName.length - 1) {
-          candidateBody = "";
-        } else if (
-          closeIndex === afterName.length - 2 &&
-          afterName[closeIndex + 1] === ":"
-        ) {
-          candidateBody = "";
-        } else if (afterName.startsWith(": ", closeIndex + 1)) {
-          candidateBody = afterName.slice(closeIndex + 3);
-        }
+        const candidateBody = extractBodyAfterParen(afterName, closeIndex);
         if (candidateBody === null) {
           continue;
         }
-
-        const candidateAnnotations = afterName.slice(2, closeIndex);
-        const parsed = parseAnnotations(candidateAnnotations);
+        const parsed = parseAnnotations(afterName.slice(2, closeIndex));
         if (!parsed) {
           continue;
         }
-
-        if (firstValid === null) {
-          firstValid = { parsed, body: candidateBody };
-        }
-        if (parsed.anchored) {
-          firstAnchored = { parsed, body: candidateBody };
-          break;
+        if (chosen === null || parsed.anchored) {
+          chosen = { parsed, body: candidateBody };
+          if (parsed.anchored) {
+            break;
+          }
         }
       }
 
-      const chosen = firstAnchored ?? firstValid;
       if (chosen) {
         parsedAnnotations = chosen.parsed;
         body = chosen.body;
@@ -466,33 +403,33 @@ function parseStoredUserEventContent(
     }
   }
 
-  const forwarded = parsedAnnotations?.forwarded ?? false;
-  const replyToText = hasReplyToId
-    ? (parsedAnnotations?.replyToText ?? null)
-    : null;
   const { text, inferredMedia } = stripLeadingMediaCues(body);
-
   return {
     text,
-    forwarded,
-    replyToText,
+    forwarded: parsedAnnotations?.forwarded ?? false,
+    replyToText: hasReplyToId ? (parsedAnnotations?.replyToText ?? null) : null,
     inferredMedia,
   };
 }
 
-function mapAttachmentKindToProactiveMedia(
-  kind: ImageAttachmentKind | null,
-): string | null {
-  switch (kind) {
-    case "photo":
-      return "photo";
-    case "sticker":
-      return "sticker";
-    case "document":
-    case "document_thumbnail":
-      return "file";
-    default:
-      return null;
+const ATTACHMENT_KIND_TO_PROACTIVE_MEDIA: Readonly<
+  Record<ImageAttachmentKind, string>
+> = {
+  photo: "photo",
+  sticker: "sticker",
+  document: "file",
+  document_thumbnail: "file",
+};
+
+function upsertWindowMessage(
+  messages: ProactiveWindowMessage[],
+  entry: ProactiveWindowMessage,
+): void {
+  const dupIndex = messages.findIndex((item) => item.msgId === entry.msgId);
+  if (dupIndex >= 0) {
+    messages[dupIndex] = entry;
+  } else {
+    messages.push(entry);
   }
 }
 
@@ -514,11 +451,22 @@ export function buildHydratedProactiveWindowMessages(
   const hydrated: ProactiveWindowMessage[] = [];
   const voiceTranscriptByMsgId = new Map<number, string>();
 
-  for (const event of events) {
-    if (event.role === "assistant") {
-      const msgId = event.telegramMessageId ?? -event.seq;
+  const setCachedTranscript = (
+    msgId: number,
+    transcript: string | null,
+  ): void => {
+    if (transcript && transcript.trim().length > 0) {
+      voiceTranscriptByMsgId.set(msgId, transcript);
+    } else {
       voiceTranscriptByMsgId.delete(msgId);
-      const entry: ProactiveWindowMessage = {
+    }
+  };
+
+  for (const event of events) {
+    const msgId = event.telegramMessageId ?? -event.seq;
+    if (event.role === "assistant") {
+      voiceTranscriptByMsgId.delete(msgId);
+      upsertWindowMessage(hydrated, {
         msgId,
         ts: Math.floor(event.createdAt / 1000),
         senderId: options.botId !== undefined ? String(options.botId) : "bot",
@@ -529,13 +477,7 @@ export function buildHydratedProactiveWindowMessages(
         media: null,
         stickerEmoji: null,
         forwarded: false,
-      };
-      const dupIndex = hydrated.findIndex((item) => item.msgId === msgId);
-      if (dupIndex >= 0) {
-        hydrated[dupIndex] = entry;
-      } else {
-        hydrated.push(entry);
-      }
+      });
       continue;
     }
 
@@ -551,20 +493,16 @@ export function buildHydratedProactiveWindowMessages(
         : null);
     const media = event.hasPrimaryVoice
       ? "voice_message"
-      : (mapAttachmentKindToProactiveMedia(event.primaryAttachmentKind) ??
-        parsed.inferredMedia);
-    const msgId = event.telegramMessageId ?? -event.seq;
+      : ((event.primaryAttachmentKind
+          ? ATTACHMENT_KIND_TO_PROACTIVE_MEDIA[event.primaryAttachmentKind]
+          : null) ?? parsed.inferredMedia);
 
     if (event.kind === "edit") {
       const effectiveVoiceTranscript = event.hasPrimaryVoice
         ? voiceTranscript
         : (voiceTranscript ?? voiceTranscriptByMsgId.get(msgId) ?? null);
       if (event.hasPrimaryVoice) {
-        if (voiceTranscript && voiceTranscript.trim().length > 0) {
-          voiceTranscriptByMsgId.set(msgId, voiceTranscript);
-        } else {
-          voiceTranscriptByMsgId.delete(msgId);
-        }
+        setCachedTranscript(msgId, voiceTranscript);
       }
       const target = hydrated.find((item) => item.msgId === msgId);
       if (target) {
@@ -579,41 +517,24 @@ export function buildHydratedProactiveWindowMessages(
       continue;
     }
 
-    if (voiceTranscript && voiceTranscript.trim().length > 0) {
-      voiceTranscriptByMsgId.set(msgId, voiceTranscript);
-    } else {
-      voiceTranscriptByMsgId.delete(msgId);
-    }
-    const mergedText = mergeTextWithVoiceTranscript(
-      parsed.text,
-      voiceTranscript,
-    );
-
-    const senderId =
-      event.senderId !== null
-        ? String(event.senderId)
-        : event.senderName && event.senderName.length > 0
-          ? event.senderName
-          : "unknown";
-    const entry: ProactiveWindowMessage = {
+    setCachedTranscript(msgId, voiceTranscript);
+    upsertWindowMessage(hydrated, {
       msgId,
       ts: Math.floor(event.createdAt / 1000),
-      senderId,
-      text: mergedText,
+      senderId:
+        event.senderId !== null
+          ? String(event.senderId)
+          : event.senderName && event.senderName.length > 0
+            ? event.senderName
+            : "unknown",
+      text: mergeTextWithVoiceTranscript(parsed.text, voiceTranscript),
       isBot: false,
       replyToId: event.replyToMessageId,
       replyToText: parsed.replyToText,
       media,
       stickerEmoji: null,
       forwarded: parsed.forwarded,
-    };
-
-    const dupIndex = hydrated.findIndex((item) => item.msgId === msgId);
-    if (dupIndex >= 0) {
-      hydrated[dupIndex] = entry;
-    } else {
-      hydrated.push(entry);
-    }
+    });
   }
 
   return hydrated.length > maxMessages
@@ -695,6 +616,33 @@ export class ProactiveWindowBuffer {
     );
   }
 
+  private setEntry(threadKey: string, entry: ProactiveThreadWindowEntry): void {
+    if (this.threads.has(threadKey)) {
+      this.threads.delete(threadKey);
+    } else if (this.threads.size >= this.maxThreads) {
+      const oldestKey = this.threads.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.threads.delete(oldestKey);
+      }
+    }
+    this.threads.set(threadKey, entry);
+  }
+
+  private getActiveEntry(
+    threadKey: string,
+    epoch: number,
+  ): ProactiveThreadWindowEntry | undefined {
+    const existing = this.threads.get(threadKey);
+    if (!existing) {
+      return undefined;
+    }
+    if (existing.epoch !== epoch) {
+      this.threads.delete(threadKey);
+      return undefined;
+    }
+    return existing;
+  }
+
   hasThread(threadKey: string, epoch = 0): boolean {
     const existing = this.threads.get(threadKey);
     return existing !== undefined && existing.epoch === epoch;
@@ -712,79 +660,39 @@ export class ProactiveWindowBuffer {
 
     const normalized: ProactiveWindowMessage[] = [];
     for (const message of messages) {
-      const copy: ProactiveWindowMessage = { ...message };
-      const dupIndex = normalized.findIndex(
-        (entry) => entry.msgId === copy.msgId,
-      );
-      if (dupIndex >= 0) {
-        normalized[dupIndex] = copy;
-      } else {
-        normalized.push(copy);
-      }
+      upsertWindowMessage(normalized, { ...message });
     }
-
     const bounded =
       normalized.length > this.maxMessagesPerThread
         ? normalized.slice(normalized.length - this.maxMessagesPerThread)
         : normalized;
 
-    if (existing) {
-      this.threads.delete(threadKey);
-      this.threads.set(threadKey, { epoch, messages: bounded });
-      return;
-    }
-
-    if (this.threads.size >= this.maxThreads) {
-      const oldestKey = this.threads.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.threads.delete(oldestKey);
-      }
-    }
-
-    this.threads.set(threadKey, { epoch, messages: bounded });
+    this.setEntry(threadKey, { epoch, messages: bounded });
   }
 
   push(threadKey: string, message: ProactiveWindowMessage, epoch = 0): void {
     const existing = this.threads.get(threadKey);
     const copy: ProactiveWindowMessage = { ...message };
 
-    if (existing) {
-      // Refresh LRU position.
-      this.threads.delete(threadKey);
-      this.threads.set(threadKey, existing);
-
-      if (existing.epoch !== epoch) {
-        existing.epoch = epoch;
-        existing.messages = [copy];
-        return;
-      }
-
-      const dupIndex = existing.messages.findIndex(
-        (entry) => entry.msgId === copy.msgId,
-      );
-      if (dupIndex >= 0) {
-        existing.messages[dupIndex] = copy;
-        return;
-      }
-
-      existing.messages.push(copy);
-      if (existing.messages.length > this.maxMessagesPerThread) {
-        existing.messages.splice(
-          0,
-          existing.messages.length - this.maxMessagesPerThread,
-        );
-      }
+    if (!existing) {
+      this.setEntry(threadKey, { epoch, messages: [copy] });
       return;
     }
 
-    if (this.threads.size >= this.maxThreads) {
-      const oldestKey = this.threads.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.threads.delete(oldestKey);
-      }
+    this.setEntry(threadKey, existing);
+    if (existing.epoch !== epoch) {
+      existing.epoch = epoch;
+      existing.messages = [copy];
+      return;
     }
 
-    this.threads.set(threadKey, { epoch, messages: [copy] });
+    upsertWindowMessage(existing.messages, copy);
+    if (existing.messages.length > this.maxMessagesPerThread) {
+      existing.messages.splice(
+        0,
+        existing.messages.length - this.maxMessagesPerThread,
+      );
+    }
   }
 
   updateMessageText(
@@ -793,15 +701,9 @@ export class ProactiveWindowBuffer {
     text: string,
     epoch = 0,
   ): void {
-    const existing = this.threads.get(threadKey);
-    if (!existing) {
-      return;
-    }
-    if (existing.epoch !== epoch) {
-      this.threads.delete(threadKey);
-      return;
-    }
-    const target = existing.messages.find((entry) => entry.msgId === msgId);
+    const target = this.getActiveEntry(threadKey, epoch)?.messages.find(
+      (entry) => entry.msgId === msgId,
+    );
     if (target) {
       target.text = text;
     }
@@ -813,30 +715,17 @@ export class ProactiveWindowBuffer {
     transcript: string,
     epoch = 0,
   ): void {
-    const existing = this.threads.get(threadKey);
-    if (!existing) {
-      return;
-    }
-    if (existing.epoch !== epoch) {
-      this.threads.delete(threadKey);
-      return;
-    }
-    const target = existing.messages.find((entry) => entry.msgId === msgId);
+    const target = this.getActiveEntry(threadKey, epoch)?.messages.find(
+      (entry) => entry.msgId === msgId,
+    );
     if (target) {
       target.text = mergeTextWithVoiceTranscript(target.text, transcript);
     }
   }
 
   getWindow(threadKey: string, epoch = 0): ProactiveWindowMessage[] {
-    const existing = this.threads.get(threadKey);
-    if (!existing) {
-      return [];
-    }
-    if (existing.epoch !== epoch) {
-      this.threads.delete(threadKey);
-      return [];
-    }
-    return existing.messages.map((entry) => ({ ...entry }));
+    const existing = this.getActiveEntry(threadKey, epoch);
+    return existing ? existing.messages.map((entry) => ({ ...entry })) : [];
   }
 
   clearThread(threadKey: string): void {
@@ -867,6 +756,33 @@ function buildTimeoutSignal(
   return AbortSignal.any([callerSignal, timeoutSignal]);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseOptionalStringField(
+  value: unknown,
+  fieldName: string,
+): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new Error(
+      `Invalid proactive predict response: ${fieldName} must be a string or null.`,
+    );
+  }
+  return nonEmptyTrimmedString(value);
+}
+
 function parseProbabilityField(
   record: Record<string, unknown>,
   key: ProactiveActiveAction,
@@ -884,33 +800,27 @@ function parsePredictResponse(
   raw: unknown,
   fallbackLatencyMs: number,
 ): ProactivePredictResult {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     throw new Error(
       "Invalid proactive predict response: expected a JSON object.",
     );
   }
-  const record = raw as Record<string, unknown>;
 
   if (
-    typeof record.action !== "string" ||
-    !VALID_PROACTIVE_ACTIONS.has(record.action)
+    typeof raw.action !== "string" ||
+    !VALID_PROACTIVE_ACTIONS.has(raw.action)
   ) {
     throw new Error(
-      `Invalid proactive predict response: unknown action "${String(record.action)}".`,
+      `Invalid proactive predict response: unknown action "${String(raw.action)}".`,
     );
   }
 
-  const rawProbs = record.probabilities;
-  if (
-    typeof rawProbs !== "object" ||
-    rawProbs === null ||
-    Array.isArray(rawProbs)
-  ) {
+  if (!isPlainObject(raw.probabilities)) {
     throw new Error(
       "Invalid proactive predict response: probabilities must be an object.",
     );
   }
-  const probRecord = rawProbs as Record<string, unknown>;
+  const probRecord = raw.probabilities;
   const probabilities: ProactiveProbabilities = {
     react: parseProbabilityField(probRecord, "react"),
     reply_world: parseProbabilityField(probRecord, "reply_world"),
@@ -918,23 +828,13 @@ function parsePredictResponse(
     reply_social: parseProbabilityField(probRecord, "reply_social"),
   };
 
-  const rawSkipped =
-    record.skippedReason !== undefined
-      ? record.skippedReason
-      : record.skipped_reason;
-  let skippedReason: string | null = null;
-  if (rawSkipped !== undefined && rawSkipped !== null) {
-    if (typeof rawSkipped !== "string") {
-      throw new Error(
-        "Invalid proactive predict response: skippedReason must be a string or null.",
-      );
-    }
-    const trimmed = rawSkipped.trim();
-    skippedReason = trimmed.length > 0 ? trimmed : null;
-  }
+  const skippedReason = parseOptionalStringField(
+    raw.skippedReason !== undefined ? raw.skippedReason : raw.skipped_reason,
+    "skippedReason",
+  );
 
   const rawLatency =
-    record.latencyMs !== undefined ? record.latencyMs : record.latency_ms;
+    raw.latencyMs !== undefined ? raw.latencyMs : raw.latency_ms;
   let latencyMs = fallbackLatencyMs;
   if (rawLatency !== undefined && rawLatency !== null) {
     if (
@@ -949,25 +849,31 @@ function parsePredictResponse(
     latencyMs = rawLatency;
   }
 
-  const rawVariant =
-    record.variant !== undefined ? record.variant : record.model_variant;
-  let variant: string | null = null;
-  if (rawVariant !== undefined && rawVariant !== null) {
-    if (typeof rawVariant !== "string") {
-      throw new Error(
-        "Invalid proactive predict response: variant must be a string or null.",
-      );
-    }
-    const trimmed = rawVariant.trim();
-    variant = trimmed.length > 0 ? trimmed : null;
-  }
+  const variant = parseOptionalStringField(
+    raw.variant !== undefined ? raw.variant : raw.model_variant,
+    "variant",
+  );
 
   return {
-    action: record.action as ProactiveAction,
+    action: raw.action as ProactiveAction,
     probabilities,
     skippedReason,
     latencyMs,
     variant,
+  };
+}
+
+function unhealthyHealthStatus(
+  latencyMs: number,
+  error: string,
+  variant: string | null = null,
+): ProactiveHealthStatus {
+  return {
+    configured: true,
+    available: false,
+    variant,
+    latencyMs,
+    error,
   };
 }
 
@@ -1061,31 +967,19 @@ export class HttpProactiveTriggerClient implements ProactiveTriggerClient {
     try {
       const response = await this.fetchFn(`${this.baseUrl}/health`, {
         method: "GET",
-        headers: {
-          Accept: "application/json",
-        },
+        headers: { Accept: "application/json" },
         signal: requestSignal,
       });
-
       const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
 
       if (!response.ok) {
         let errorDetail = `HTTP ${response.status}`;
         try {
           const errJson: unknown = await response.json();
-          if (
-            typeof errJson === "object" &&
-            errJson !== null &&
-            !Array.isArray(errJson)
-          ) {
-            const errRec = errJson as Record<string, unknown>;
+          if (isPlainObject(errJson)) {
             const msg =
-              typeof errRec.error === "string" && errRec.error.trim().length > 0
-                ? errRec.error.trim()
-                : typeof errRec.status === "string" &&
-                    errRec.status.trim().length > 0
-                  ? errRec.status.trim()
-                  : null;
+              nonEmptyTrimmedString(errJson.error) ??
+              nonEmptyTrimmedString(errJson.status);
             if (msg) {
               errorDetail = `HTTP ${response.status}: ${msg}`;
             }
@@ -1093,69 +987,37 @@ export class HttpProactiveTriggerClient implements ProactiveTriggerClient {
         } catch {
           // Ignore non-JSON error bodies.
         }
-        return {
-          configured: true,
-          available: false,
-          variant: null,
-          latencyMs,
-          error: errorDetail,
-        };
+        return unhealthyHealthStatus(latencyMs, errorDetail);
       }
 
       let rawJson: unknown;
       try {
         rawJson = await response.json();
       } catch {
-        return {
-          configured: true,
-          available: false,
-          variant: null,
-          latencyMs,
-          error: "Invalid JSON health response",
-        };
+        return unhealthyHealthStatus(latencyMs, "Invalid JSON health response");
       }
 
-      if (
-        typeof rawJson !== "object" ||
-        rawJson === null ||
-        Array.isArray(rawJson)
-      ) {
-        return {
-          configured: true,
-          available: false,
-          variant: null,
-          latencyMs,
-          error: "Malformed health response",
-        };
+      if (!isPlainObject(rawJson)) {
+        return unhealthyHealthStatus(latencyMs, "Malformed health response");
       }
 
-      const record = rawJson as Record<string, unknown>;
-      const rawVariant =
-        record.variant !== undefined ? record.variant : record.model_variant;
-      const variant =
-        typeof rawVariant === "string" && rawVariant.trim().length > 0
-          ? rawVariant.trim()
-          : null;
-
+      const variant = nonEmptyTrimmedString(
+        rawJson.variant !== undefined ? rawJson.variant : rawJson.model_variant,
+      );
       const explicitlyUnhealthy =
-        record.ok === false ||
-        record.available === false ||
-        (typeof record.status === "string" &&
-          record.status !== "ok" &&
-          record.status !== "healthy");
+        rawJson.ok === false ||
+        rawJson.available === false ||
+        (typeof rawJson.status === "string" &&
+          rawJson.status !== "ok" &&
+          rawJson.status !== "healthy");
 
       if (explicitlyUnhealthy) {
-        const rawError =
-          typeof record.error === "string" && record.error.trim().length > 0
-            ? record.error.trim()
-            : "Sidecar reported unhealthy status";
-        return {
-          configured: true,
-          available: false,
-          variant,
+        return unhealthyHealthStatus(
           latencyMs,
-          error: rawError,
-        };
+          nonEmptyTrimmedString(rawJson.error) ??
+            "Sidecar reported unhealthy status",
+          variant,
+        );
       }
 
       return {
@@ -1167,13 +1029,7 @@ export class HttpProactiveTriggerClient implements ProactiveTriggerClient {
       };
     } catch (error) {
       const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
-      return {
-        configured: true,
-        available: false,
-        variant: null,
-        latencyMs,
-        error: summarizeErrorMessage(error),
-      };
+      return unhealthyHealthStatus(latencyMs, summarizeErrorMessage(error));
     }
   }
 }

@@ -23,165 +23,68 @@ const BASE_SERVER: McpServerConnectionConfig = {
   timeoutMs: 10_000,
 };
 
-const mockCallFetch: FetchLike = async (_input, init) => {
-  const body = JSON.parse(String(init?.body)) as {
-    id?: number;
-    method: string;
-    params?: { name?: string };
+type RpcBody = {
+  id?: number;
+  method: string;
+  params?: {
+    cursor?: string;
+    name?: string;
+    arguments?: Record<string, unknown>;
   };
-  if (body.method === "initialize") {
-    return new Response(
-      JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  }
-  if (body.method === "notifications/initialized") {
-    return new Response(null, { status: 405 });
-  }
-  if (body.method === "tools/call") {
-    if (body.params?.name === "failing_tool") {
-      return new Response(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: body.id,
-          result: {
-            isError: true,
-            content: [{ type: "text", text: "Permission denied" }],
-          },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }
-    return new Response(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: body.id,
-        result: {
-          content: [
-            { type: "text", text: "Line one" },
-            { type: "resource", resource: { text: "Resource body" } },
-          ],
-        },
-      }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  }
-  return new Response("Not found", { status: 404 });
 };
 
-const mockAgentCallFetch: FetchLike = async (_input, init) => {
-  const body = JSON.parse(String(init?.body)) as {
-    id?: number;
-    method: string;
-    params?: { name?: string; arguments?: Record<string, unknown> };
-  };
-  if (body.method === "initialize") {
-    return new Response(
-      JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  }
-  if (body.method === "notifications/initialized") {
-    return new Response(null, { status: 204 });
-  }
-  return new Response(
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: body.id,
-      result: {
-        content: [
-          {
-            type: "text",
-            text: `Called ${body.params?.name} with ${JSON.stringify(body.params?.arguments)}`,
-          },
-        ],
-      },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
-};
+function rpcJson(
+  payload: Record<string, unknown>,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify({ jsonrpc: "2.0", ...payload }), {
+    status: 200,
+    headers: { "content-type": "application/json", ...extraHeaders },
+  });
+}
 
-const fetchWithOnlyNotifications: FetchLike = async (_input, init) => {
-  const body = JSON.parse(String(init?.body)) as {
-    id?: number;
-    method: string;
-  };
-  if (body.method === "initialize") {
-    const sse = [
-      "event: message",
-      `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } })}`,
-      "",
-      "event: message",
-      `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: { data: "working" } })}`,
-      "",
-    ].join("\n");
-    return new Response(sse, {
-      status: 200,
-      headers: { "content-type": "text/event-stream" },
-    });
-  }
-  return new Response("Not found", { status: 404 });
-};
-
-const fetchWithNotifsThenResult: FetchLike = async (_input, init) => {
-  const body = JSON.parse(String(init?.body)) as {
-    id?: number;
-    method: string;
-  };
-  if (body.method === "initialize") {
-    const sse = [
-      "event: message",
-      `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } })}`,
-      "",
-      "event: message",
-      `data: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { capabilities: {} } })}`,
-      "",
-    ].join("\n");
-    return new Response(sse, {
-      status: 200,
-      headers: { "content-type": "text/event-stream" },
-    });
-  }
-  if (body.method === "notifications/initialized") {
-    return new Response(null, { status: 202 });
-  }
-  return new Response(
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: body.id,
-      result: { content: [{ type: "text", text: "ok-after-notifs" }] },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
-};
-
-const fetchNullIdError: FetchLike = async () =>
-  new Response(
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32700, message: "Parse error" },
-    }),
-    { status: 200, headers: { "content-type": "application/json" } },
-  );
-
-const fetchSseNullIdError: FetchLike = async () => {
-  const sse = [
-    "event: message",
-    `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress" })}`,
-    "",
-    "event: message",
-    `data: ${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } })}`,
-    "",
-  ].join("\n");
+function sseResp(events: Record<string, unknown>[]): Response {
+  const sse = `${events
+    .map(
+      (e) =>
+        `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", ...e })}\n`,
+    )
+    .join("\n")}\n`;
   return new Response(sse, {
     status: 200,
     headers: { "content-type": "text/event-stream" },
   });
-};
+}
+
+function mockRpcFetch(
+  handler: (body: RpcBody, headers: Headers) => Response | undefined | void,
+  notifStatus = 202,
+): FetchLike {
+  return async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as RpcBody;
+    const custom = handler(body, new Headers(init?.headers));
+    if (custom) return custom;
+    if (body.method === "initialize")
+      return rpcJson({ id: body.id, result: {} });
+    if (body.method === "notifications/initialized") {
+      return new Response(null, { status: notifStatus });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+}
 
 function createDelayedFetch(delayMs: number): FetchLike {
-  return (_input, init) =>
+  const inner = mockRpcFetch((body) =>
+    body.method === "tools/list"
+      ? rpcJson({ id: body.id, result: { tools: [] } })
+      : body.method === "tools/call"
+        ? rpcJson({
+            id: body.id,
+            result: { content: [{ type: "text", text: "ok" }] },
+          })
+        : undefined,
+  );
+  return (input, init) =>
     new Promise<Response>((resolve, reject) => {
       const signal = init?.signal;
       if (signal?.aborted) {
@@ -189,44 +92,8 @@ function createDelayedFetch(delayMs: number): FetchLike {
         return;
       }
       const timer = setTimeout(() => {
-        const body = JSON.parse(String(init?.body)) as {
-          id?: number;
-          method: string;
-        };
-        if (body.method === "initialize") {
-          resolve(
-            new Response(
-              JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
-              {
-                status: 200,
-                headers: { "content-type": "application/json" },
-              },
-            ),
-          );
-          return;
-        }
-        if (body.method === "notifications/initialized") {
-          resolve(new Response(null, { status: 202 }));
-          return;
-        }
-        resolve(
-          new Response(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result:
-                body.method === "tools/list"
-                  ? { tools: [] }
-                  : { content: [{ type: "text", text: "ok" }] },
-            }),
-            {
-              status: 200,
-              headers: { "content-type": "application/json" },
-            },
-          ),
-        );
+        void Promise.resolve(inner(input, init)).then(resolve, reject);
       }, delayMs);
-
       signal?.addEventListener(
         "abort",
         () => {
@@ -241,11 +108,12 @@ function createDelayedFetch(delayMs: number): FetchLike {
 describe("sanitizeMcpToolName and isMcpToolAllowed", () => {
   test("sanitizes tool names, respects 64-char limit, and resolves collisions deterministically", () => {
     const used = new Set<string>();
-    const n1 = sanitizeMcpToolName("my-server", "issues.list/v1", used);
-    expect(n1).toBe("mcp__my-server__issues_list_v1");
-
-    const n2 = sanitizeMcpToolName("my-server", "issues.list/v1", used);
-    expect(n2).toBe("mcp__my-server__issues_list_v1_2");
+    expect(sanitizeMcpToolName("my-server", "issues.list/v1", used)).toBe(
+      "mcp__my-server__issues_list_v1",
+    );
+    expect(sanitizeMcpToolName("my-server", "issues.list/v1", used)).toBe(
+      "mcp__my-server__issues_list_v1_2",
+    );
 
     const longName = sanitizeMcpToolName(
       "very-long-server-identifier-name-here",
@@ -274,13 +142,7 @@ describe("discoverMcpTools and callMcpTool", () => {
       protocol: string | null;
     }> = [];
 
-    const fetchFn: FetchLike = async (_input, init) => {
-      const headers = new Headers(init?.headers);
-      const body = JSON.parse(String(init?.body)) as {
-        id?: number;
-        method: string;
-        params?: { cursor?: string; name?: string; arguments?: unknown };
-      };
+    const fetchFn = mockRpcFetch((body, headers) => {
       requests.push({
         method: body.method,
         sessionId: headers.get("mcp-session-id"),
@@ -289,81 +151,45 @@ describe("discoverMcpTools and callMcpTool", () => {
       });
 
       if (body.method === "initialize") {
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
+        return rpcJson(
+          {
             id: body.id,
             result: { protocolVersion: "2025-03-26", capabilities: {} },
-          }),
-          {
-            status: 200,
-            headers: {
-              "content-type": "application/json",
-              "mcp-session-id": "sess-42",
-            },
           },
+          { "mcp-session-id": "sess-42" },
         );
       }
-
-      if (body.method === "notifications/initialized") {
-        return new Response(null, { status: 202 });
-      }
-
       if (body.method === "tools/list") {
         if (!body.params?.cursor) {
-          return new Response(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: {
-                tools: [
-                  {
-                    name: "list_issues",
-                    description: "List issues",
-                    inputSchema: {
-                      type: "object",
-                      properties: { team: { type: "string" } },
-                    },
-                  },
-                ],
-                nextCursor: "page-2",
-              },
-            }),
-            {
-              status: 200,
-              headers: { "content-type": "application/json" },
-            },
-          );
-        }
-
-        // Second page delivered via SSE stream
-        const sse = [
-          "event: message",
-          `data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress" })}`,
-          "",
-          "event: message",
-          `data: ${JSON.stringify({
-            jsonrpc: "2.0",
+          return rpcJson({
             id: body.id,
             result: {
               tools: [
                 {
-                  name: "create_issue",
-                  description: "Create an issue",
+                  name: "list_issues",
+                  description: "List issues",
+                  inputSchema: {
+                    type: "object",
+                    properties: { team: { type: "string" } },
+                  },
                 },
               ],
+              nextCursor: "page-2",
             },
-          })}`,
-          "",
-        ].join("\n");
-        return new Response(sse, {
-          status: 200,
-          headers: { "content-type": "text/event-stream" },
-        });
+          });
+        }
+        return sseResp([
+          { method: "notifications/progress" },
+          {
+            id: body.id,
+            result: {
+              tools: [{ name: "create_issue", description: "Create an issue" }],
+            },
+          },
+        ]);
       }
-
-      return new Response("Not found", { status: 404 });
-    };
+      return undefined;
+    });
 
     const tools = await discoverMcpTools(BASE_SERVER, {
       fetchFn,
@@ -371,10 +197,7 @@ describe("discoverMcpTools and callMcpTool", () => {
     });
 
     expect(tools).toEqual([
-      {
-        name: "create_issue",
-        description: "Create an issue",
-      },
+      { name: "create_issue", description: "Create an issue" },
       {
         name: "list_issues",
         description: "List issues",
@@ -384,7 +207,6 @@ describe("discoverMcpTools and callMcpTool", () => {
         },
       },
     ]);
-
     expect(requests.map((r) => r.method)).toEqual([
       "initialize",
       "notifications/initialized",
@@ -398,51 +220,106 @@ describe("discoverMcpTools and callMcpTool", () => {
   });
 
   test("extracts text, resource, and error blocks from tools/call and caps output", async () => {
-    const ok = await callMcpTool(
-      BASE_SERVER,
-      "read_doc",
-      { id: "1" },
-      { fetchFn: mockCallFetch, lookupFn: publicLookup },
-    );
-    expect(ok).toBe("Line one\nResource body");
+    const fetchFn = mockRpcFetch((body) => {
+      if (body.method !== "tools/call") return undefined;
+      return body.params?.name === "failing_tool"
+        ? rpcJson({
+            id: body.id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: "Permission denied" }],
+            },
+          })
+        : rpcJson({
+            id: body.id,
+            result: {
+              content: [
+                { type: "text", text: "Line one" },
+                { type: "resource", resource: { text: "Resource body" } },
+              ],
+            },
+          });
+    }, 405);
 
-    const err = await callMcpTool(
-      BASE_SERVER,
-      "failing_tool",
-      {},
-      { fetchFn: mockCallFetch, lookupFn: publicLookup },
-    );
-    expect(err).toBe("MCP tool error: Permission denied");
+    expect(
+      await callMcpTool(
+        BASE_SERVER,
+        "read_doc",
+        { id: "1" },
+        { fetchFn, lookupFn: publicLookup },
+      ),
+    ).toBe("Line one\nResource body");
+
+    expect(
+      await callMcpTool(
+        BASE_SERVER,
+        "failing_tool",
+        {},
+        { fetchFn, lookupFn: publicLookup },
+      ),
+    ).toBe("MCP tool error: Permission denied");
   });
 
   test("ignores SSE server notifications before matching response and fails when only notifications are sent", async () => {
+    const onlyNotifs = mockRpcFetch((body) =>
+      body.method === "initialize"
+        ? sseResp([
+            { method: "notifications/progress", params: { progress: 1 } },
+            { method: "notifications/message", params: { data: "working" } },
+          ])
+        : undefined,
+    );
     await expect(
       discoverMcpTools(BASE_SERVER, {
-        fetchFn: fetchWithOnlyNotifications,
+        fetchFn: onlyNotifs,
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("did not contain a JSON-RPC message matching id 1");
 
-    const output = await callMcpTool(
-      BASE_SERVER,
-      "ping",
-      {},
-      { fetchFn: fetchWithNotifsThenResult, lookupFn: publicLookup },
-    );
-    expect(output).toBe("ok-after-notifs");
+    const notifsThenResult = mockRpcFetch((body) => {
+      if (body.method === "initialize") {
+        return sseResp([
+          { method: "notifications/progress", params: { progress: 1 } },
+          { id: body.id, result: { capabilities: {} } },
+        ]);
+      }
+      if (body.method === "tools/call") {
+        return rpcJson({
+          id: body.id,
+          result: { content: [{ type: "text", text: "ok-after-notifs" }] },
+        });
+      }
+      return undefined;
+    });
+    expect(
+      await callMcpTool(
+        BASE_SERVER,
+        "ping",
+        {},
+        { fetchFn: notifsThenResult, lookupFn: publicLookup },
+      ),
+    ).toBe("ok-after-notifs");
   });
 
   test("handles JSON-RPC error response with id: null", async () => {
     await expect(
       discoverMcpTools(BASE_SERVER, {
-        fetchFn: fetchNullIdError,
+        fetchFn: async () =>
+          rpcJson({
+            id: null,
+            error: { code: -32700, message: "Parse error" },
+          }),
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("MCP error (-32700) on initialize: Parse error");
 
     await expect(
       discoverMcpTools(BASE_SERVER, {
-        fetchFn: fetchSseNullIdError,
+        fetchFn: async () =>
+          sseResp([
+            { method: "notifications/progress" },
+            { id: null, error: { code: -32600, message: "Invalid Request" } },
+          ]),
         lookupFn: publicLookup,
       }),
     ).rejects.toThrow("MCP error (-32600) on initialize: Invalid Request");
@@ -478,17 +355,12 @@ describe("discoverMcpTools and callMcpTool", () => {
           authHeaderName: "Content-Type",
           authHeaderValue: "text/plain",
         },
-        {
-          fetchFn: mockCallFetch,
-          lookupFn: publicLookup,
-        },
+        { fetchFn: mockRpcFetch(() => undefined), lookupFn: publicLookup },
       ),
     ).rejects.toThrow("reserved");
   });
 
   test("enforces one shared operation deadline across multi-step discoverMcpTools and callMcpTool", async () => {
-    // Each step takes 45ms -> 3 steps = 135ms total > 90ms overall timeout
-    // (Would succeed if each step got a fresh 90ms budget!)
     await expect(
       discoverMcpTools(BASE_SERVER, {
         timeoutMs: 90,
@@ -515,15 +387,30 @@ describe("discoverMcpTools and callMcpTool", () => {
 describe("buildMcpAgentTools", () => {
   test("brands MCP tools with wireInputSchema, enforces allowlist, and triggers onSideEffect", async () => {
     let sideEffects = 0;
-
-    const server: McpServerConnectionConfig = {
-      ...BASE_SERVER,
-      toolAccessMode: "allowlist",
-      toolList: ["list_issues"],
-    };
+    const fetchFn = mockRpcFetch(
+      (body) =>
+        body.method === "tools/call"
+          ? rpcJson({
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: `Called ${body.params?.name} with ${JSON.stringify(body.params?.arguments)}`,
+                  },
+                ],
+              },
+            })
+          : undefined,
+      204,
+    );
 
     const agentTools = buildMcpAgentTools(
-      server,
+      {
+        ...BASE_SERVER,
+        toolAccessMode: "allowlist",
+        toolList: ["list_issues"],
+      },
       [
         {
           name: "list_issues",
@@ -534,13 +421,10 @@ describe("buildMcpAgentTools", () => {
             required: ["state"],
           },
         },
-        {
-          name: "delete_issue",
-          description: "Delete issue",
-        },
+        { name: "delete_issue", description: "Delete issue" },
       ],
       {
-        fetchFn: mockAgentCallFetch,
+        fetchFn,
         lookupFn: publicLookup,
         onSideEffect: () => {
           sideEffects++;
@@ -562,9 +446,9 @@ describe("buildMcpAgentTools", () => {
       properties: { state: { type: "string" } },
       required: ["state"],
     });
-
-    const out = (await wrapped.function.execute({ state: "open" })) as string;
-    expect(out).toBe('Called list_issues with {"state":"open"}');
+    expect(await wrapped.function.execute({ state: "open" })).toBe(
+      'Called list_issues with {"state":"open"}',
+    );
     expect(sideEffects).toBe(1);
   });
 });

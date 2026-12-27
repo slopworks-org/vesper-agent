@@ -15,10 +15,9 @@ import type {
   AdminMcpServersResponse,
   AdminModelEndpointsResponse,
   AdminModelsResponse,
-  AdminProactiveSummary,
   AdminProactiveTriggersResponse,
   AdminRemindersResponse,
-  AdminToolsSummary,
+  AdminStateResponse,
 } from "./types.ts";
 
 let demoHandle: DemoAdminServerHandle | undefined;
@@ -28,10 +27,37 @@ afterEach(async () => {
   demoHandle = undefined;
 });
 
+async function startDemoClient(empty = false) {
+  demoHandle = await startDemoAdminServer({ port: 0, empty });
+  const baseUrl = demoHandle.server.url;
+  const shimRes = await fetch(`${baseUrl}/assets/demo-shim.js`);
+  expect(shimRes.status).toBe(200);
+  const shim = await shimRes.text();
+  const initDataMatch = /initData:\s*"([^"]+)"/.exec(shim);
+  expect(initDataMatch).not.toBeNull();
+  const auth = `tma ${initDataMatch![1]!}`;
+
+  const getJson = async <T>(
+    path: string,
+    opts?: { method?: string; body?: unknown },
+  ): Promise<{ status: number; body: T; text: string }> => {
+    const headers: Record<string, string> = { Authorization: auth };
+    if (opts?.body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: opts?.method ?? "GET",
+      headers,
+      ...(opts?.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+    });
+    const text = await res.text();
+    return { status: res.status, body: JSON.parse(text) as T, text };
+  };
+
+  return { baseUrl, shim, getJson };
+}
+
 describe("startDemoAdminServer", () => {
   test("serves demo HTML with local Telegram shim and seeded realistic threads/settings", async () => {
-    demoHandle = await startDemoAdminServer({ port: 0 });
-    const baseUrl = demoHandle.server.url;
+    const { baseUrl, shim, getJson } = await startDemoClient();
 
     const htmlRes = await fetch(`${baseUrl}/`);
     expect(htmlRes.status).toBe(200);
@@ -39,45 +65,15 @@ describe("startDemoAdminServer", () => {
     expect(html).toContain("./assets/demo-shim.js");
     expect(html).not.toContain("https://telegram.org/js/telegram-web-app.js");
 
-    const shimRes = await fetch(`${baseUrl}/assets/demo-shim.js`);
-    expect(shimRes.status).toBe(200);
-    const shim = await shimRes.text();
     expect(shim).toContain("window.Telegram");
     expect(shim).toContain("initData");
     expect(shim).toContain("BackButton");
     expect(shim).not.toContain("tg-fallback-save");
     expect(shim).not.toContain("syncDemoMainBtn");
 
-    const initDataMatch = /initData:\s*"([^"]+)"/.exec(shim);
-    expect(initDataMatch).not.toBeNull();
-    const demoInitData = initDataMatch![1]!;
-
-    const stateRes = await fetch(`${baseUrl}/api/state`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(stateRes.status).toBe(200);
-    const state = (await stateRes.json()) as {
-      threads: Array<{ threadKey: string; isAllowed: boolean }>;
-      knownUsers: Array<{
-        userId: number;
-        senderName: string | null;
-        lastSeenAt: number;
-      }>;
-      settings: {
-        allowedChatIds: number[];
-        allowedUserIds: number[];
-        proactiveMode: string;
-      };
-      overriddenKeys: string[];
-      karmaSummary: {
-        trackedCount: number;
-        warningCount: number;
-        cooldownCount: number;
-        blockedCount: number;
-      };
-      toolsSummary?: AdminToolsSummary;
-      proactiveSummary?: AdminProactiveSummary;
-    };
+    const { status: stateStatus, body: state } =
+      await getJson<AdminStateResponse>("/api/state");
+    expect(stateStatus).toBe(200);
     expect(state.threads.length).toBe(4);
     expect(
       state.threads.some((t) => t.threadKey === DEMO_PRIMARY_THREAD_KEY),
@@ -99,114 +95,83 @@ describe("startDemoAdminServer", () => {
       blockedCount: 1,
     });
 
-    const karmaListRes = await fetch(`${baseUrl}/api/karma`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(karmaListRes.status).toBe(200);
-    const karmaList = (await karmaListRes.json()) as AdminKarmaListResponse;
-    expect(karmaList.summary).toEqual(state.karmaSummary);
-    expect(karmaList.users.map((u) => u.status)).toEqual([
+    const karmaList = await getJson<AdminKarmaListResponse>("/api/karma");
+    expect(karmaList.status).toBe(200);
+    expect(karmaList.body.summary).toEqual(state.karmaSummary);
+    expect(karmaList.body.users.map((u) => u.status)).toEqual([
       "blocked",
       "cooldown",
       "warning",
       "normal",
     ]);
 
-    const blockedUser = karmaList.users[0]!;
-    const karmaDetailRes = await fetch(
-      `${baseUrl}/api/karma/users/${blockedUser.userId}`,
-      { headers: { Authorization: `tma ${demoInitData}` } },
+    const karmaDetail = await getJson<AdminKarmaUserDetailResponse>(
+      `/api/karma/users/${karmaList.body.users[0]!.userId}`,
     );
-    expect(karmaDetailRes.status).toBe(200);
-    const karmaDetail =
-      (await karmaDetailRes.json()) as AdminKarmaUserDetailResponse;
-    expect(karmaDetail.tracked).toBe(true);
-    expect(karmaDetail.events.some((e) => e.kind === "cliff")).toBe(true);
+    expect(karmaDetail.status).toBe(200);
+    expect(karmaDetail.body.tracked).toBe(true);
+    expect(karmaDetail.body.events.some((e) => e.kind === "cliff")).toBe(true);
 
-    const decisionModelsRes = await fetch(`${baseUrl}/api/karma/models`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(decisionModelsRes.status).toBe(200);
-    const decisionModelsBody =
-      (await decisionModelsRes.json()) as AdminModelsResponse;
-    expect(decisionModelsBody.available).toBe(true);
-    expect(decisionModelsBody.models).toEqual([
+    const decisionModels =
+      await getJson<AdminModelsResponse>("/api/karma/models");
+    expect(decisionModels.status).toBe(200);
+    expect(decisionModels.body.available).toBe(true);
+    expect(decisionModels.body.models).toEqual([
       ...DEMO_OPENROUTER_DECISION_MODELS,
     ]);
 
-    const transcriptionModelsRes = await fetch(
-      `${baseUrl}/api/models/transcription`,
-      { headers: { Authorization: `tma ${demoInitData}` } },
+    const transcriptionModels = await getJson<AdminModelsResponse>(
+      "/api/models/transcription",
     );
-    expect(transcriptionModelsRes.status).toBe(200);
-    const transcriptionModelsBody =
-      (await transcriptionModelsRes.json()) as AdminModelsResponse;
-    expect(transcriptionModelsBody.available).toBe(true);
-    expect(transcriptionModelsBody.models).toEqual([
+    expect(transcriptionModels.status).toBe(200);
+    expect(transcriptionModels.body.available).toBe(true);
+    expect(transcriptionModels.body.models).toEqual([
       ...DEMO_OPENROUTER_TRANSCRIPTION_MODELS,
     ]);
 
-    const detailRes = await fetch(
-      `${baseUrl}/api/threads/${encodeURIComponent(DEMO_PRIMARY_THREAD_KEY)}`,
-      { headers: { Authorization: `tma ${demoInitData}` } },
-    );
-    expect(detailRes.status).toBe(200);
-    const detail = (await detailRes.json()) as {
+    const detail = await getJson<{
       thread: {
         activeArchive: { content: string } | null;
         activeEpisodes: unknown[];
         recentEvents: Array<{ content: string }>;
       };
-    };
-    expect(detail.thread.activeArchive).not.toBeNull();
-    expect(detail.thread.activeEpisodes.length).toBeGreaterThan(0);
+    }>(`/api/threads/${encodeURIComponent(DEMO_PRIMARY_THREAD_KEY)}`);
+    expect(detail.status).toBe(200);
+    expect(detail.body.thread.activeArchive).not.toBeNull();
+    expect(detail.body.thread.activeEpisodes.length).toBeGreaterThan(0);
     expect(
-      detail.thread.recentEvents.some((e) =>
+      detail.body.thread.recentEvents.some((e) =>
         e.content.includes("[voice 0:24]:"),
       ),
     ).toBe(true);
 
-    const modelsRes = await fetch(`${baseUrl}/api/models`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(modelsRes.status).toBe(200);
-    const modelsBody = (await modelsRes.json()) as AdminModelsResponse;
-    expect(modelsBody.available).toBe(true);
-    expect(modelsBody.models.length).toBe(DEMO_OPENROUTER_MODELS.length);
+    const models = await getJson<AdminModelsResponse>("/api/models");
+    expect(models.status).toBe(200);
+    expect(models.body.available).toBe(true);
+    expect(models.body.models.length).toBe(DEMO_OPENROUTER_MODELS.length);
     expect(
-      modelsBody.models.some((m) => m.id === "deepseek/deepseek-v4.1-flash"),
+      models.body.models.some((m) => m.id === "deepseek/deepseek-v4.1-flash"),
     ).toBe(true);
 
-    const badModelRes = await fetch(`${baseUrl}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `tma ${demoInitData}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ model: "unknown/not-in-demo-catalog" }),
-    });
-    expect(badModelRes.status).toBe(400);
-    const badModelBody = (await badModelRes.json()) as {
-      fieldErrors?: Record<string, string>;
-    };
-    expect(badModelBody.fieldErrors?.model).toBe(
+    const badModel = await getJson<{ fieldErrors?: Record<string, string> }>(
+      "/api/settings",
+      { method: "PATCH", body: { model: "unknown/not-in-demo-catalog" } },
+    );
+    expect(badModel.status).toBe(400);
+    expect(badModel.body.fieldErrors?.model).toBe(
       "Unknown OpenRouter model ID.",
     );
 
-    const endpointsRes = await fetch(
-      `${baseUrl}/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}`,
-      { headers: { Authorization: `tma ${demoInitData}` } },
+    const endpoints = await getJson<AdminModelEndpointsResponse>(
+      `/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}`,
     );
-    expect(endpointsRes.status).toBe(200);
-    const endpointsBody =
-      (await endpointsRes.json()) as AdminModelEndpointsResponse;
-    expect(endpointsBody.available).toBe(true);
-    expect(endpointsBody.endpoints.length).toBe(
+    expect(endpoints.status).toBe(200);
+    expect(endpoints.body.available).toBe(true);
+    expect(endpoints.body.endpoints.length).toBe(
       DEMO_OPENROUTER_ENDPOINTS["deepseek/deepseek-v4.1-flash"]!.length,
     );
-    expect(endpointsBody.endpoints[0]?.tag).toBe("modelrun/fp8");
+    expect(endpoints.body.endpoints[0]?.tag).toBe("modelrun/fp8");
 
-    // Seeded toolsSummary, MCP servers, offline test endpoint, and reminders
     expect(state.toolsSummary).toEqual({
       enabled: true,
       activeBuiltinCount: 3,
@@ -217,78 +182,60 @@ describe("startDemoAdminServer", () => {
       pendingReminderCount: 2,
     });
 
-    const mcpListRes = await fetch(`${baseUrl}/api/mcp/servers`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(mcpListRes.status).toBe(200);
-    const mcpListText = await mcpListRes.text();
-    expect(mcpListText).not.toContain("ghp_demoSecretToken");
-    const mcpList = JSON.parse(mcpListText) as AdminMcpServersResponse;
-    expect(mcpList.servers).toHaveLength(2);
-    const ghServer = mcpList.servers.find((s) => s.name === "GitHub Docs")!;
-    const linearServer = mcpList.servers.find(
+    const mcpList = await getJson<AdminMcpServersResponse>("/api/mcp/servers");
+    expect(mcpList.status).toBe(200);
+    expect(mcpList.text).not.toContain("ghp_demoSecretToken");
+    expect(mcpList.body.servers).toHaveLength(2);
+    const ghServer = mcpList.body.servers.find(
+      (s) => s.name === "GitHub Docs",
+    )!;
+    const linearServer = mcpList.body.servers.find(
       (s) => s.name === "Linear Workspace",
     )!;
-    expect(ghServer.hasAuthHeader).toBe(true);
-    expect(ghServer.authHeaderMasked).toBe("••••abcd");
-    expect(ghServer.activeToolCount).toBe(2);
+    expect(ghServer).toMatchObject({
+      hasAuthHeader: true,
+      authHeaderMasked: "••••abcd",
+      activeToolCount: 2,
+    });
     expect(ghServer.discoveredTools).toHaveLength(3);
     expect(linearServer.lastStatus).toBe("error");
     expect(linearServer.lastError).toBe("Connection timed out after 10000ms");
 
-    // Offline mock test recovers Linear Workspace to status "ok" with tools
-    const testLinearRes = await fetch(
-      `${baseUrl}/api/mcp/servers/${encodeURIComponent(linearServer.id)}/test`,
-      {
-        method: "POST",
-        headers: { Authorization: `tma ${demoInitData}` },
-      },
+    const testedLinear = await getJson<AdminMcpServerResponse>(
+      `/api/mcp/servers/${encodeURIComponent(linearServer.id)}/test`,
+      { method: "POST" },
     );
-    expect(testLinearRes.status).toBe(200);
-    const testedLinear = (
-      (await testLinearRes.json()) as AdminMcpServerResponse
-    ).server;
-    expect(testedLinear.lastStatus).toBe("ok");
-    expect(testedLinear.discoveredTools.length).toBeGreaterThan(0);
+    expect(testedLinear.status).toBe(200);
+    expect(testedLinear.body.server.lastStatus).toBe("ok");
+    expect(testedLinear.body.server.discoveredTools.length).toBeGreaterThan(0);
 
-    const remindersRes = await fetch(`${baseUrl}/api/reminders`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(remindersRes.status).toBe(200);
-    const remindersBody = (await remindersRes.json()) as AdminRemindersResponse;
-    expect(remindersBody.reminders).toHaveLength(2);
+    const reminders = await getJson<AdminRemindersResponse>("/api/reminders");
+    expect(reminders.status).toBe(200);
+    expect(reminders.body.reminders).toHaveLength(2);
 
-    // Seeded proactive mode, health, and trigger log across all 5 actions
     expect(state.settings.proactiveMode).toBe("shadow");
     expect(state.proactiveSummary).toMatchObject({
       configured: true,
       totalEvaluated: 5,
       triggeredCount: 4,
       errorCount: 0,
-      byAction: {
-        react: 1,
-        reply_world: 1,
-        reply_memory: 1,
-        reply_social: 1,
-      },
+      byAction: { react: 1, reply_world: 1, reply_memory: 1, reply_social: 1 },
     });
 
-    const proactiveRes = await fetch(`${baseUrl}/api/proactive/triggers`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(proactiveRes.status).toBe(200);
-    const proactiveBody =
-      (await proactiveRes.json()) as AdminProactiveTriggersResponse;
-    expect(proactiveBody.configured).toBe(true);
-    expect(proactiveBody.health).toEqual({
+    const proactive = await getJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+    );
+    expect(proactive.status).toBe(200);
+    expect(proactive.body.configured).toBe(true);
+    expect(proactive.body.health).toEqual({
       configured: true,
       available: true,
       variant: "rumodernbert-base",
       latencyMs: 38,
       error: null,
     });
-    expect(proactiveBody.triggers).toHaveLength(5);
-    expect(proactiveBody.triggers.map((t) => t.action)).toEqual([
+    expect(proactive.body.triggers).toHaveLength(5);
+    expect(proactive.body.triggers.map((t) => t.action)).toEqual([
       "reply_world",
       "reply_memory",
       "react",
@@ -298,38 +245,11 @@ describe("startDemoAdminServer", () => {
   });
 
   test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {
-    demoHandle = await startDemoAdminServer({ port: 0, empty: true });
-    const baseUrl = demoHandle.server.url;
+    const { getJson } = await startDemoClient(true);
 
-    const shimRes = await fetch(`${baseUrl}/assets/demo-shim.js`);
-    expect(shimRes.status).toBe(200);
-    const shim = await shimRes.text();
-    const initDataMatch = /initData:\s*"([^"]+)"/.exec(shim);
-    expect(initDataMatch).not.toBeNull();
-    const demoInitData = initDataMatch![1]!;
-
-    const stateRes = await fetch(`${baseUrl}/api/state`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(stateRes.status).toBe(200);
-    const state = (await stateRes.json()) as {
-      threads: unknown[];
-      knownUsers: unknown[];
-      settings: {
-        allowedChatIds: number[];
-        allowedUserIds: number[];
-        proactiveMode: string;
-      };
-      overriddenKeys: string[];
-      karmaSummary: {
-        trackedCount: number;
-        warningCount: number;
-        cooldownCount: number;
-        blockedCount: number;
-      };
-      toolsSummary?: AdminToolsSummary;
-      proactiveSummary?: AdminProactiveSummary;
-    };
+    const { status, body: state } =
+      await getJson<AdminStateResponse>("/api/state");
+    expect(status).toBe(200);
     expect(state.threads).toEqual([]);
     expect(state.knownUsers).toEqual([]);
     expect(state.settings.allowedChatIds).toEqual([]);
@@ -342,31 +262,20 @@ describe("startDemoAdminServer", () => {
       blockedCount: 0,
     });
 
-    const emptyKarmaRes = await fetch(`${baseUrl}/api/karma`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(emptyKarmaRes.status).toBe(200);
-    expect(await emptyKarmaRes.json()).toEqual({
-      summary: {
-        trackedCount: 0,
-        warningCount: 0,
-        cooldownCount: 0,
-        blockedCount: 0,
-      },
+    const emptyKarma = await getJson("/api/karma");
+    expect(emptyKarma.status).toBe(200);
+    expect(emptyKarma.body).toEqual({
+      summary: state.karmaSummary,
       users: [],
     });
 
-    const emptyMcpRes = await fetch(`${baseUrl}/api/mcp/servers`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(emptyMcpRes.status).toBe(200);
-    expect(await emptyMcpRes.json()).toEqual({ servers: [] });
+    const emptyMcp = await getJson("/api/mcp/servers");
+    expect(emptyMcp.status).toBe(200);
+    expect(emptyMcp.body).toEqual({ servers: [] });
 
-    const emptyRemRes = await fetch(`${baseUrl}/api/reminders`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(emptyRemRes.status).toBe(200);
-    expect(await emptyRemRes.json()).toEqual({ reminders: [] });
+    const emptyRem = await getJson("/api/reminders");
+    expect(emptyRem.status).toBe(200);
+    expect(emptyRem.body).toEqual({ reminders: [] });
 
     expect(state.settings.proactiveMode).toBe("off");
     expect(state.proactiveSummary).toEqual({
@@ -375,28 +284,21 @@ describe("startDemoAdminServer", () => {
       triggeredCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
-      byAction: {
-        react: 0,
-        reply_world: 0,
-        reply_memory: 0,
-        reply_social: 0,
-      },
+      byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },
     });
 
-    const emptyProactiveRes = await fetch(`${baseUrl}/api/proactive/triggers`, {
-      headers: { Authorization: `tma ${demoInitData}` },
-    });
-    expect(emptyProactiveRes.status).toBe(200);
-    const emptyProactiveBody =
-      (await emptyProactiveRes.json()) as AdminProactiveTriggersResponse;
-    expect(emptyProactiveBody.configured).toBe(false);
-    expect(emptyProactiveBody.health).toEqual({
+    const emptyProactive = await getJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+    );
+    expect(emptyProactive.status).toBe(200);
+    expect(emptyProactive.body.configured).toBe(false);
+    expect(emptyProactive.body.health).toEqual({
       configured: false,
       available: false,
       variant: null,
       latencyMs: null,
       error: null,
     });
-    expect(emptyProactiveBody.triggers).toEqual([]);
+    expect(emptyProactive.body.triggers).toEqual([]);
   });
 });

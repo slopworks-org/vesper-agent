@@ -1,10 +1,15 @@
-import type { Database, Statement } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import type {
   ProactiveAction,
   ProactiveProbabilities,
 } from "./proactive-trigger.ts";
+import {
+  clampInt,
+  normalizeOptionalText,
+  truncateCodePoints,
+} from "./sqlite-helpers.ts";
 
-export type ProactiveTriggerOutcome = "shadow" | "silent" | "skipped" | "error";
+type ProactiveTriggerOutcome = "shadow" | "silent" | "skipped" | "error";
 
 export interface RecordProactiveTriggerInput {
   threadKey: string;
@@ -100,6 +105,27 @@ interface SummaryRow {
   count_social: number | null;
 }
 
+type InsertTriggerParams = [
+  string,
+  number,
+  number | null,
+  string | null,
+  number | null,
+  number | null,
+  string | null,
+  string,
+  ProactiveAction,
+  ProactiveTriggerOutcome,
+  string | null,
+  number,
+  number,
+  number,
+  number,
+  number | null,
+  string | null,
+  number,
+];
+
 const DEFAULT_MAX_ENTRIES = 500;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
@@ -108,50 +134,17 @@ const MAX_REASON_CHARS = 240;
 
 function sanitizeExcerpt(value: string, maxChars: number): string {
   const cleaned = value
-    // Replace ASCII control characters and newlines with single spaces.
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-  if (cleaned.length === 0) {
-    return "";
-  }
-  const codePoints = Array.from(cleaned);
-  if (codePoints.length <= maxChars) {
-    return cleaned;
-  }
-  return codePoints.slice(0, maxChars).join("");
+  return cleaned.length === 0 ? "" : truncateCodePoints(cleaned, maxChars);
 }
 
-function normalizeOptionalText(
-  value: string | null | undefined,
-  maxChars?: number,
-): string | null {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  const cleaned =
-    maxChars !== undefined ? sanitizeExcerpt(value, maxChars) : value.trim();
-  return cleaned.length > 0 ? cleaned : null;
-}
+const normalizeProb = (v: number): number => (Number.isFinite(v) ? v : 0);
 
-function normalizeProb(value: number): number {
-  return Number.isFinite(value) ? value : 0;
-}
-
-function normalizeLatencyMs(value: number | null | undefined): number | null {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return null;
-  }
-  return Math.max(0, Math.round(value));
-}
-
-function clampListLimit(limit: number | undefined): number {
-  if (limit === undefined || !Number.isFinite(limit)) {
-    return DEFAULT_LIST_LIMIT;
-  }
-  return Math.min(MAX_LIST_LIMIT, Math.max(1, Math.trunc(limit)));
-}
+const normalizeLatencyMs = (v: number | null | undefined): number | null =>
+  v != null && Number.isFinite(v) ? Math.max(0, Math.round(v)) : null;
 
 function mapRow(row: ProactiveTriggerRow): ProactiveTriggerRecord {
   return {
@@ -183,49 +176,17 @@ export class ProactiveTriggerStore {
   private readonly db: Database;
   private readonly maxEntries: number;
   private readonly nowMs: () => number;
-
-  private readonly insertStmt: Statement<
-    ProactiveTriggerRow,
-    [
-      string,
-      number,
-      number | null,
-      string | null,
-      number | null,
-      number | null,
-      string | null,
-      string,
-      ProactiveAction,
-      ProactiveTriggerOutcome,
-      string | null,
-      number,
-      number,
-      number,
-      number,
-      number | null,
-      string | null,
-      number,
-    ]
+  private readonly stmts: ReturnType<
+    ProactiveTriggerStore["prepareStatements"]
   >;
-  private readonly pruneStmt: Statement<never, [number]>;
-  private readonly listAllStmt: Statement<ProactiveTriggerRow, [number]>;
-  private readonly listTriggeredStmt: Statement<ProactiveTriggerRow, [number]>;
-  private readonly listByThreadStmt: Statement<
-    ProactiveTriggerRow,
-    [string, number]
-  >;
-  private readonly listTriggeredByThreadStmt: Statement<
-    ProactiveTriggerRow,
-    [string, number]
-  >;
-  private readonly summaryStmt: Statement<SummaryRow, []>;
-  private readonly deleteAllStmt: Statement<never, []>;
 
   constructor(db: Database, options: ProactiveTriggerStoreOptions = {}) {
     this.db = db;
-    this.maxEntries = Math.max(
+    this.maxEntries = clampInt(
+      options.maxEntries,
       1,
-      Math.trunc(options.maxEntries ?? DEFAULT_MAX_ENTRIES),
+      Number.MAX_SAFE_INTEGER,
+      DEFAULT_MAX_ENTRIES,
     );
     this.nowMs = options.nowMs ?? (() => Date.now());
 
@@ -251,105 +212,65 @@ export class ProactiveTriggerStore {
         model_variant TEXT,
         created_at INTEGER NOT NULL
       );
-
       CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_created
         ON proactive_trigger_logs(created_at DESC, id DESC);
-
       CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_thread_created
         ON proactive_trigger_logs(thread_key, created_at DESC);
     `);
 
-    this.insertStmt = this.db.prepare(`
-      INSERT INTO proactive_trigger_logs (
-        thread_key,
-        chat_id,
-        topic_id,
-        chat_title,
-        telegram_message_id,
-        sender_id,
-        sender_name,
-        message_excerpt,
-        action,
-        outcome,
-        reason,
-        prob_react,
-        prob_world,
-        prob_memory,
-        prob_social,
-        latency_ms,
-        model_variant,
-        created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      RETURNING *
-    `);
+    this.stmts = this.prepareStatements(db);
+  }
 
-    this.pruneStmt = this.db.prepare(`
-      DELETE FROM proactive_trigger_logs
-      WHERE id NOT IN (
-        SELECT id
-        FROM proactive_trigger_logs
+  private prepareStatements(db: Database) {
+    return {
+      insert: db.prepare<ProactiveTriggerRow, InsertTriggerParams>(`
+        INSERT INTO proactive_trigger_logs (
+          thread_key, chat_id, topic_id, chat_title, telegram_message_id,
+          sender_id, sender_name, message_excerpt, action, outcome, reason,
+          prob_react, prob_world, prob_memory, prob_social,
+          latency_ms, model_variant, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING *
+      `),
+      prune: db.prepare<never, [number]>(`
+        DELETE FROM proactive_trigger_logs
+        WHERE id NOT IN (
+          SELECT id FROM proactive_trigger_logs
+          ORDER BY created_at DESC, id DESC LIMIT ?
+        )
+      `),
+      list: db.prepare<ProactiveTriggerRow, [string | null, number, number]>(`
+        SELECT * FROM proactive_trigger_logs
+        WHERE (?1 IS NULL OR thread_key = ?1)
+          AND (?2 = 0 OR action != 'silent' OR outcome = 'error')
         ORDER BY created_at DESC, id DESC
-        LIMIT ?
-      )
-    `);
-
-    this.listAllStmt = this.db.prepare(`
-      SELECT *
-      FROM proactive_trigger_logs
-      ORDER BY created_at DESC, id DESC
-      LIMIT ?
-    `);
-
-    this.listTriggeredStmt = this.db.prepare(`
-      SELECT *
-      FROM proactive_trigger_logs
-      WHERE action != 'silent' OR outcome = 'error'
-      ORDER BY created_at DESC, id DESC
-      LIMIT ?
-    `);
-
-    this.listByThreadStmt = this.db.prepare(`
-      SELECT *
-      FROM proactive_trigger_logs
-      WHERE thread_key = ?
-      ORDER BY created_at DESC, id DESC
-      LIMIT ?
-    `);
-
-    this.listTriggeredByThreadStmt = this.db.prepare(`
-      SELECT *
-      FROM proactive_trigger_logs
-      WHERE thread_key = ? AND (action != 'silent' OR outcome = 'error')
-      ORDER BY created_at DESC, id DESC
-      LIMIT ?
-    `);
-
-    this.summaryStmt = this.db.prepare(`
-      SELECT
-        COUNT(*) AS total_evaluated,
-        SUM(CASE WHEN action != 'silent' THEN 1 ELSE 0 END) AS triggered_count,
-        SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS error_count,
-        MAX(created_at) AS last_evaluated_at,
-        SUM(CASE WHEN action = 'react' THEN 1 ELSE 0 END) AS count_react,
-        SUM(CASE WHEN action = 'reply_world' THEN 1 ELSE 0 END) AS count_world,
-        SUM(CASE WHEN action = 'reply_memory' THEN 1 ELSE 0 END) AS count_memory,
-        SUM(CASE WHEN action = 'reply_social' THEN 1 ELSE 0 END) AS count_social
-      FROM proactive_trigger_logs
-    `);
-
-    this.deleteAllStmt = this.db.prepare("DELETE FROM proactive_trigger_logs");
+        LIMIT ?3
+      `),
+      summary: db.prepare<SummaryRow, []>(`
+        SELECT
+          COUNT(*) AS total_evaluated,
+          SUM(CASE WHEN action != 'silent' THEN 1 ELSE 0 END) AS triggered_count,
+          SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS error_count,
+          MAX(created_at) AS last_evaluated_at,
+          SUM(CASE WHEN action = 'react' THEN 1 ELSE 0 END) AS count_react,
+          SUM(CASE WHEN action = 'reply_world' THEN 1 ELSE 0 END) AS count_world,
+          SUM(CASE WHEN action = 'reply_memory' THEN 1 ELSE 0 END) AS count_memory,
+          SUM(CASE WHEN action = 'reply_social' THEN 1 ELSE 0 END) AS count_social
+        FROM proactive_trigger_logs
+      `),
+      deleteAll: db.prepare<never, []>("DELETE FROM proactive_trigger_logs"),
+    };
   }
 
   record(input: RecordProactiveTriggerInput): ProactiveTriggerRecord {
     const createdAt = input.createdAt ?? this.nowMs();
-    const messageExcerpt = sanitizeExcerpt(
-      input.messageExcerpt,
-      MAX_EXCERPT_CHARS,
-    );
+    const reason =
+      input.reason != null
+        ? normalizeOptionalText(sanitizeExcerpt(input.reason, MAX_REASON_CHARS))
+        : null;
 
     const row = this.db.transaction(() => {
-      const inserted = this.insertStmt.get(
+      const inserted = this.stmts.insert.get(
         input.threadKey,
         input.chatId,
         input.topicId ?? null,
@@ -357,10 +278,10 @@ export class ProactiveTriggerStore {
         input.telegramMessageId ?? null,
         input.senderId ?? null,
         normalizeOptionalText(input.senderName),
-        messageExcerpt,
+        sanitizeExcerpt(input.messageExcerpt, MAX_EXCERPT_CHARS),
         input.action,
         input.outcome,
-        normalizeOptionalText(input.reason, MAX_REASON_CHARS),
+        reason,
         normalizeProb(input.probabilities.react),
         normalizeProb(input.probabilities.reply_world),
         normalizeProb(input.probabilities.reply_memory),
@@ -372,7 +293,7 @@ export class ProactiveTriggerStore {
       if (!inserted) {
         throw new Error("Failed to insert proactive trigger log record.");
       }
-      this.pruneStmt.run(this.maxEntries);
+      this.stmts.prune.run(this.maxEntries);
       return inserted;
     })();
 
@@ -382,26 +303,23 @@ export class ProactiveTriggerStore {
   listRecent(
     options: ListProactiveTriggersOptions = {},
   ): ProactiveTriggerRecord[] {
-    const limit = clampListLimit(options.limit);
-    const threadKey = options.threadKey?.trim() || undefined;
-    const triggeredOnly = options.triggeredOnly === true;
-
-    let rows: ProactiveTriggerRow[];
-    if (threadKey !== undefined) {
-      rows = triggeredOnly
-        ? this.listTriggeredByThreadStmt.all(threadKey, limit)
-        : this.listByThreadStmt.all(threadKey, limit);
-    } else {
-      rows = triggeredOnly
-        ? this.listTriggeredStmt.all(limit)
-        : this.listAllStmt.all(limit);
-    }
-
-    return rows.map(mapRow);
+    const limit = clampInt(
+      options.limit,
+      1,
+      MAX_LIST_LIMIT,
+      DEFAULT_LIST_LIMIT,
+    );
+    return this.stmts.list
+      .all(
+        normalizeOptionalText(options.threadKey),
+        options.triggeredOnly === true ? 1 : 0,
+        limit,
+      )
+      .map(mapRow);
   }
 
   getSummary(): ProactiveLogSummary {
-    const row = this.summaryStmt.get();
+    const row = this.stmts.summary.get();
     return {
       totalEvaluated: row?.total_evaluated ?? 0,
       triggeredCount: row?.triggered_count ?? 0,
@@ -417,7 +335,6 @@ export class ProactiveTriggerStore {
   }
 
   clear(): number {
-    const result = this.deleteAllStmt.run();
-    return result.changes;
+    return this.stmts.deleteAll.run().changes;
   }
 }

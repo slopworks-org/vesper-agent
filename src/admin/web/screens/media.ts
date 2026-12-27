@@ -1,10 +1,12 @@
 import type { AdminModelInfo } from "../../types.ts";
 import {
   createInputRow,
+  createNumericSettingRow,
   createSection,
   createStepperRow,
   createToggleRow,
   el,
+  firstError,
 } from "../components.ts";
 import { createModelCombobox } from "../model-combobox.ts";
 import type { AppData } from "../state.ts";
@@ -35,14 +37,6 @@ function mbTextToBytes(raw: string): number {
     return Number.NaN;
   }
   return Math.round(Number(cleaned) * BYTES_PER_MIB);
-}
-
-function parseIntOrNaN(raw: string): number {
-  const cleaned = raw.replace(/[,\s]/g, "");
-  if (!/^\d+$/.test(cleaned)) {
-    return Number.NaN;
-  }
-  return Number(cleaned);
 }
 
 function buildMergedTranscriptionCatalog(
@@ -250,11 +244,12 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
   container.appendChild(voiceSection);
 
   // Per-request limits
-  const limitError =
-    ctx.errors.maxImagesPerRequest ??
-    ctx.errors.maxImageBytes ??
-    ctx.errors.maxTotalImageBytesPerRequest ??
-    ctx.errors.maxPhotoDimension;
+  const limitErrorKeys = [
+    "maxImagesPerRequest",
+    "maxImageBytes",
+    "maxTotalImageBytesPerRequest",
+    "maxPhotoDimension",
+  ] as const;
 
   container.appendChild(
     createSection({
@@ -293,72 +288,42 @@ export function renderMediaScreen(ctx: ScreenContext): HTMLElement {
           },
           onBlur: ctx.flushSave,
         }),
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Max Photo Dimension",
-          fieldKey: "maxPhotoDimension",
-          value: Number.isFinite(draft.maxPhotoDimension)
-            ? String(draft.maxPhotoDimension)
-            : "",
+          key: "maxPhotoDimension",
           unit: "px",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.maxPhotoDimension),
-          onInput: (val) => {
-            ctx.updateDraft("maxPhotoDimension", parseIntOrNaN(val));
-          },
-          onBlur: ctx.flushSave,
         }),
       ],
-      errorKeys: [
-        "maxImagesPerRequest",
-        "maxImageBytes",
-        "maxTotalImageBytesPerRequest",
-        "maxPhotoDimension",
-      ],
-      errorFooter: limitError,
+      errorKeys: limitErrorKeys,
+      errorFooter: firstError(ctx.errors, limitErrorKeys),
       footer:
         "Telegram caps downloads at 20 MB. Replied-to photos take priority.",
     }),
   );
 
   // Album Buffering
-  const albumError =
-    ctx.errors.mediaGroupDebounceMs ?? ctx.errors.mediaGroupMaxWaitMs;
+  const albumErrorKeys = [
+    "mediaGroupDebounceMs",
+    "mediaGroupMaxWaitMs",
+  ] as const;
 
   container.appendChild(
     createSection({
       header: "Album Buffering",
       rows: [
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Album Debounce",
-          fieldKey: "mediaGroupDebounceMs",
-          value: Number.isFinite(draft.mediaGroupDebounceMs)
-            ? String(draft.mediaGroupDebounceMs)
-            : "",
+          key: "mediaGroupDebounceMs",
           unit: "ms",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.mediaGroupDebounceMs),
-          onInput: (val) => {
-            ctx.updateDraft("mediaGroupDebounceMs", parseIntOrNaN(val));
-          },
-          onBlur: ctx.flushSave,
         }),
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Album Max Wait",
-          fieldKey: "mediaGroupMaxWaitMs",
-          value: Number.isFinite(draft.mediaGroupMaxWaitMs)
-            ? String(draft.mediaGroupMaxWaitMs)
-            : "",
+          key: "mediaGroupMaxWaitMs",
           unit: "ms",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.mediaGroupMaxWaitMs),
-          onInput: (val) => {
-            ctx.updateDraft("mediaGroupMaxWaitMs", parseIntOrNaN(val));
-          },
-          onBlur: ctx.flushSave,
         }),
       ],
-      errorKeys: ["mediaGroupDebounceMs", "mediaGroupMaxWaitMs"],
-      errorFooter: albumError,
+      errorKeys: albumErrorKeys,
+      errorFooter: firstError(ctx.errors, albumErrorKeys),
       footer: "Wait window to group multi-photo albums into one turn.",
     }),
   );

@@ -3,29 +3,19 @@ import type { AdminProactiveTriggerRecord } from "../../types.ts";
 import {
   createActionRow,
   createChipRow,
+  createEmptyRow,
+  createHeaderRefreshButton,
   createInfoRow,
   createRadioRow,
   createSection,
   createStepperRow,
   createToggleRow,
   el,
+  firstError,
   type ValueTone,
 } from "../components.ts";
 import { formatRelativeTime, type ProactiveTriggerFilter } from "../state.ts";
-import { haptics } from "../tg.ts";
 import type { ScreenContext } from "./context-types.ts";
-
-function firstError(
-  errors: Record<string, string>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    if (errors[key]) {
-      return errors[key];
-    }
-  }
-  return undefined;
-}
 
 function getTriggerBadge(item: AdminProactiveTriggerRecord): {
   label: string;
@@ -96,18 +86,13 @@ function createScoresLine(item: AdminProactiveTriggerRecord): HTMLElement {
 }
 
 function createRefreshButton(ctx: ScreenContext): HTMLButtonElement {
-  const btn = el(
-    "button",
-    "tg-text-btn",
-    ctx.data.proactiveLoading ? "Refreshing…" : "Refresh",
+  return createHeaderRefreshButton(
+    ctx.data.proactiveLoading,
+    () => {
+      void ctx.loadProactiveTriggers(true);
+    },
+    ctx.data.proactiveLoading || ctx.data.proactiveBusy,
   );
-  btn.type = "button";
-  btn.disabled = ctx.data.proactiveLoading || ctx.data.proactiveBusy;
-  btn.addEventListener("click", () => {
-    haptics.impactLight();
-    void ctx.loadProactiveTriggers(true);
-  });
-  return btn;
 }
 
 const TRIGGER_HEAD_CONFIGS: ReadonlyArray<{
@@ -415,30 +400,23 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
   }
 
   if (proactiveLoading && (!proactiveLoaded || visibleTriggers.length === 0)) {
-    const loadingRow = el("div", "tg-row tg-row--empty");
-    loadingRow.appendChild(
-      el("span", "tg-row-subtitle", "Loading trigger log…"),
-    );
-    logRows.push(loadingRow);
+    logRows.push(createEmptyRow("Loading trigger log…"));
   } else if (proactiveError && !proactiveLoaded) {
-    const errRow = el("div", "tg-row tg-row--empty");
-    errRow.appendChild(
-      el("span", "tg-row-subtitle tg-row-value--destructive", proactiveError),
+    logRows.push(
+      createEmptyRow(
+        proactiveError,
+        "tg-row-subtitle tg-row-value--destructive",
+      ),
     );
-    logRows.push(errRow);
   } else if (visibleTriggers.length === 0) {
-    const emptyRow = el("div", "tg-row tg-row--empty");
-    emptyRow.appendChild(
-      el(
-        "span",
-        "tg-row-subtitle",
+    logRows.push(
+      createEmptyRow(
         proactiveFilter === "triggered" &&
           (proactiveTriggers.length > 0 || proactiveSummary.totalEvaluated > 0)
           ? "No triggered evaluations in the recent log."
           : "No trigger evaluations logged yet.",
       ),
     );
-    logRows.push(emptyRow);
   } else {
     for (const item of visibleTriggers) {
       const entry = el("div", "tg-event-item");

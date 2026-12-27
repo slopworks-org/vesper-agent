@@ -1,52 +1,67 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { ReminderStore } from "./reminder-store.ts";
+import { type CreateReminderInput, ReminderStore } from "./reminder-store.ts";
 
 const BASE_NOW = 1_750_000_000_000;
 
-function createTestStore(initialNow = BASE_NOW) {
-  let now = initialNow;
+function withStore(
+  fn: (
+    store: ReminderStore,
+    tick: (ms?: number) => number,
+    add: (
+      message: string,
+      dueOffsetMs: number,
+      extra?: Partial<CreateReminderInput>,
+      maxPendingPerChat?: number,
+    ) => ReturnType<ReminderStore["create"]>,
+  ) => void,
+): void {
+  let now = BASE_NOW;
   const db = new Database(":memory:");
-  const store = new ReminderStore(db, () => now);
-  return {
-    db,
-    store,
-    advance(ms: number) {
-      now += ms;
-      return now;
-    },
-    getNow() {
-      return now;
-    },
-  };
+  try {
+    const store = new ReminderStore(db, () => now);
+    fn(
+      store,
+      (ms = 0) => (now += ms),
+      (message, dueOffsetMs, extra, maxPendingPerChat) =>
+        store.create(
+          {
+            threadKey: "-100:0",
+            chatId: -100,
+            message,
+            dueAt: BASE_NOW + dueOffsetMs,
+            ...extra,
+          },
+          maxPendingPerChat,
+        ),
+    );
+  } finally {
+    db.close();
+  }
 }
 
 describe("ReminderStore", () => {
   test("creates, retrieves, lists, and counts pending reminders while enforcing per-chat cap", () => {
-    const { db, store } = createTestStore();
-    try {
-      const r1 = store.create(
+    withStore((store, _tick, add) => {
+      const r1 = add(
+        "Check deployment",
+        120_000,
         {
-          threadKey: "-100:0",
-          chatId: -100,
           topicId: null,
           replyToMessageId: 10,
           createdByUserId: 42,
           createdByName: "Alice",
-          message: "Check deployment",
-          dueAt: BASE_NOW + 120_000,
         },
         2,
       );
-      const r2 = store.create(
+      const r2 = add(
+        "Standup",
+        60_000,
         {
           threadKey: "-100:5",
-          chatId: -100,
           topicId: 5,
           createdByUserId: 99,
           createdByName: "Bob",
-          message: "Standup",
-          dueAt: BASE_NOW + 60_000,
         },
         2,
       );
@@ -57,26 +72,15 @@ describe("ReminderStore", () => {
       expect(store.countPendingAll()).toBe(2);
 
       // Third reminder in same chat exceeds cap of 2
-      expect(() =>
-        store.create(
-          {
-            threadKey: "-100:0",
-            chatId: -100,
-            message: "Too many",
-            dueAt: BASE_NOW + 180_000,
-          },
-          2,
-        ),
-      ).toThrow("limit of 2 pending reminders");
+      expect(() => add("Too many", 180_000, {}, 2)).toThrow(
+        "limit of 2 pending reminders",
+      );
 
       // Another chat still succeeds
-      const r3 = store.create(
-        {
-          threadKey: "-200:0",
-          chatId: -200,
-          message: "Other chat",
-          dueAt: BASE_NOW + 90_000,
-        },
+      const r3 = add(
+        "Other chat",
+        90_000,
+        { threadKey: "-200:0", chatId: -200 },
         2,
       );
       expect(store.countPendingAll()).toBe(3);
@@ -90,119 +94,78 @@ describe("ReminderStore", () => {
         r3.id,
         r1.id,
       ]);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("enforces thread isolation and creator/owner permissions on cancel", () => {
-    const { db, store } = createTestStore();
-    try {
-      const reminder = store.create({
+    withStore((store, _tick, add) => {
+      const r = add("Ping team", 60_000, {
         threadKey: "-100:1",
-        chatId: -100,
         topicId: 1,
         createdByUserId: 10,
         createdByName: "Alice",
-        message: "Ping team",
-        dueAt: BASE_NOW + 60_000,
       });
 
-      // Wrong thread -> not_found
+      // Wrong thread -> not_found; different user -> forbidden; owner override -> ok; repeat -> not_pending
       expect(
-        store.cancel(reminder.id, {
-          threadKey: "-100:2",
-          requesterUserId: 10,
-        }),
+        store.cancel(r.id, { threadKey: "-100:2", requesterUserId: 10 }),
       ).toEqual({ cancelled: false, reason: "not_found" });
-
-      // Different user without allowAnyUser -> forbidden
       expect(
-        store.cancel(reminder.id, {
-          threadKey: "-100:1",
-          requesterUserId: 20,
-        }),
+        store.cancel(r.id, { threadKey: "-100:1", requesterUserId: 20 }),
       ).toEqual({ cancelled: false, reason: "forbidden" });
-
-      // Owner override succeeds
       expect(
-        store.cancel(reminder.id, {
+        store.cancel(r.id, {
           threadKey: "-100:1",
           requesterUserId: 20,
           allowAnyUser: true,
         }),
       ).toEqual({ cancelled: true });
-
-      // Cancelling again -> not_pending
       expect(
-        store.cancel(reminder.id, {
-          threadKey: "-100:1",
-          requesterUserId: 10,
-        }),
+        store.cancel(r.id, { threadKey: "-100:1", requesterUserId: 10 }),
       ).toEqual({ cancelled: false, reason: "not_pending" });
-
-      expect(store.getById(reminder.id)?.status).toBe("cancelled");
-    } finally {
-      db.close();
-    }
+      expect(store.getById(r.id)?.status).toBe("cancelled");
+    });
   });
 
   test("claims due reminders atomically, recovers stale sending rows, and updates terminal states", () => {
-    const { db, store, advance, getNow } = createTestStore();
-    try {
-      const r1 = store.create({
-        threadKey: "-1:0",
-        chatId: -1,
-        message: "First",
-        dueAt: BASE_NOW + 10_000,
-      });
-      const r2 = store.create({
-        threadKey: "-1:0",
-        chatId: -1,
-        message: "Second",
-        dueAt: BASE_NOW + 20_000,
-      });
-      const r3 = store.create({
-        threadKey: "-1:0",
-        chatId: -1,
-        message: "Future",
-        dueAt: BASE_NOW + 90_000,
-      });
+    withStore((store, tick, add) => {
+      const chat = { threadKey: "-1:0", chatId: -1 };
+      const r1 = add("First", 10_000, chat);
+      const r2 = add("Second", 20_000, chat);
+      const r3 = add("Future", 90_000, chat);
 
-      advance(25_000);
-      const claimed = store.claimDue(getNow(), 10);
+      tick(25_000);
+      const claimed = store.claimDue(tick(), 10);
       expect(claimed.map((r) => r.id)).toEqual([r1.id, r2.id]);
       expect(claimed.every((r) => r.status === "sending")).toBe(true);
-
-      // Re-claiming immediately returns empty since rows are now 'sending'
-      expect(store.claimDue(getNow(), 10)).toEqual([]);
+      expect(store.claimDue(tick(), 10)).toEqual([]);
 
       // Mark r1 sent, leave r2 stuck in sending
-      store.markSent(r1.id, getNow());
-      expect(store.getById(r1.id)?.status).toBe("sent");
-      expect(store.getById(r1.id)?.deliveredAt).toBe(getNow());
+      store.markSent(r1.id, tick());
+      expect(store.getById(r1.id)).toMatchObject({
+        status: "sent",
+        deliveredAt: tick(),
+      });
 
-      // Stale recovery before threshold does not reset recent sending
-      expect(store.recoverStaleSending(getNow() - 1_000)).toBe(0);
-
-      // Advance past stale window -> r2 recovers to pending
-      advance(60_000);
-      expect(store.recoverStaleSending(getNow() - 30_000)).toBe(1);
+      // Stale recovery before threshold does not reset recent sending; past stale window recovers r2
+      expect(store.recoverStaleSending(tick() - 1_000)).toBe(0);
+      tick(60_000);
+      expect(store.recoverStaleSending(tick() - 30_000)).toBe(1);
       expect(store.getById(r2.id)?.status).toBe("pending");
 
       // Re-claim and mark failed / cancelled
-      const reclaimed = store.claimDue(getNow(), 10);
-      expect(reclaimed.map((r) => r.id)).toEqual([r2.id]);
+      expect(store.claimDue(tick(), 10).map((r) => r.id)).toEqual([r2.id]);
       store.markFailed(r2.id, "Telegram 403 forbidden");
-      expect(store.getById(r2.id)?.status).toBe("failed");
-      expect(store.getById(r2.id)?.errorMessage).toBe("Telegram 403 forbidden");
+      expect(store.getById(r2.id)).toMatchObject({
+        status: "failed",
+        errorMessage: "Telegram 403 forbidden",
+      });
 
-      // Mark r3 cancelled with reason
       store.markCancelled(r3.id, "Chat no longer allowed");
-      expect(store.getById(r3.id)?.status).toBe("cancelled");
-      expect(store.getById(r3.id)?.errorMessage).toBe("Chat no longer allowed");
-    } finally {
-      db.close();
-    }
+      expect(store.getById(r3.id)).toMatchObject({
+        status: "cancelled",
+        errorMessage: "Chat no longer allowed",
+      });
+    });
   });
 });

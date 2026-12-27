@@ -1,8 +1,10 @@
 import {
+  CHEVRON_SVG,
   createActionRow,
   createIconSvg,
   createInfoRow,
   createSection,
+  createSkeletonRows,
   el,
 } from "../components.ts";
 import { formatCompactNumber, formatRelativeTime } from "../state.ts";
@@ -70,10 +72,7 @@ export function renderThreadsScreen(ctx: ScreenContext): HTMLElement {
     trailing.appendChild(
       el("span", "tg-row-value", formatRelativeTime(thread.updatedAt)),
     );
-    trailing.insertAdjacentHTML(
-      "beforeend",
-      `<svg class="tg-chevron" viewBox="0 0 8 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 1.5L6.5 7l-5 5.5"/></svg>`,
-    );
+    trailing.insertAdjacentHTML("beforeend", CHEVRON_SVG);
     row.appendChild(trailing);
 
     row.addEventListener("click", () => {
@@ -129,16 +128,8 @@ export function renderThreadDetailScreen(
   container.appendChild(el("div", "tg-subscreen-heading", heading));
 
   if (!detail && loadingDetailKey === threadKey) {
-    const skelRows = [0, 1, 2].map(() => {
-      const r = el("div", "tg-row");
-      const bar = el("div", "tg-skeleton-bar");
-      bar.style.width = "65%";
-      bar.style.height = "16px";
-      r.appendChild(bar);
-      return r;
-    });
     container.appendChild(
-      createSection({ header: "Overview", rows: skelRows }),
+      createSection({ header: "Overview", rows: createSkeletonRows() }),
     );
     return container;
   }

@@ -1,9 +1,11 @@
-import type { KarmaUserState } from "../../karma-store.ts";
 import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
 import type {
+  AdminKarmaUserDetailResponse,
   AdminMcpServer,
   AdminMcpServerCreateInput,
   AdminMcpServerUpdateInput,
+  AdminModelEndpointInfo,
+  AdminModelsResponse,
 } from "../types.ts";
 import { adminApi, ApiError } from "./api.ts";
 import {
@@ -62,8 +64,7 @@ import {
   type AppData,
   cloneRuntimeSettings,
   computeToolsSummary,
-  createDefaultProactiveSummary,
-  createDefaultToolsSummary,
+  createInitialAppData,
   getValidTranscriptionModelIds as resolveValidTranscriptionModelIds,
   type ProactiveTriggerFilter,
   type Route,
@@ -86,25 +87,47 @@ const toastEl = document.getElementById("toast") as HTMLElement;
 
 const SAVING_PILL_DELAY_MS = 150;
 const SAVED_PILL_DURATION_MS = 1_400;
+const SCROLL_CANCEL_EVENTS = [
+  "wheel",
+  "touchstart",
+  "pointerdown",
+  "keydown",
+] as const;
 
 const SAVE_CHECK_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></svg>`;
 const SAVE_WARN_SVG = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.5"/><path d="M10 6.5v4"/><circle cx="10" cy="13.5" r="0.6" fill="currentColor"/></svg>`;
+
+const SIMPLE_SCREENS = {
+  home: renderHomeScreen,
+  model: renderModelScreen,
+  prompt: renderPromptScreen,
+  access: renderAccessScreen,
+  context: renderContextScreen,
+  media: renderMediaScreen,
+  threads: renderThreadsScreen,
+  karma: renderKarmaScreen,
+  tools: renderToolsScreen,
+  proactive: renderProactiveScreen,
+  diagnostics: renderDiagnosticsScreen,
+} as const;
+
+const PARENT_CHILD_ROUTES: Readonly<
+  Partial<Record<Route["name"], Route["name"]>>
+> = {
+  "thread-detail": "threads",
+  provider: "model",
+  "karma-user": "karma",
+  "mcp-server": "tools",
+};
 
 let data: AppData | null = null;
 let serverErrors: Record<string, string> = {};
 let validModelIds: ReadonlySet<string> | null = null;
 let validDecisionModelIds: ReadonlySet<string> | null = null;
-let modelCatalogPromise: Promise<void> | null = null;
-let transcriptionModelsPromise: Promise<void> | null = null;
-let karmaUsersPromise: Promise<void> | null = null;
-let decisionModelsPromise: Promise<void> | null = null;
-let mcpServersPromise: Promise<void> | null = null;
-let remindersPromise: Promise<void> | null = null;
-let proactiveTriggersPromise: Promise<void> | null = null;
+const inFlightLoads = new Map<string, Promise<void>>();
 let proactiveRequestId = 0;
 let proactiveInFlightFilter: ProactiveTriggerFilter | null = null;
 let proactiveLoadedFilter: ProactiveTriggerFilter | null = null;
-const modelEndpointsPromises = new Map<string, Promise<void>>();
 let isResetting = false;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let savingDelayTimer: ReturnType<typeof setTimeout> | undefined;
@@ -116,10 +139,14 @@ interface NavEntry {
   scrollY: number;
   historyBacked: boolean;
 }
-
 interface AdminHistoryState {
   adminSession: string;
   historyIndex: number;
+}
+interface RerenderOptions {
+  preserveFocus?: boolean;
+  skipIfDialogOpen?: boolean;
+  syncChromeAfter?: boolean;
 }
 
 const HISTORY_SESSION_ID =
@@ -138,53 +165,55 @@ let pendingScrollRaf: number | null = null;
 let focusScrollTimer: ReturnType<typeof setTimeout> | undefined;
 let detachScrollCancelListeners: (() => void) | null = null;
 
-function currentRoute(): Route {
-  return navStack.at(-1)?.route ?? { name: "home" };
-}
+const getErrorMessage = (error: unknown, fallback: string): string =>
+  error instanceof Error ? error.message : fallback;
 
-function buildHistoryState(historyIndex: number): AdminHistoryState {
-  return {
-    adminSession: HISTORY_SESSION_ID,
-    historyIndex,
-  };
-}
+const currentRoute = (): Route => navStack.at(-1)?.route ?? { name: "home" };
 
-function isAdminHistoryState(value: unknown): value is AdminHistoryState {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "adminSession" in value &&
-    value.adminSession === HISTORY_SESSION_ID &&
-    "historyIndex" in value &&
-    typeof value.historyIndex === "number"
-  );
-}
+const isAdminHistoryState = (value: unknown): value is AdminHistoryState =>
+  typeof value === "object" &&
+  value !== null &&
+  "adminSession" in value &&
+  value.adminSession === HISTORY_SESSION_ID &&
+  "historyIndex" in value &&
+  typeof value.historyIndex === "number";
 
-function replaceHistoryForCurrentRoute(): void {
+function syncHistory(mode: "replace" | "push", route: Route): boolean {
+  const nextIndex =
+    mode === "push" ? currentHistoryIndex + 1 : currentHistoryIndex;
   try {
-    window.history.replaceState(
-      buildHistoryState(currentHistoryIndex),
-      "",
-      buildRouteUrl(window.location, currentRoute()),
-    );
-  } catch {
-    // Restricted WebViews or history rate limits may reject replaceState
-  }
-}
-
-function pushHistoryForRoute(route: Route): boolean {
-  const nextIndex = currentHistoryIndex + 1;
-  try {
-    window.history.pushState(
-      buildHistoryState(nextIndex),
-      "",
-      buildRouteUrl(window.location, route),
-    );
-    currentHistoryIndex = nextIndex;
+    const state: AdminHistoryState = {
+      adminSession: HISTORY_SESSION_ID,
+      historyIndex: nextIndex,
+    };
+    const url = buildRouteUrl(window.location, route);
+    if (mode === "push") {
+      window.history.pushState(state, "", url);
+      currentHistoryIndex = nextIndex;
+    } else {
+      window.history.replaceState(state, "", url);
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+function resetNavStack(
+  target: Route,
+  homeScrollY = 0,
+  historyBackedLast = false,
+): void {
+  const rebuilt = buildNavStackForRoute(target);
+  navStack.splice(
+    0,
+    navStack.length,
+    ...rebuilt.map((route, i) => ({
+      route,
+      scrollY: i === 0 && route.name === "home" ? homeScrollY : 0,
+      historyBacked: i === rebuilt.length - 1 ? historyBackedLast : false,
+    })),
+  );
 }
 
 function cancelPendingScrollReset(): void {
@@ -192,111 +221,145 @@ function cancelPendingScrollReset(): void {
     cancelAnimationFrame(pendingScrollRaf);
     pendingScrollRaf = null;
   }
-  if (detachScrollCancelListeners) {
-    detachScrollCancelListeners();
-    detachScrollCancelListeners = null;
-  }
+  detachScrollCancelListeners?.();
+  detachScrollCancelListeners = null;
 }
 
-function getScrollY(): number {
-  return Math.max(
+const getScrollY = (): number =>
+  Math.max(
     window.scrollY,
     document.documentElement.scrollTop,
     document.body?.scrollTop ?? 0,
   );
-}
 
 function applyScrollTop(top: number): void {
   window.scrollTo({ top, left: 0, behavior: "instant" });
   window.scrollTo(0, top);
   document.documentElement.scrollTop = top;
-  if (document.body) {
-    document.body.scrollTop = top;
-  }
+  if (document.body) document.body.scrollTop = top;
 }
 
 function scrollAfterTransition(top: number): void {
   cancelPendingScrollReset();
   applyScrollTop(top);
-
-  const onUserInput = (): void => {
-    cancelPendingScrollReset();
-  };
-  const events = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
-  for (const eventName of events) {
-    window.addEventListener(eventName, onUserInput, { passive: true });
+  for (const ev of SCROLL_CANCEL_EVENTS) {
+    window.addEventListener(ev, cancelPendingScrollReset, { passive: true });
   }
   detachScrollCancelListeners = () => {
-    for (const eventName of events) {
-      window.removeEventListener(eventName, onUserInput);
+    for (const ev of SCROLL_CANCEL_EVENTS) {
+      window.removeEventListener(ev, cancelPendingScrollReset);
     }
   };
-
   pendingScrollRaf = requestAnimationFrame(() => {
     pendingScrollRaf = null;
-    if (detachScrollCancelListeners) {
-      detachScrollCancelListeners();
-      detachScrollCancelListeners = null;
-    }
+    detachScrollCancelListeners?.();
+    detachScrollCancelListeners = null;
     applyScrollTop(top);
   });
 }
 
 function blurActiveElement(): void {
-  if (focusScrollTimer !== undefined) {
-    clearTimeout(focusScrollTimer);
-    focusScrollTimer = undefined;
-  }
+  clearTimeout(focusScrollTimer);
+  focusScrollTimer = undefined;
   const active = document.activeElement;
-  if (active instanceof HTMLElement && active !== document.body) {
-    active.blur();
-  }
+  if (active instanceof HTMLElement && active !== document.body) active.blur();
 }
 
-function syncScreenResets(fromRoute: Route | undefined, toRoute: Route): void {
-  if (fromRoute?.name === "access" || toRoute.name === "access") {
-    resetAccessScreenState();
-  }
+function cleanupActiveComboboxScreens(keep?: Route["name"]): void {
+  if (keep !== "model") cleanupModelScreen();
+  if (keep !== "media") cleanupMediaScreen();
+  if (keep !== "karma") cleanupKarmaScreen();
+}
+
+function resetAllScreenStates(): void {
+  resetAccessScreenState();
+  resetProviderScreenState();
+  resetKarmaScreenState();
+  resetToolsScreenState();
+  resetMcpServerScreenState();
+  resetProactiveFilterState();
+}
+
+function syncScreenResets(from: Route | undefined, to: Route): void {
+  if (from?.name === "access" || to.name === "access") resetAccessScreenState();
   if (
-    fromRoute?.name === "provider" &&
-    (toRoute.name !== "provider" || toRoute.target !== fromRoute.target)
+    from?.name === "provider" &&
+    (to.name !== "provider" || to.target !== from.target)
   ) {
     resetProviderScreenState();
   }
   if (
-    (fromRoute?.name === "karma" || fromRoute?.name === "karma-user") &&
-    toRoute.name !== "karma" &&
-    toRoute.name !== "karma-user"
+    (from?.name === "karma" || from?.name === "karma-user") &&
+    to.name !== "karma" &&
+    to.name !== "karma-user"
   ) {
     resetKarmaScreenState();
   }
-  if (fromRoute?.name === "tools" && toRoute.name !== "tools") {
-    resetToolsScreenState();
-  }
-  if (fromRoute?.name === "proactive" && toRoute.name !== "proactive") {
+  if (from?.name === "tools" && to.name !== "tools") resetToolsScreenState();
+  if (from?.name === "proactive" && to.name !== "proactive") {
     resetProactiveFilterState();
   }
   if (
-    fromRoute?.name === "mcp-server" &&
-    (toRoute.name !== "mcp-server" || toRoute.serverId !== fromRoute.serverId)
+    from?.name === "mcp-server" &&
+    (to.name !== "mcp-server" || to.serverId !== from.serverId)
   ) {
     resetMcpServerScreenState();
   }
 }
 
-function hideToast(): void {
-  if (toastTimer !== undefined) {
-    clearTimeout(toastTimer);
-    toastTimer = undefined;
+function rerenderPreservingState(options?: RerenderOptions): void {
+  if (options?.skipIfDialogOpen && appEl.querySelector("dialog[open]")) return;
+  const active = options?.preserveFocus ? document.activeElement : null;
+  const fieldKey =
+    active instanceof HTMLInputElement
+      ? (active.dataset.fieldKey ?? null)
+      : null;
+  const selStart =
+    active instanceof HTMLInputElement ? active.selectionStart : null;
+  const selEnd =
+    active instanceof HTMLInputElement ? active.selectionEnd : null;
+
+  const scrollY = getScrollY();
+  renderCurrentScreen("none");
+  applyScrollTop(scrollY);
+
+  if (fieldKey) {
+    const next = appEl.querySelector<HTMLInputElement>(
+      `input[data-field-key="${fieldKey}"]`,
+    );
+    if (next) {
+      next.focus({ preventScroll: true });
+      if (selStart !== null && selEnd !== null) {
+        const len = next.value.length;
+        try {
+          next.setSelectionRange(
+            Math.min(selStart, len),
+            Math.min(selEnd, len),
+          );
+        } catch {
+          // Input types that disallow selection ranges can ignore this
+        }
+      }
+    }
   }
-  toastEl.hidden = true;
+  if (options?.syncChromeAfter) syncChrome();
+}
+
+function rerenderIf(
+  routes: readonly Route["name"][],
+  options?: RerenderOptions,
+): void {
+  if (routes.includes(currentRoute().name)) rerenderPreservingState(options);
+}
+
+async function alertError(error: unknown, fallback: string): Promise<void> {
+  haptics.error();
+  await showNativeAlert(getErrorMessage(error, fallback));
 }
 
 function showToast(message: string): void {
-  if (prevSaveStatusKind === "saved") {
-    hideSavePill();
-  }
-  hideToast();
+  if (prevSaveStatusKind === "saved") hideSavePill();
+  clearTimeout(toastTimer);
   toastEl.textContent = message;
   toastEl.hidden = false;
   toastTimer = setTimeout(() => {
@@ -305,31 +368,27 @@ function showToast(message: string): void {
   }, 1_900);
 }
 
-function getValidTranscriptionModelIds(): ReadonlySet<string> | null {
-  return data ? resolveValidTranscriptionModelIds(data) : null;
-}
+const getValidTranscriptionModelIds = (): ReadonlySet<string> | null =>
+  data ? resolveValidTranscriptionModelIds(data) : null;
 
-function getDraftValidationErrors(): Record<string, string> {
-  if (!data) {
-    return {};
-  }
-  return validateDraftSettings(data.draft, {
-    validModelIds,
-    validDecisionModelIds,
-    validTranscriptionModelIds: getValidTranscriptionModelIds(),
-    saved: data.saved,
-  });
+function getMergedErrors(): Record<string, string> {
+  if (!data) return {};
+  return {
+    ...serverErrors,
+    ...validateDraftSettings(data.draft, {
+      validModelIds,
+      validDecisionModelIds,
+      validTranscriptionModelIds: getValidTranscriptionModelIds(),
+      saved: data.saved,
+    }),
+  };
 }
 
 function clearSavePillTimers(): void {
-  if (savingDelayTimer !== undefined) {
-    clearTimeout(savingDelayTimer);
-    savingDelayTimer = undefined;
-  }
-  if (savedHideTimer !== undefined) {
-    clearTimeout(savedHideTimer);
-    savedHideTimer = undefined;
-  }
+  clearTimeout(savingDelayTimer);
+  clearTimeout(savedHideTimer);
+  savingDelayTimer = undefined;
+  savedHideTimer = undefined;
 }
 
 function hideSavePill(): void {
@@ -339,99 +398,84 @@ function hideSavePill(): void {
   saveStatusEl.replaceChildren();
 }
 
-function isTextEntryFocused(): boolean {
+const isTextEntryFocused = (): boolean => {
   const active = document.activeElement;
   return (
     (active instanceof HTMLInputElement && active.type !== "checkbox") ||
     active instanceof HTMLTextAreaElement
   );
-}
-
-function getMergedErrors(): Record<string, string> {
-  if (!data) {
-    return {};
-  }
-  return {
-    ...serverErrors,
-    ...getDraftValidationErrors(),
-  };
-}
+};
 
 function syncInlineErrors(): void {
   const errors = getMergedErrors();
-
-  const inputs = appEl.querySelectorAll<HTMLInputElement>(
+  for (const input of appEl.querySelectorAll<HTMLInputElement>(
     "input[data-field-key]",
-  );
-  for (const input of inputs) {
+  )) {
     const key = input.dataset.fieldKey;
-    if (!key) {
-      continue;
+    if (key) {
+      input.classList.toggle("tg-inline-input--error", Boolean(errors[key]));
     }
-    input.classList.toggle("tg-inline-input--error", Boolean(errors[key]));
   }
 
-  const sections = appEl.querySelectorAll<HTMLElement>(
+  for (const group of appEl.querySelectorAll<HTMLElement>(
     "section.tg-group[data-error-keys]",
-  );
-  for (const group of sections) {
-    const keys = (group.dataset.errorKeys ?? "")
+  )) {
+    const errKey = (group.dataset.errorKeys ?? "")
       .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
-    let errorMessage: string | undefined;
-    for (const key of keys) {
-      if (errors[key]) {
-        errorMessage = errors[key];
-        break;
-      }
-    }
-
-    const defaultFooter = group.dataset.defaultFooter ?? "";
-    const existingFooter = group.querySelector<HTMLElement>(
+      .map((s) => s.trim())
+      .find((key) => key && errors[key]);
+    const errMsg = errKey ? errors[errKey] : undefined;
+    const nextText = errMsg ?? group.dataset.defaultFooter ?? "";
+    const existing = group.querySelector<HTMLElement>(
       ":scope > .tg-section-footer",
     );
-    const sectionCard = group.querySelector<HTMLElement>(
-      ":scope > .tg-section",
-    );
-    const insertFooter = (footer: HTMLElement): void => {
-      if (sectionCard) {
-        sectionCard.after(footer);
-      } else {
-        group.appendChild(footer);
-      }
-    };
-
-    if (errorMessage) {
-      if (existingFooter) {
-        existingFooter.textContent = errorMessage;
-        existingFooter.classList.add("tg-section-footer--error");
-      } else {
-        insertFooter(
-          el("p", "tg-section-footer tg-section-footer--error", errorMessage),
-        );
-      }
-    } else if (defaultFooter) {
-      if (existingFooter) {
-        existingFooter.textContent = defaultFooter;
-        existingFooter.classList.remove("tg-section-footer--error");
-      } else {
-        insertFooter(el("p", "tg-section-footer", defaultFooter));
-      }
-    } else if (existingFooter) {
-      existingFooter.remove();
+    if (!nextText) {
+      existing?.remove();
+      continue;
+    }
+    const isErr = Boolean(errMsg);
+    if (existing) {
+      existing.textContent = nextText;
+      existing.classList.toggle("tg-section-footer--error", isErr);
+    } else {
+      const footer = el(
+        "p",
+        `tg-section-footer${isErr ? " tg-section-footer--error" : ""}`,
+        nextText,
+      );
+      const card = group.querySelector<HTMLElement>(":scope > .tg-section");
+      if (card) card.after(footer);
+      else group.appendChild(footer);
     }
   }
+}
+
+function setSavePill(
+  modifier: string,
+  leading: HTMLElement,
+  text: string,
+  extra?: HTMLElement,
+): void {
+  saveStatusEl.className = `tg-save-pill tg-save-pill--${modifier}`;
+  const label = el("span", "tg-save-pill-text", text);
+  saveStatusEl.replaceChildren(
+    ...(extra ? [leading, label, extra] : [leading, label]),
+  );
+  saveStatusEl.hidden = false;
+}
+
+function makePillIcon(svg: string): HTMLElement {
+  const icon = el("span", "tg-save-pill-icon");
+  icon.setAttribute("aria-hidden", "true");
+  icon.innerHTML = svg;
+  return icon;
 }
 
 function showSavingPill(): void {
   savingDelayTimer = undefined;
-  saveStatusEl.className = "tg-save-pill tg-save-pill--saving";
   const spinner = el("span", "tg-save-spinner");
   spinner.setAttribute("aria-hidden", "true");
-  const label = el("span", "tg-save-pill-text", "Saving…");
-  saveStatusEl.replaceChildren(spinner, label);
-  saveStatusEl.hidden = false;
+  setSavePill("saving", spinner, "Saving…");
 }
 
 function renderSaveStatusPill(
@@ -439,97 +483,50 @@ function renderSaveStatusPill(
   prevKind: AutosaveStatus["kind"],
 ): void {
   const wasVisible = !saveStatusEl.hidden;
-
-  switch (status.kind) {
-    case "idle":
-    case "pending":
-      hideSavePill();
-      return;
-
-    case "saving":
-      if (
-        prevKind === "saving" &&
-        (savingDelayTimer !== undefined || wasVisible)
-      ) {
-        return;
-      }
-      clearSavePillTimers();
-      if (wasVisible) {
-        showSavingPill();
-      } else {
-        savingDelayTimer = setTimeout(showSavingPill, SAVING_PILL_DELAY_MS);
-      }
-      return;
-
-    case "saved": {
-      clearSavePillTimers();
-      saveStatusEl.className = "tg-save-pill tg-save-pill--saved";
-      const icon = el("span", "tg-save-pill-icon");
-      icon.setAttribute("aria-hidden", "true");
-      icon.innerHTML = SAVE_CHECK_SVG;
-      const label = el("span", "tg-save-pill-text", "Saved");
-      saveStatusEl.replaceChildren(icon, label);
-      saveStatusEl.hidden = false;
-      if (prevKind !== "saved") {
-        haptics.success();
-      }
-      savedHideTimer = setTimeout(() => {
-        savedHideTimer = undefined;
-        if (prevSaveStatusKind === "saved") {
-          hideSavePill();
-        }
-      }, SAVED_PILL_DURATION_MS);
+  if (status.kind === "idle" || status.kind === "pending")
+    return hideSavePill();
+  if (status.kind === "saving") {
+    if (
+      prevKind === "saving" &&
+      (savingDelayTimer !== undefined || wasVisible)
+    ) {
       return;
     }
-
-    case "invalid": {
-      clearSavePillTimers();
-      syncInlineErrors();
-      if (prevKind !== "invalid") {
-        haptics.error();
-      }
-      saveStatusEl.className = "tg-save-pill tg-save-pill--invalid";
-      const icon = el("span", "tg-save-pill-icon");
-      icon.setAttribute("aria-hidden", "true");
-      icon.innerHTML = SAVE_WARN_SVG;
-      const label = el("span", "tg-save-pill-text", "Check invalid fields");
-      saveStatusEl.replaceChildren(icon, label);
-      saveStatusEl.hidden = false;
-      return;
-    }
-
-    case "error": {
-      clearSavePillTimers();
-      if (prevKind !== "error") {
-        haptics.error();
-      }
-      saveStatusEl.className = "tg-save-pill tg-save-pill--error";
-      const icon = el("span", "tg-save-pill-icon");
-      icon.setAttribute("aria-hidden", "true");
-      icon.innerHTML = SAVE_WARN_SVG;
-      const shortMessage =
-        status.message && status.message.length <= 36
-          ? status.message
-          : "Couldn't save";
-      const label = el("span", "tg-save-pill-text", shortMessage);
-      const retryBtn = el("button", "tg-save-retry", "Retry");
-      retryBtn.type = "button";
-      retryBtn.addEventListener("click", () => {
-        haptics.impactLight();
-        autosave.retry();
-      });
-      saveStatusEl.replaceChildren(icon, label, retryBtn);
-      saveStatusEl.hidden = false;
-      return;
-    }
+    clearSavePillTimers();
+    if (wasVisible) showSavingPill();
+    else savingDelayTimer = setTimeout(showSavingPill, SAVING_PILL_DELAY_MS);
+    return;
   }
-}
 
-function handleAutosaveStateChange(snapshot: AutosaveSnapshot): void {
-  const prevKind = prevSaveStatusKind;
-  prevSaveStatusKind = snapshot.status.kind;
-  renderSaveStatusPill(snapshot.status, prevKind);
-  setClosingConfirmation(data ? snapshot.needsClosingConfirmation : false);
+  clearSavePillTimers();
+  if (status.kind === "saved") {
+    setSavePill("saved", makePillIcon(SAVE_CHECK_SVG), "Saved");
+    if (prevKind !== "saved") haptics.success();
+    savedHideTimer = setTimeout(() => {
+      savedHideTimer = undefined;
+      if (prevSaveStatusKind === "saved") hideSavePill();
+    }, SAVED_PILL_DURATION_MS);
+    return;
+  }
+
+  if (prevKind !== status.kind) haptics.error();
+  if (status.kind === "invalid") {
+    syncInlineErrors();
+    setSavePill("invalid", makePillIcon(SAVE_WARN_SVG), "Check invalid fields");
+    return;
+  }
+
+  const msg =
+    status.message && status.message.length <= 36
+      ? status.message
+      : "Couldn't save";
+  const retryBtn = el("button", "tg-save-retry", "Retry");
+  retryBtn.type = "button";
+  retryBtn.addEventListener("click", () => {
+    haptics.impactLight();
+    autosave.retry();
+  });
+  setSavePill("error", makePillIcon(SAVE_WARN_SVG), msg, retryBtn);
 }
 
 const autosave = createAutosaveController({
@@ -542,69 +539,70 @@ const autosave = createAutosaveController({
   setServerErrors: (errors) => {
     serverErrors = errors;
   },
-  onStateChange: handleAutosaveStateChange,
+  onStateChange: (snapshot: AutosaveSnapshot) => {
+    const prevKind = prevSaveStatusKind;
+    prevSaveStatusKind = snapshot.status.kind;
+    renderSaveStatusPill(snapshot.status, prevKind);
+    setClosingConfirmation(data ? snapshot.needsClosingConfirmation : false);
+  },
   onSaved: ({ overriddenKeysChanged }) => {
     if (
       currentRoute().name === "home" &&
       overriddenKeysChanged &&
       !isTextEntryFocused()
     ) {
-      const scrollY = getScrollY();
-      renderCurrentScreen("none");
-      applyScrollTop(scrollY);
+      rerenderPreservingState();
     }
   },
 });
 
 function syncChrome(): void {
   syncBackButton(navStack.length > 1);
-
   if (!data) {
     setClosingConfirmation(false);
     hideSavePill();
     return;
   }
-
   setClosingConfirmation(autosave.getSnapshot().needsClosingConfirmation);
 }
 
-function makeSkeletonRows(count: number): HTMLElement[] {
-  return Array.from({ length: count }, () => {
-    const row = el("div", "tg-row tg-row--has-icon");
-    row.appendChild(el("div", "tg-skeleton-bar tg-skeleton-icon"));
-    const bar = el("div", "tg-skeleton-bar");
-    bar.style.width = "55%";
-    bar.style.height = "15px";
-    row.appendChild(bar);
-    return row;
-  });
+function makeSkeletonBar(w: string, h: string, mb?: string): HTMLElement {
+  const bar = el("div", "tg-skeleton-bar");
+  bar.style.width = w;
+  bar.style.height = h;
+  if (mb) bar.style.marginBottom = mb;
+  return bar;
 }
 
+const makeSkeletonRows = (count: number): HTMLElement[] =>
+  Array.from({ length: count }, () => {
+    const row = el("div", "tg-row tg-row--has-icon");
+    row.append(
+      el("div", "tg-skeleton-bar tg-skeleton-icon"),
+      makeSkeletonBar("55%", "15px"),
+    );
+    return row;
+  });
+
 function renderSkeleton(): void {
-  cleanupModelScreen();
-  cleanupMediaScreen();
-  cleanupKarmaScreen();
-  appEl.replaceChildren();
+  cleanupActiveComboboxScreens();
   const screen = el("div", "screen");
   const inner = el("div", "screen-inner");
-
   const header = el("div", "tg-profile-header");
   const avatar = el("div", "tg-skeleton-bar tg-skeleton-avatar");
   avatar.style.marginBottom = "12px";
-  const t1 = el("div", "tg-skeleton-bar");
-  t1.style.width = "140px";
-  t1.style.height = "18px";
-  t1.style.marginBottom = "8px";
-  const t2 = el("div", "tg-skeleton-bar");
-  t2.style.width = "100px";
-  t2.style.height = "13px";
-  header.append(avatar, t1, t2);
-  inner.appendChild(header);
-
-  inner.appendChild(createSection({ rows: makeSkeletonRows(3) }));
-  inner.appendChild(createSection({ rows: makeSkeletonRows(2) }));
+  header.append(
+    avatar,
+    makeSkeletonBar("140px", "18px", "8px"),
+    makeSkeletonBar("100px", "13px"),
+  );
+  inner.append(
+    header,
+    createSection({ rows: makeSkeletonRows(3) }),
+    createSection({ rows: makeSkeletonRows(2) }),
+  );
   screen.appendChild(inner);
-  appEl.appendChild(screen);
+  appEl.replaceChildren(screen);
   syncChrome();
 }
 
@@ -616,10 +614,7 @@ function renderStateView(params: {
   retryLabel?: string | undefined;
   onRetry?: (() => void) | undefined;
 }): void {
-  cleanupModelScreen();
-  cleanupMediaScreen();
-  cleanupKarmaScreen();
-  appEl.replaceChildren();
+  cleanupActiveComboboxScreens();
   const view = el("div", "tg-state-view screen--enter-fade");
   const iconWrap = el("div", `tg-state-icon tg-state-icon--${params.tone}`);
   iconWrap.appendChild(createIconSvg(params.icon));
@@ -628,1459 +623,1053 @@ function renderStateView(params: {
     el("h1", "tg-state-title", params.title),
     el("p", "tg-state-desc", params.description),
   );
-
   if (params.retryLabel && params.onRetry) {
     const btn = el("button", "tg-state-btn", params.retryLabel);
     btn.type = "button";
     btn.addEventListener("click", params.onRetry);
     view.appendChild(btn);
   }
-
-  appEl.appendChild(view);
+  appEl.replaceChildren(view);
   syncChrome();
 }
 
-async function handleResetAllSettings(): Promise<void> {
-  if (!data || isResetting) {
-    return;
-  }
-  const confirmed = await showDestructiveConfirm({
-    title: "Reset Settings?",
-    message:
-      "All runtime overrides will revert to defaults from environment configuration.",
-    confirmText: "Reset",
+function runSingleFlight<T>(
+  key: string,
+  options: {
+    coalesceWhenForce?: boolean | undefined;
+    force?: boolean | undefined;
+    skipIfReady?: boolean | undefined;
+    onStart?: ((d: AppData) => void) | undefined;
+    fetch: () => Promise<T>;
+    onSuccess: (d: AppData, res: T) => void;
+    onError?: ((d: AppData, error: unknown) => void) | undefined;
+    onFinally: (d: AppData) => void;
+  },
+): Promise<void> {
+  if (!data) return Promise.resolve();
+  const existing = inFlightLoads.get(key);
+  if (existing && (options.coalesceWhenForce || !options.force))
+    return existing;
+  if (!options.force && options.skipIfReady) return Promise.resolve();
+
+  const currentData = data;
+  options.onStart?.(currentData);
+
+  let request: Promise<void> | undefined;
+  request = (async () => {
+    try {
+      const res = await options.fetch();
+      if (data === currentData) options.onSuccess(currentData, res);
+    } catch (error) {
+      if (data === currentData) options.onError?.(currentData, error);
+    } finally {
+      if (inFlightLoads.get(key) === request) inFlightLoads.delete(key);
+      if (data === currentData) options.onFinally(currentData);
+    }
+  })();
+
+  inFlightLoads.set(key, request);
+  return request;
+}
+
+function runCatalogLoad(options: {
+  key: string;
+  coalesceWhenForce?: boolean | undefined;
+  force?: boolean | undefined;
+  skipIfReady: boolean;
+  routes: readonly Route["name"][];
+  requireModelFieldOnStart?: boolean | undefined;
+  skipIfDialogOpen?: boolean | undefined;
+  onStart: (d: AppData) => void;
+  fetch: () => Promise<AdminModelsResponse>;
+  onAvailable: (d: AppData, res: AdminModelsResponse) => void;
+  onUnavailable: (d: AppData) => void;
+  onDone?: ((d: AppData) => void) | undefined;
+}): Promise<void> {
+  const rerenderOpts: RerenderOptions = {
+    preserveFocus: true,
+    ...(options.skipIfDialogOpen ? { skipIfDialogOpen: true } : {}),
+  };
+  return runSingleFlight(options.key, {
+    coalesceWhenForce: options.coalesceWhenForce,
+    force: options.force,
+    skipIfReady: options.skipIfReady,
+    onStart: (d) => {
+      options.onStart(d);
+      if (
+        !options.requireModelFieldOnStart ||
+        appEl.querySelector("[data-model-field]")
+      ) {
+        rerenderIf(options.routes, rerenderOpts);
+      }
+    },
+    fetch: options.fetch,
+    onSuccess: (d, res) =>
+      res.available ? options.onAvailable(d, res) : options.onUnavailable(d),
+    onError: options.onUnavailable,
+    onFinally: (d) => {
+      options.onDone?.(d);
+      rerenderIf(options.routes, rerenderOpts);
+      syncInlineErrors();
+      syncChrome();
+    },
   });
-  if (!confirmed || !data || isResetting) {
-    return;
-  }
+}
 
-  isResetting = true;
+async function runGuardedMutation<R>(options: {
+  isBusy?: ((d: AppData) => boolean) | undefined;
+  confirm?: ((d: AppData) => Promise<boolean>) | undefined;
+  setBusy?: ((d: AppData, busy: boolean) => void) | undefined;
+  renderStart?: (() => void) | undefined;
+  renderEnd?: (() => void) | undefined;
+  execute: (d: AppData) => Promise<R>;
+  fallbackError: string;
+  failValue: R;
+}): Promise<R> {
+  if (!data || options.isBusy?.(data)) return options.failValue;
+  if (options.confirm) {
+    const ok = await options.confirm(data);
+    if (!ok || !data || options.isBusy?.(data)) return options.failValue;
+  }
+  const currentData = data;
+  options.setBusy?.(currentData, true);
+  options.renderStart?.();
   try {
-    await autosave.cancelAndWaitForIdle();
-    const updated = await adminApi.resetSettings();
-    data.saved = cloneRuntimeSettings(updated.settings);
-    data.draft = cloneRuntimeSettings(updated.settings);
-    data.defaults = cloneRuntimeSettings(updated.defaults);
-    data.overriddenKeys = updated.overriddenKeys;
-    serverErrors = {};
-    resetAccessScreenState();
-    resetProviderScreenState();
-    resetKarmaScreenState();
-    resetToolsScreenState();
-    resetMcpServerScreenState();
-    resetProactiveFilterState();
-    data.toolsSummary = computeToolsSummary(
-      data.draft,
-      data.toolsSummary,
-      data.mcpServersLoaded ? data.mcpServers : null,
-      data.reminders,
-    );
-    haptics.success();
-    renderCurrentScreen("none");
-    syncChrome();
-    showToast("Settings reset to defaults");
+    return await options.execute(currentData);
   } catch (error) {
-    autosave.resync();
-    syncChrome();
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to reset settings.",
-    );
+    await alertError(error, options.fallbackError);
+    return options.failValue;
   } finally {
-    isResetting = false;
+    if (data === currentData) {
+      options.setBusy?.(currentData, false);
+      options.renderEnd?.();
+    }
   }
 }
 
-async function handleReapplyGroupSettings(): Promise<void> {
-  if (!data) {
-    return;
-  }
-  setReapplyingGroupSettings(true);
-  renderCurrentScreen("none");
-
-  try {
-    const result = await adminApi.reapplyGroupSettings();
-    data.status.bot = result.bot;
-    haptics.success();
-    showToast(
-      result.updated
-        ? "Group settings updated"
-        : "Group settings already active",
-    );
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error
-        ? error.message
-        : "Failed to re-apply Telegram group settings.",
-    );
-  } finally {
-    setReapplyingGroupSettings(false);
-    renderCurrentScreen("none");
-  }
+function syncToolsSummary(d: AppData): void {
+  d.toolsSummary = computeToolsSummary(
+    d.draft,
+    d.toolsSummary,
+    d.mcpServersLoaded ? d.mcpServers : null,
+    d.reminders,
+  );
 }
 
-async function handleRefreshThreads(): Promise<void> {
-  if (!data) {
+function upsertMcpServer(d: AppData, server: AdminMcpServer): void {
+  const list = d.mcpServers ?? [];
+  d.mcpServers = list.some((item) => item.id === server.id)
+    ? list.map((item) => (item.id === server.id ? server : item))
+    : [...list, server];
+  syncToolsSummary(d);
+}
+
+function applyKarmaUserDetail(
+  d: AppData,
+  userId: number,
+  res: AdminKarmaUserDetailResponse,
+): void {
+  d.karmaUserDetails[userId] = {
+    user: res.user,
+    tracked: res.tracked,
+    events: res.events,
+  };
+  d.karmaSummary = res.summary;
+  if (!res.tracked) {
+    d.karmaUsers = d.karmaUsers.filter((u) => u.userId !== res.user.userId);
     return;
   }
-  try {
-    const res = await adminApi.listThreads();
-    data.threads = res.threads;
-    renderCurrentScreen("none");
-    showToast("Threads refreshed");
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to refresh threads.",
-    );
-  }
+  const idx = d.karmaUsers.findIndex((u) => u.userId === res.user.userId);
+  if (idx >= 0) d.karmaUsers[idx] = res.user;
+  else if (d.karmaUsersLoaded) d.karmaUsers = [res.user, ...d.karmaUsers];
+}
+
+function setModelEndpointsEntry(
+  d: AppData,
+  modelId: string,
+  endpoints: AdminModelEndpointInfo[],
+  status: "loading" | "ready" | "unavailable",
+  cachedAt: number | null,
+): void {
+  d.modelEndpointsByModel.set(modelId, { endpoints, status, cachedAt });
 }
 
 async function handleLoadThreadDetail(
   threadKey: string,
   options?: { skipInitialRender?: boolean },
 ): Promise<void> {
-  if (!data) {
-    return;
-  }
+  if (!data) return;
   const requestId = ++threadDetailRequestId;
   setThreadDetailLoading(threadKey);
-  if (!options?.skipInitialRender) {
-    renderCurrentScreen("none");
-  }
-
+  if (!options?.skipInitialRender) renderCurrentScreen("none");
+  const isActive = () => {
+    const r = currentRoute();
+    return r.name === "thread-detail" && r.threadKey === threadKey;
+  };
   try {
     const res = await adminApi.getThreadDetail(threadKey);
-    if (data) {
-      data.threadDetails.set(threadKey, res.thread);
-    }
+    data?.threadDetails.set(threadKey, res.thread);
   } catch (error) {
-    if (requestId === threadDetailRequestId) {
-      const active = currentRoute();
-      if (active.name === "thread-detail" && active.threadKey === threadKey) {
-        haptics.error();
-        await showNativeAlert(
-          error instanceof Error
-            ? error.message
-            : "Failed to load thread details.",
-        );
-      }
+    if (requestId === threadDetailRequestId && isActive()) {
+      await alertError(error, "Failed to load thread details.");
     }
   } finally {
     if (requestId === threadDetailRequestId) {
       setThreadDetailLoading(null);
-      const active = currentRoute();
-      if (active.name === "thread-detail" && active.threadKey === threadKey) {
-        renderCurrentScreen("none");
-      }
+      if (isActive()) renderCurrentScreen("none");
     }
   }
 }
 
-async function handleCompactThread(threadKey: string): Promise<void> {
-  if (!data) {
-    return;
-  }
-  const confirmed = await showNativeConfirm(
-    "Summarize older messages in this thread now if it exceeds context budgets?",
-  );
-  if (!confirmed) {
-    return;
-  }
-
-  setThreadBusyAction("compact");
-  renderCurrentScreen("none");
-
-  try {
-    const res = await adminApi.compactThread(threadKey);
-    if (res.thread) {
-      data.threadDetails.set(threadKey, res.thread);
-    }
-    const listRes = await adminApi.listThreads();
-    data.threads = listRes.threads;
-    haptics.success();
-    showToast(
-      res.result.compacted
-        ? `Compacted to epoch e${res.result.epoch ?? "?"}`
-        : `No compaction needed (${res.result.reason})`,
-    );
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Compaction failed.",
-    );
-  } finally {
-    setThreadBusyAction(null);
-    renderCurrentScreen("none");
-  }
-}
-
-async function handleClearThread(threadKey: string): Promise<void> {
-  if (!data) {
-    return;
-  }
-  const confirmed = await showDestructiveConfirm({
-    title: "Clear Thread Memory?",
-    message:
-      "Delete all stored messages, attachments, and compacted summaries for this thread? This cannot be undone.",
-    confirmText: "Clear",
-  });
-  if (!confirmed) {
-    return;
-  }
-
-  setThreadBusyAction("clear");
-  renderCurrentScreen("none");
-
-  try {
-    const res = await adminApi.clearThread(threadKey);
-    if (res.thread) {
-      data.threadDetails.set(threadKey, res.thread);
-    }
-    const listRes = await adminApi.listThreads();
-    data.threads = listRes.threads;
-    haptics.success();
-    showToast(`Thread cleared (epoch e${res.epoch})`);
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to clear thread.",
-    );
-  } finally {
-    setThreadBusyAction(null);
-    renderCurrentScreen("none");
-  }
-}
-
-function rerenderModelPreservingFocus(): void {
-  if (appEl.querySelector("dialog[open]")) {
-    return;
-  }
-  const active = document.activeElement;
-  let focusedFieldKey: string | null = null;
-  let selectionStart: number | null = null;
-  let selectionEnd: number | null = null;
-
-  if (active instanceof HTMLInputElement && active.dataset.fieldKey) {
-    focusedFieldKey = active.dataset.fieldKey;
-    selectionStart = active.selectionStart;
-    selectionEnd = active.selectionEnd;
-  }
-
-  const scrollY = getScrollY();
-  renderCurrentScreen("none");
-  applyScrollTop(scrollY);
-
-  if (focusedFieldKey) {
-    const nextInput = appEl.querySelector<HTMLInputElement>(
-      `input[data-field-key="${focusedFieldKey}"]`,
-    );
-    if (nextInput) {
-      nextInput.focus({ preventScroll: true });
-      if (selectionStart !== null && selectionEnd !== null) {
-        const len = nextInput.value.length;
-        nextInput.setSelectionRange(
-          Math.min(selectionStart, len),
-          Math.min(selectionEnd, len),
-        );
-      }
-    }
-  }
-}
-
-async function handleLoadModelCatalog(options?: {
-  force?: boolean;
-}): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (modelCatalogPromise) {
-    return modelCatalogPromise;
-  }
-  if (!options?.force && data.modelCatalogStatus === "ready") {
-    return;
-  }
-
-  const currentData = data;
-  currentData.modelCatalogStatus = "loading";
-  const activeRouteName = currentRoute().name;
-  const modelScreenMounted =
-    (activeRouteName === "model" || activeRouteName === "media") &&
-    appEl.querySelector("[data-model-field]") !== null;
-  if (modelScreenMounted) {
-    rerenderModelPreservingFocus();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.listModels();
-      if (data !== currentData) {
-        return;
-      }
-      if (res.available) {
-        currentData.modelCatalog = res.models;
-        currentData.modelCatalogStatus = "ready";
-        validModelIds = new Set(res.models.map((model) => model.id));
-      } else {
-        currentData.modelCatalog = [];
-        currentData.modelCatalogStatus = "unavailable";
-        validModelIds = null;
-      }
-    } catch {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.modelCatalog = [];
-      currentData.modelCatalogStatus = "unavailable";
-      validModelIds = null;
-    } finally {
-      if (modelCatalogPromise === request) {
-        modelCatalogPromise = null;
-      }
-      if (data === currentData) {
-        const routeName = currentRoute().name;
-        if (routeName === "model" || routeName === "media") {
-          rerenderModelPreservingFocus();
-        }
-        syncInlineErrors();
-        syncChrome();
-      }
-    }
-  })();
-
-  modelCatalogPromise = request;
-  return request;
-}
-
-async function handleLoadTranscriptionModels(options?: {
-  force?: boolean;
-}): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (transcriptionModelsPromise) {
-    return transcriptionModelsPromise;
-  }
-  if (!options?.force && data.transcriptionModelsStatus === "ready") {
-    return;
-  }
-
-  const currentData = data;
-  currentData.transcriptionModelsStatus = "loading";
-  const mediaScreenMounted =
-    currentRoute().name === "media" &&
-    appEl.querySelector("[data-model-field]") !== null;
-  if (mediaScreenMounted) {
-    rerenderModelPreservingFocus();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.listTranscriptionModels(
-        options?.force ? { refresh: true } : undefined,
-      );
-      if (data !== currentData) {
-        return;
-      }
-      if (res.available) {
-        currentData.transcriptionModels = res.models;
-        currentData.transcriptionModelsStatus = "ready";
-      } else {
-        currentData.transcriptionModels = [];
-        currentData.transcriptionModelsStatus = "unavailable";
-      }
-    } catch {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.transcriptionModels = [];
-      currentData.transcriptionModelsStatus = "unavailable";
-    } finally {
-      if (transcriptionModelsPromise === request) {
-        transcriptionModelsPromise = null;
-      }
-      if (data === currentData) {
-        if (currentRoute().name === "media") {
-          rerenderModelPreservingFocus();
-        }
-        syncInlineErrors();
-        syncChrome();
-      }
-    }
-  })();
-
-  transcriptionModelsPromise = request;
-  return request;
-}
-
-async function handleLoadModelEndpoints(
-  modelId: string,
-  options?: { force?: boolean },
+function runThreadAction(
+  threadKey: string,
+  action: "compact" | "clear",
+  confirm: () => Promise<boolean>,
+  execute: () => Promise<{
+    thread: AppData["threadDetails"] extends Map<string, infer T>
+      ? T | null
+      : never;
+    toast: string;
+  }>,
+  fallbackError: string,
 ): Promise<void> {
-  if (!data) {
-    return;
-  }
-  const normalized = modelId.trim();
-  if (!normalized || !normalized.includes("/")) {
-    return;
-  }
-  const existingPromise = modelEndpointsPromises.get(normalized);
-  if (existingPromise) {
-    return existingPromise;
-  }
-  const existingEntry = data.modelEndpointsByModel.get(normalized);
-  if (!options?.force && existingEntry?.status === "ready") {
-    return;
-  }
-
-  const currentData = data;
-  currentData.modelEndpointsByModel.set(normalized, {
-    endpoints: existingEntry?.endpoints ?? [],
-    status: "loading",
-    cachedAt: existingEntry?.cachedAt ?? null,
-  });
-
-  const route = currentRoute();
-  if (route.name === "provider") {
-    renderCurrentScreen("none");
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.listModelEndpoints(normalized, {
-        refresh: options?.force,
-      });
-      if (data !== currentData) {
-        return;
-      }
-      currentData.modelEndpointsByModel.set(normalized, {
-        endpoints: res.available ? res.endpoints : [],
-        status: res.available ? "ready" : "unavailable",
-        cachedAt: res.cachedAt,
-      });
-    } catch {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.modelEndpointsByModel.set(normalized, {
-        endpoints: [],
-        status: "unavailable",
-        cachedAt: null,
-      });
-    } finally {
-      if (modelEndpointsPromises.get(normalized) === request) {
-        modelEndpointsPromises.delete(normalized);
-      }
-      if (data === currentData) {
-        const activeRoute = currentRoute();
-        if (activeRoute.name === "provider") {
-          const scrollY = getScrollY();
-          renderCurrentScreen("none");
-          applyScrollTop(scrollY);
-        } else if (activeRoute.name === "model") {
-          rerenderModelPreservingFocus();
-        }
-      }
-    }
-  })();
-
-  modelEndpointsPromises.set(normalized, request);
-  return request;
-}
-
-function rerenderKarmaPreservingFocus(): void {
-  const active = document.activeElement;
-  let focusedFieldKey: string | null = null;
-  let selectionStart: number | null = null;
-  let selectionEnd: number | null = null;
-
-  if (active instanceof HTMLInputElement && active.dataset.fieldKey) {
-    focusedFieldKey = active.dataset.fieldKey;
-    selectionStart = active.selectionStart;
-    selectionEnd = active.selectionEnd;
-  }
-
-  const scrollY = getScrollY();
-  renderCurrentScreen("none");
-  applyScrollTop(scrollY);
-
-  if (focusedFieldKey) {
-    const nextInput = appEl.querySelector<HTMLInputElement>(
-      `input[data-field-key="${focusedFieldKey}"]`,
-    );
-    if (nextInput) {
-      nextInput.focus({ preventScroll: true });
-      if (selectionStart !== null && selectionEnd !== null) {
-        const len = nextInput.value.length;
-        nextInput.setSelectionRange(
-          Math.min(selectionStart, len),
-          Math.min(selectionEnd, len),
-        );
-      }
-    }
-  }
-}
-
-function syncKarmaUserInList(user: KarmaUserState, tracked: boolean): void {
-  if (!data) {
-    return;
-  }
-  if (!tracked) {
-    data.karmaUsers = data.karmaUsers.filter((u) => u.userId !== user.userId);
-    return;
-  }
-  const index = data.karmaUsers.findIndex((u) => u.userId === user.userId);
-  if (index >= 0) {
-    data.karmaUsers[index] = user;
-  } else if (data.karmaUsersLoaded) {
-    data.karmaUsers = [user, ...data.karmaUsers];
-  }
-}
-
-async function handleLoadKarmaUsers(force = false): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (!force && data.karmaUsersLoaded) {
-    return;
-  }
-  if (karmaUsersPromise && !force) {
-    return karmaUsersPromise;
-  }
-
-  const currentData = data;
-  currentData.karmaUsersLoading = true;
-  currentData.karmaUsersError = null;
-  if (currentRoute().name === "karma") {
-    rerenderKarmaPreservingFocus();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.getKarma();
-      if (data !== currentData) {
-        return;
-      }
-      currentData.karmaSummary = res.summary;
-      currentData.karmaUsers = res.users;
-      currentData.karmaUsersLoaded = true;
-      currentData.karmaUsersError = null;
-      if (force) {
-        showToast("Tracked users refreshed");
-      }
-    } catch (error) {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.karmaUsersError =
-        error instanceof Error
-          ? error.message
-          : "Failed to load tracked users.";
-    } finally {
-      if (karmaUsersPromise === request) {
-        karmaUsersPromise = null;
-      }
-      if (data === currentData) {
-        currentData.karmaUsersLoading = false;
-        const active = currentRoute();
-        if (active.name === "karma") {
-          rerenderKarmaPreservingFocus();
-        } else if (active.name === "home") {
-          const scrollY = getScrollY();
-          renderCurrentScreen("none");
-          applyScrollTop(scrollY);
-        }
-      }
-    }
-  })();
-
-  karmaUsersPromise = request;
-  return request;
-}
-
-async function handleLoadDecisionModels(forceRefresh = false): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (
-    !forceRefresh &&
-    data.decisionModelsAvailable &&
-    data.decisionModels.length > 0
-  ) {
-    return;
-  }
-  if (decisionModelsPromise && !forceRefresh) {
-    return decisionModelsPromise;
-  }
-
-  const currentData = data;
-  currentData.decisionModelsLoading = true;
-  if (currentRoute().name === "karma") {
-    rerenderKarmaPreservingFocus();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.getKarmaModels(
-        forceRefresh ? { refresh: true } : undefined,
-      );
-      if (data !== currentData) {
-        return;
-      }
-      if (res.available) {
-        currentData.decisionModels = res.models;
-        currentData.decisionModelsAvailable = true;
-        validDecisionModelIds =
-          res.models.length > 0
-            ? new Set(res.models.map((model) => model.id))
-            : null;
-        if (forceRefresh) {
-          showToast("Decision models refreshed");
-        }
-      } else {
-        currentData.decisionModels = [];
-        currentData.decisionModelsAvailable = false;
-        validDecisionModelIds = null;
-      }
-    } catch {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.decisionModels = [];
-      currentData.decisionModelsAvailable = false;
-      validDecisionModelIds = null;
-    } finally {
-      if (decisionModelsPromise === request) {
-        decisionModelsPromise = null;
-      }
-      if (data === currentData) {
-        currentData.decisionModelsLoading = false;
-        if (currentRoute().name === "karma") {
-          rerenderKarmaPreservingFocus();
-        }
-        syncInlineErrors();
-        syncChrome();
-      }
-    }
-  })();
-
-  decisionModelsPromise = request;
-  return request;
-}
-
-async function handleLoadKarmaUserDetail(
-  userId: number,
-  force = false,
-): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (!force && data.karmaUserDetails[userId]) {
-    return;
-  }
-
-  const currentData = data;
-  const requestId = ++karmaUserDetailRequestId;
-  currentData.karmaUserDetailLoading = userId;
-  currentData.karmaUserDetailError = null;
-  const route = currentRoute();
-  if (
-    route.name === "karma-user" &&
-    route.userId === userId &&
-    !currentData.karmaUserDetails[userId]
-  ) {
-    renderCurrentScreen("none");
-  }
-
-  try {
-    const res = await adminApi.getKarmaUserDetail(userId);
-    if (data !== currentData) {
-      return;
-    }
-    currentData.karmaUserDetails[userId] = {
-      user: res.user,
-      tracked: res.tracked,
-      events: res.events,
-    };
-    currentData.karmaSummary = res.summary;
-    syncKarmaUserInList(res.user, res.tracked);
-  } catch (error) {
-    if (data === currentData && requestId === karmaUserDetailRequestId) {
-      currentData.karmaUserDetailError =
-        error instanceof Error
-          ? error.message
-          : "Failed to load user karma details.";
-    }
-  } finally {
-    if (data === currentData && requestId === karmaUserDetailRequestId) {
-      currentData.karmaUserDetailLoading = null;
-      const active = currentRoute();
-      if (active.name === "karma-user" && active.userId === userId) {
-        const scrollY = getScrollY();
-        renderCurrentScreen("none");
-        applyScrollTop(scrollY);
-      }
-    }
-  }
-}
-
-async function handleAdjustKarmaUser(
-  userId: number,
-  body: {
-    delta?: number | undefined;
-    score?: number | undefined;
-    unblock?: boolean | undefined;
-    note?: string | undefined;
-  },
-): Promise<boolean> {
-  if (!data || data.karmaUserBusy) {
-    return false;
-  }
-  const currentData = data;
-  currentData.karmaUserBusy = true;
-  renderCurrentScreen("none");
-
-  try {
-    const res = await adminApi.adjustKarmaUser(userId, body);
-    if (data !== currentData) {
-      return false;
-    }
-    currentData.karmaUserDetails[userId] = {
-      user: res.user,
-      tracked: res.tracked,
-      events: res.events,
-    };
-    currentData.karmaSummary = res.summary;
-    syncKarmaUserInList(res.user, res.tracked);
-    haptics.success();
-    if (body.unblock && body.delta === undefined && body.score === undefined) {
-      showToast("User unblocked");
-    } else {
-      showToast(`Karma updated to ${res.user.score}`);
-    }
-    return true;
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to update user karma.",
-    );
-    return false;
-  } finally {
-    if (data === currentData) {
-      currentData.karmaUserBusy = false;
-      const scrollY = getScrollY();
-      renderCurrentScreen("none");
-      applyScrollTop(scrollY);
-    }
-  }
-}
-
-async function handleResetKarmaUser(userId: number): Promise<boolean> {
-  if (!data || data.karmaUserBusy) {
-    return false;
-  }
-  const confirmed = await showDestructiveConfirm({
-    title: "Reset User Karma?",
-    message:
-      "Reset this user's karma score to 100, clear strikes, and lift any active block?",
-    confirmText: "Reset",
-  });
-  if (!confirmed || !data || data.karmaUserBusy) {
-    return false;
-  }
-
-  const currentData = data;
-  currentData.karmaUserBusy = true;
-  renderCurrentScreen("none");
-
-  try {
-    const res = await adminApi.resetKarmaUser(userId);
-    if (data !== currentData) {
-      return false;
-    }
-    currentData.karmaUserDetails[userId] = {
-      user: res.user,
-      tracked: res.tracked,
-      events: res.events,
-    };
-    currentData.karmaSummary = res.summary;
-    syncKarmaUserInList(res.user, res.tracked);
-    haptics.success();
-    showToast("Karma reset to 100");
-    return true;
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to reset user karma.",
-    );
-    return false;
-  } finally {
-    if (data === currentData) {
-      currentData.karmaUserBusy = false;
-      const scrollY = getScrollY();
-      renderCurrentScreen("none");
-      applyScrollTop(scrollY);
-    }
-  }
-}
-
-function syncToolsSummary(currentData: AppData): void {
-  currentData.toolsSummary = computeToolsSummary(
-    currentData.draft,
-    currentData.toolsSummary,
-    currentData.mcpServersLoaded ? currentData.mcpServers : null,
-    currentData.reminders,
-  );
-}
-
-function rerenderToolsPreservingScroll(): void {
-  const active = currentRoute();
-  if (
-    active.name === "tools" ||
-    active.name === "mcp-server" ||
-    active.name === "home"
-  ) {
-    const scrollY = getScrollY();
-    renderCurrentScreen("none");
-    applyScrollTop(scrollY);
-  }
-}
-
-async function handleLoadMcpServers(force = false): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (!force && data.mcpServersLoaded) {
-    return;
-  }
-  if (mcpServersPromise && !force) {
-    return mcpServersPromise;
-  }
-
-  const currentData = data;
-  currentData.mcpServersLoading = true;
-  currentData.mcpServersError = null;
-  const routeOnStart = currentRoute();
-  const needsMcpServerLoadingRender =
-    routeOnStart.name === "mcp-server" &&
-    routeOnStart.serverId !== "new" &&
-    !currentData.mcpServers?.some((item) => item.id === routeOnStart.serverId);
-  if (routeOnStart.name === "tools" || needsMcpServerLoadingRender) {
-    rerenderToolsPreservingScroll();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.listMcpServers();
-      if (data !== currentData) {
-        return;
-      }
-      currentData.mcpServers = res.servers;
-      currentData.mcpServersLoaded = true;
-      currentData.mcpServersError = null;
-      syncToolsSummary(currentData);
-    } catch (error) {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.mcpServersError =
-        error instanceof Error ? error.message : "Failed to load MCP servers.";
-    } finally {
-      if (mcpServersPromise === request) {
-        mcpServersPromise = null;
-      }
-      if (data === currentData) {
-        currentData.mcpServersLoading = false;
-        const active = currentRoute();
-        if (
-          active.name === "tools" ||
-          active.name === "home" ||
-          (active.name === "mcp-server" &&
-            active.serverId !== "new" &&
-            !isTextEntryFocused())
-        ) {
-          rerenderToolsPreservingScroll();
-        }
-      }
-    }
-  })();
-
-  mcpServersPromise = request;
-  return request;
-}
-
-async function handleCreateMcpServer(
-  input: AdminMcpServerCreateInput,
-): Promise<McpServerMutationResult> {
-  if (!data || data.mcpBusy) {
-    return { ok: false, error: "Another operation is already in progress." };
-  }
-  const currentData = data;
-  currentData.mcpBusy = true;
-  const startScrollY = getScrollY();
-  renderCurrentScreen("none");
-  applyScrollTop(startScrollY);
-
-  let shouldBackfillMcpServers = false;
-
-  try {
-    const res = await adminApi.createMcpServer(input);
-    if (data !== currentData) {
-      return { ok: false, error: "Session changed." };
-    }
-    if (currentData.mcpServersLoaded) {
-      const existing = currentData.mcpServers ?? [];
-      currentData.mcpServers = [...existing, res.server];
-      syncToolsSummary(currentData);
-    } else {
-      currentData.mcpServers = [res.server];
-      currentData.toolsSummary = {
-        ...currentData.toolsSummary,
-        mcpServerCount: currentData.toolsSummary.mcpServerCount + 1,
-        activeMcpServerCount:
-          currentData.toolsSummary.activeMcpServerCount +
-          (res.server.enabled ? 1 : 0),
-        activeMcpToolCount:
-          currentData.toolsSummary.activeMcpToolCount +
-          (res.server.enabled ? res.server.activeToolCount : 0),
-        mcpErrorCount:
-          currentData.toolsSummary.mcpErrorCount +
-          (res.server.enabled && res.server.lastStatus === "error" ? 1 : 0),
-      };
-      shouldBackfillMcpServers = true;
-    }
-
-    const top = navStack.at(-1);
-    if (top?.route.name === "mcp-server" && top.route.serverId === "new") {
-      top.route = { name: "mcp-server", serverId: res.server.id };
-      replaceHistoryForCurrentRoute();
-    }
-    haptics.success();
-    showToast("MCP server added");
-    return { ok: true, server: res.server };
-  } catch (error) {
-    haptics.error();
-    if (error instanceof ApiError) {
-      return {
-        ok: false,
-        error: error.message,
-        fieldErrors: error.fieldErrors,
-      };
-    }
-    return {
-      ok: false,
-      error:
-        error instanceof Error ? error.message : "Failed to add MCP server.",
-    };
-  } finally {
-    if (data === currentData) {
-      currentData.mcpBusy = false;
-      renderCurrentScreen("none");
-      if (shouldBackfillMcpServers) {
-        void handleLoadMcpServers(true);
-      }
-    }
-  }
-}
-
-async function handleUpdateMcpServer(
-  id: string,
-  patch: AdminMcpServerUpdateInput,
-): Promise<McpServerMutationResult> {
-  if (!data || data.mcpBusy) {
-    return { ok: false, error: "Another operation is already in progress." };
-  }
-  const currentData = data;
-  currentData.mcpBusy = true;
-  const startScrollY = getScrollY();
-  renderCurrentScreen("none");
-  applyScrollTop(startScrollY);
-
-  try {
-    const res = await adminApi.updateMcpServer(id, patch);
-    if (data !== currentData) {
-      return { ok: false, error: "Session changed." };
-    }
-    const list = currentData.mcpServers ?? [];
-    const idx = list.findIndex((item) => item.id === id);
-    if (idx >= 0) {
-      currentData.mcpServers = list.map((item) =>
-        item.id === id ? res.server : item,
-      );
-    } else {
-      currentData.mcpServers = [...list, res.server];
-    }
-    syncToolsSummary(currentData);
-    const active = currentRoute();
-    if (active.name === "mcp-server" && active.serverId === id) {
-      resetMcpServerScreenState();
-    }
-    haptics.success();
-    showToast("MCP server saved");
-    return { ok: true, server: res.server };
-  } catch (error) {
-    haptics.error();
-    if (error instanceof ApiError) {
-      return {
-        ok: false,
-        error: error.message,
-        fieldErrors: error.fieldErrors,
-      };
-    }
-    return {
-      ok: false,
-      error:
-        error instanceof Error ? error.message : "Failed to save MCP server.",
-    };
-  } finally {
-    if (data === currentData) {
-      currentData.mcpBusy = false;
-      const scrollY = getScrollY();
-      renderCurrentScreen("none");
-      applyScrollTop(scrollY);
-    }
-  }
-}
-
-async function handleDeleteMcpServer(id: string): Promise<boolean> {
-  if (!data || data.mcpBusy) {
-    return false;
-  }
-  const server = data.mcpServers?.find((item) => item.id === id);
-  const confirmed = await showDestructiveConfirm({
-    title: "Remove MCP Server?",
-    message: server
-      ? `Remove "${server.name}" and its cached tools?`
-      : "Remove this MCP server and its cached tools?",
-    confirmText: "Remove",
-  });
-  if (!confirmed || !data || data.mcpBusy) {
-    return false;
-  }
-
-  const currentData = data;
-  currentData.mcpBusy = true;
-  renderCurrentScreen("none");
-
-  try {
-    await adminApi.deleteMcpServer(id);
-    if (data !== currentData) {
-      return false;
-    }
-    currentData.mcpServers = (currentData.mcpServers ?? []).filter(
-      (item) => item.id !== id,
-    );
-    syncToolsSummary(currentData);
-    resetMcpServerScreenState();
-    haptics.success();
-    showToast("MCP server removed");
-    currentData.mcpBusy = false;
-    const active = currentRoute();
-    if (active.name === "mcp-server" && active.serverId === id) {
-      if (navStack.length > 1) {
-        goBack();
-      } else {
-        navigate({ name: "tools" });
-      }
-    } else {
-      renderCurrentScreen("none");
-    }
-    return true;
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to remove MCP server.",
-    );
-    return false;
-  } finally {
-    if (data === currentData && currentData.mcpBusy) {
-      currentData.mcpBusy = false;
-      renderCurrentScreen("none");
-    }
-  }
-}
-
-async function handleTestMcpServer(id: string): Promise<AdminMcpServer | null> {
-  if (!data || data.mcpTestingId !== null || data.mcpBusy) {
-    return null;
-  }
-  const currentData = data;
-  currentData.mcpTestingId = id;
-  const startScrollY = getScrollY();
-  renderCurrentScreen("none");
-  applyScrollTop(startScrollY);
-
-  try {
-    const res = await adminApi.testMcpServer(id);
-    if (data !== currentData) {
-      return null;
-    }
-    const list = currentData.mcpServers ?? [];
-    const idx = list.findIndex((item) => item.id === id);
-    if (idx >= 0) {
-      currentData.mcpServers = list.map((item) =>
-        item.id === id ? res.server : item,
-      );
-    } else {
-      currentData.mcpServers = [...list, res.server];
-    }
-    syncToolsSummary(currentData);
-    if (res.server.lastStatus === "ok") {
+  return runGuardedMutation({
+    confirm,
+    setBusy: (_, busy) => setThreadBusyAction(busy ? action : null),
+    renderStart: () => renderCurrentScreen("none"),
+    renderEnd: () => renderCurrentScreen("none"),
+    execute: async (d) => {
+      const { thread, toast } = await execute();
+      if (data !== d) return;
+      if (thread) d.threadDetails.set(threadKey, thread);
+      d.threads = (await adminApi.listThreads()).threads;
       haptics.success();
-      const count = res.server.discoveredTools.length;
-      showToast(
-        `Connected · ${count} ${count === 1 ? "tool" : "tools"} discovered`,
-      );
-    } else {
-      haptics.error();
-      showToast("Connection check failed");
-    }
-    return res.server;
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to test MCP server.",
-    );
-    return null;
-  } finally {
-    if (data === currentData) {
-      currentData.mcpTestingId = null;
-      const scrollY = getScrollY();
-      renderCurrentScreen("none");
-      applyScrollTop(scrollY);
-    }
-  }
+      showToast(toast);
+    },
+    fallbackError,
+    failValue: undefined,
+  });
 }
 
-async function handleLoadReminders(force = false): Promise<void> {
-  if (!data) {
-    return;
-  }
-  if (!force && data.reminders !== null) {
-    return;
-  }
-  if (remindersPromise && !force) {
-    return remindersPromise;
-  }
-
-  const currentData = data;
-  currentData.remindersLoading = true;
-  currentData.remindersError = null;
-  if (currentRoute().name === "tools") {
-    rerenderToolsPreservingScroll();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
-    try {
-      const res = await adminApi.listReminders();
-      if (data !== currentData) {
-        return;
-      }
-      currentData.reminders = res.reminders;
-      currentData.remindersError = null;
-      syncToolsSummary(currentData);
-      if (force) {
-        showToast("Reminders refreshed");
-      }
-    } catch (error) {
-      if (data !== currentData) {
-        return;
-      }
-      currentData.remindersError =
-        error instanceof Error ? error.message : "Failed to load reminders.";
-    } finally {
-      if (remindersPromise === request) {
-        remindersPromise = null;
-      }
-      if (data === currentData) {
-        currentData.remindersLoading = false;
-        rerenderToolsPreservingScroll();
-      }
-    }
-  })();
-
-  remindersPromise = request;
-  return request;
+function runKarmaUserMutation(
+  userId: number,
+  execute: () => Promise<AdminKarmaUserDetailResponse>,
+  toastMessage: (res: AdminKarmaUserDetailResponse) => string,
+  fallbackError: string,
+  confirm?: () => Promise<boolean>,
+): Promise<boolean> {
+  return runGuardedMutation({
+    isBusy: (d) => d.karmaUserBusy,
+    confirm,
+    setBusy: (d, busy) => {
+      d.karmaUserBusy = busy;
+    },
+    renderStart: () => renderCurrentScreen("none"),
+    renderEnd: () => rerenderPreservingState(),
+    execute: async (d) => {
+      const res = await execute();
+      if (data !== d) return false;
+      applyKarmaUserDetail(d, userId, res);
+      haptics.success();
+      showToast(toastMessage(res));
+      return true;
+    },
+    fallbackError,
+    failValue: false,
+  });
 }
 
-async function handleCancelReminder(id: number): Promise<boolean> {
-  if (!data || data.reminderBusyId !== null) {
-    return false;
+async function runMcpSaveMutation(options: {
+  execute: () => Promise<{ server: AdminMcpServer }>;
+  onApplied: (d: AppData, server: AdminMcpServer) => void;
+  toast: string;
+  fallbackError: string;
+  renderOnFinally: "full" | "preserve";
+  afterFinally?: () => void;
+}): Promise<McpServerMutationResult> {
+  if (!data || data.mcpBusy) {
+    return { ok: false, error: "Another operation is already in progress." };
   }
   const currentData = data;
-  currentData.reminderBusyId = id;
-  rerenderToolsPreservingScroll();
-
+  currentData.mcpBusy = true;
+  rerenderPreservingState();
   try {
-    await adminApi.cancelReminder(id);
-    if (data !== currentData) {
-      return false;
-    }
-    currentData.reminders = (currentData.reminders ?? []).filter(
-      (item) => item.id !== id,
-    );
-    syncToolsSummary(currentData);
+    const res = await options.execute();
+    if (data !== currentData) return { ok: false, error: "Session changed." };
+    options.onApplied(currentData, res.server);
     haptics.success();
-    showToast("Reminder cancelled");
-    return true;
+    showToast(options.toast);
+    return { ok: true, server: res.server };
   } catch (error) {
     haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to cancel reminder.",
-    );
-    return false;
+    return error instanceof ApiError
+      ? { ok: false, error: error.message, fieldErrors: error.fieldErrors }
+      : { ok: false, error: getErrorMessage(error, options.fallbackError) };
   } finally {
     if (data === currentData) {
-      currentData.reminderBusyId = null;
-      rerenderToolsPreservingScroll();
+      currentData.mcpBusy = false;
+      if (options.renderOnFinally === "full") renderCurrentScreen("none");
+      else rerenderPreservingState();
+      options.afterFinally?.();
     }
   }
 }
 
 function resetProactiveFilterState(): void {
-  if (!data) {
-    return;
-  }
+  if (!data) return;
   const wasNonDefault =
     data.proactiveFilter !== "all" || proactiveInFlightFilter === "triggered";
   data.proactiveFilter = "all";
   if (wasNonDefault) {
     proactiveRequestId += 1;
-    proactiveTriggersPromise = null;
+    inFlightLoads.delete("proactiveTriggers");
     proactiveInFlightFilter = null;
     data.proactiveLoading = false;
   }
 }
 
-function rerenderProactivePreservingScroll(): void {
-  const active = currentRoute();
-  if (active.name === "proactive" || active.name === "home") {
-    const scrollY = getScrollY();
-    renderCurrentScreen("none");
-    applyScrollTop(scrollY);
-  }
-}
+const SCREEN_ACTIONS: Omit<
+  ScreenContext,
+  "data" | "errors" | "updateDraft" | "updateDraftBatch"
+> = {
+  navigate,
+  flushSave: () => autosave.flush(),
+  rerender: () =>
+    rerenderPreservingState({ preserveFocus: true, syncChromeAfter: true }),
+  showToast,
 
-async function handleLoadProactiveTriggers(
-  force = false,
-  options?: { filter?: ProactiveTriggerFilter | undefined },
-): Promise<void> {
-  if (!data) {
-    return;
-  }
-  const currentData = data;
-  const nextFilter = options?.filter ?? currentData.proactiveFilter;
-  const filterChanged =
-    nextFilter !== proactiveLoadedFilter ||
-    nextFilter !== currentData.proactiveFilter;
-
-  if (
-    proactiveTriggersPromise &&
-    !force &&
-    proactiveInFlightFilter === nextFilter
-  ) {
-    return proactiveTriggersPromise;
-  }
-  if (
-    !force &&
-    !filterChanged &&
-    currentData.proactiveLoaded &&
-    currentData.proactiveError === null
-  ) {
-    return;
-  }
-
-  const requestId = ++proactiveRequestId;
-  const wasLoaded = currentData.proactiveLoaded;
-  currentData.proactiveFilter = nextFilter;
-  currentData.proactiveLoading = true;
-  currentData.proactiveError = null;
-  proactiveInFlightFilter = nextFilter;
-  if (currentRoute().name === "proactive") {
-    rerenderProactivePreservingScroll();
-  }
-
-  let request: Promise<void> | undefined;
-  request = (async () => {
+  async resetAllSettings() {
+    if (!data || isResetting) return;
+    const ok = await showDestructiveConfirm({
+      title: "Reset Settings?",
+      message:
+        "All runtime overrides will revert to defaults from environment configuration.",
+      confirmText: "Reset",
+    });
+    if (!ok || !data || isResetting) return;
+    isResetting = true;
     try {
-      const res = await adminApi.getProactiveTriggers({
-        limit: 50,
-        triggeredOnly: nextFilter === "triggered",
-      });
-      if (data !== currentData || requestId !== proactiveRequestId) {
-        return;
-      }
-      currentData.proactiveSummary = res.summary;
-      currentData.proactiveHealth = res.health;
-      currentData.proactiveTriggers = res.triggers;
-      currentData.proactiveLoaded = true;
-      currentData.proactiveError = null;
-      proactiveLoadedFilter = nextFilter;
-      if (force) {
-        showToast("Trigger log refreshed");
-      }
+      await autosave.cancelAndWaitForIdle();
+      const updated = await adminApi.resetSettings();
+      data.saved = cloneRuntimeSettings(updated.settings);
+      data.draft = cloneRuntimeSettings(updated.settings);
+      data.defaults = cloneRuntimeSettings(updated.defaults);
+      data.overriddenKeys = updated.overriddenKeys;
+      serverErrors = {};
+      resetAllScreenStates();
+      syncToolsSummary(data);
+      haptics.success();
+      renderCurrentScreen("none");
+      syncChrome();
+      showToast("Settings reset to defaults");
     } catch (error) {
-      if (data !== currentData || requestId !== proactiveRequestId) {
-        return;
-      }
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Failed to load proactive trigger log.";
-      currentData.proactiveError = message;
-      if ((force || filterChanged) && wasLoaded) {
-        haptics.error();
-        showToast(message);
+      autosave.resync();
+      syncChrome();
+      await alertError(error, "Failed to reset settings.");
+    } finally {
+      isResetting = false;
+    }
+  },
+
+  reapplyGroupSettings: () =>
+    runGuardedMutation({
+      setBusy: (_, busy) => setReapplyingGroupSettings(busy),
+      renderStart: () => renderCurrentScreen("none"),
+      renderEnd: () => renderCurrentScreen("none"),
+      execute: async (d) => {
+        const result = await adminApi.reapplyGroupSettings();
+        if (data !== d) return;
+        d.status.bot = result.bot;
+        haptics.success();
+        showToast(
+          result.updated
+            ? "Group settings updated"
+            : "Group settings already active",
+        );
+      },
+      fallbackError: "Failed to re-apply Telegram group settings.",
+      failValue: undefined,
+    }),
+
+  refreshThreads: () =>
+    runGuardedMutation({
+      execute: async (d) => {
+        const res = await adminApi.listThreads();
+        if (data !== d) return;
+        d.threads = res.threads;
+        renderCurrentScreen("none");
+        showToast("Threads refreshed");
+      },
+      fallbackError: "Failed to refresh threads.",
+      failValue: undefined,
+    }),
+
+  compactThread: (threadKey) =>
+    runThreadAction(
+      threadKey,
+      "compact",
+      () =>
+        showNativeConfirm(
+          "Summarize older messages in this thread now if it exceeds context budgets?",
+        ),
+      async () => {
+        const res = await adminApi.compactThread(threadKey);
+        return {
+          thread: res.thread,
+          toast: res.result.compacted
+            ? `Compacted to epoch e${res.result.epoch ?? "?"}`
+            : `No compaction needed (${res.result.reason})`,
+        };
+      },
+      "Compaction failed.",
+    ),
+
+  clearThread: (threadKey) =>
+    runThreadAction(
+      threadKey,
+      "clear",
+      () =>
+        showDestructiveConfirm({
+          title: "Clear Thread Memory?",
+          message:
+            "Delete all stored messages, attachments, and compacted summaries for this thread? This cannot be undone.",
+          confirmText: "Clear",
+        }),
+      async () => {
+        const res = await adminApi.clearThread(threadKey);
+        return {
+          thread: res.thread,
+          toast: `Thread cleared (epoch e${res.epoch})`,
+        };
+      },
+      "Failed to clear thread.",
+    ),
+
+  loadModelCatalog: (options) =>
+    runCatalogLoad({
+      key: "modelCatalog",
+      coalesceWhenForce: true,
+      force: options?.force,
+      skipIfReady: data?.modelCatalogStatus === "ready",
+      routes: ["model", "media"],
+      requireModelFieldOnStart: true,
+      skipIfDialogOpen: true,
+      onStart: (d) => {
+        d.modelCatalogStatus = "loading";
+      },
+      fetch: () => adminApi.listModels(),
+      onAvailable: (d, res) => {
+        d.modelCatalog = res.models;
+        d.modelCatalogStatus = "ready";
+        validModelIds = new Set(res.models.map((m) => m.id));
+      },
+      onUnavailable: (d) => {
+        d.modelCatalog = [];
+        d.modelCatalogStatus = "unavailable";
+        validModelIds = null;
+      },
+    }),
+
+  loadTranscriptionModels: (options) =>
+    runCatalogLoad({
+      key: "transcriptionModels",
+      coalesceWhenForce: true,
+      force: options?.force,
+      skipIfReady: data?.transcriptionModelsStatus === "ready",
+      routes: ["media"],
+      requireModelFieldOnStart: true,
+      skipIfDialogOpen: true,
+      onStart: (d) => {
+        d.transcriptionModelsStatus = "loading";
+      },
+      fetch: () =>
+        adminApi.listTranscriptionModels(
+          options?.force ? { refresh: true } : undefined,
+        ),
+      onAvailable: (d, res) => {
+        d.transcriptionModels = res.models;
+        d.transcriptionModelsStatus = "ready";
+      },
+      onUnavailable: (d) => {
+        d.transcriptionModels = [];
+        d.transcriptionModelsStatus = "unavailable";
+      },
+    }),
+
+  loadModelEndpoints(modelId, options) {
+    const normalized = modelId.trim();
+    if (!normalized || !normalized.includes("/")) return Promise.resolve();
+    const existing = data?.modelEndpointsByModel.get(normalized);
+    return runSingleFlight(`endpoints:${normalized}`, {
+      coalesceWhenForce: true,
+      force: options?.force,
+      skipIfReady: existing?.status === "ready",
+      onStart: (d) => {
+        setModelEndpointsEntry(
+          d,
+          normalized,
+          existing?.endpoints ?? [],
+          "loading",
+          existing?.cachedAt ?? null,
+        );
+        if (currentRoute().name === "provider") renderCurrentScreen("none");
+      },
+      fetch: () =>
+        adminApi.listModelEndpoints(normalized, { refresh: options?.force }),
+      onSuccess: (d, res) =>
+        setModelEndpointsEntry(
+          d,
+          normalized,
+          res.available ? res.endpoints : [],
+          res.available ? "ready" : "unavailable",
+          res.cachedAt,
+        ),
+      onError: (d) =>
+        setModelEndpointsEntry(d, normalized, [], "unavailable", null),
+      onFinally: () => {
+        const r = currentRoute().name;
+        if (r === "provider") rerenderPreservingState();
+        else if (r === "model") {
+          rerenderPreservingState({
+            preserveFocus: true,
+            skipIfDialogOpen: true,
+          });
+        }
+      },
+    });
+  },
+
+  loadKarmaUsers: (force = false) =>
+    runSingleFlight("karmaUsers", {
+      force,
+      skipIfReady: Boolean(data?.karmaUsersLoaded),
+      onStart: (d) => {
+        d.karmaUsersLoading = true;
+        d.karmaUsersError = null;
+        rerenderIf(["karma"], { preserveFocus: true });
+      },
+      fetch: () => adminApi.getKarma(),
+      onSuccess: (d, res) => {
+        d.karmaSummary = res.summary;
+        d.karmaUsers = res.users;
+        d.karmaUsersLoaded = true;
+        d.karmaUsersError = null;
+        if (force) showToast("Tracked users refreshed");
+      },
+      onError: (d, err) => {
+        d.karmaUsersError = getErrorMessage(
+          err,
+          "Failed to load tracked users.",
+        );
+      },
+      onFinally: (d) => {
+        d.karmaUsersLoading = false;
+        const r = currentRoute().name;
+        if (r === "karma") rerenderPreservingState({ preserveFocus: true });
+        else if (r === "home") rerenderPreservingState();
+      },
+    }),
+
+  loadDecisionModels: (forceRefresh = false) =>
+    runCatalogLoad({
+      key: "decisionModels",
+      force: forceRefresh,
+      skipIfReady: Boolean(
+        data?.decisionModelsAvailable && data.decisionModels.length > 0,
+      ),
+      routes: ["karma"],
+      onStart: (d) => {
+        d.decisionModelsLoading = true;
+      },
+      fetch: () =>
+        adminApi.getKarmaModels(forceRefresh ? { refresh: true } : undefined),
+      onAvailable: (d, res) => {
+        d.decisionModels = res.models;
+        d.decisionModelsAvailable = true;
+        validDecisionModelIds =
+          res.models.length > 0 ? new Set(res.models.map((m) => m.id)) : null;
+        if (forceRefresh) showToast("Decision models refreshed");
+      },
+      onUnavailable: (d) => {
+        d.decisionModels = [];
+        d.decisionModelsAvailable = false;
+        validDecisionModelIds = null;
+      },
+      onDone: (d) => {
+        d.decisionModelsLoading = false;
+      },
+    }),
+
+  async loadKarmaUserDetail(userId, force = false) {
+    if (!data || (!force && data.karmaUserDetails[userId])) return;
+    const currentData = data;
+    const requestId = ++karmaUserDetailRequestId;
+    currentData.karmaUserDetailLoading = userId;
+    currentData.karmaUserDetailError = null;
+    const isViewing = () => {
+      const r = currentRoute();
+      return r.name === "karma-user" && r.userId === userId;
+    };
+    if (isViewing() && !currentData.karmaUserDetails[userId]) {
+      renderCurrentScreen("none");
+    }
+    try {
+      const res = await adminApi.getKarmaUserDetail(userId);
+      if (data === currentData) applyKarmaUserDetail(currentData, userId, res);
+    } catch (error) {
+      if (data === currentData && requestId === karmaUserDetailRequestId) {
+        currentData.karmaUserDetailError = getErrorMessage(
+          error,
+          "Failed to load user karma details.",
+        );
       }
     } finally {
-      if (proactiveTriggersPromise === request) {
-        proactiveTriggersPromise = null;
-        proactiveInFlightFilter = null;
-      }
-      if (data === currentData && requestId === proactiveRequestId) {
-        currentData.proactiveLoading = false;
-        rerenderProactivePreservingScroll();
+      if (data === currentData && requestId === karmaUserDetailRequestId) {
+        currentData.karmaUserDetailLoading = null;
+        if (isViewing()) rerenderPreservingState();
       }
     }
-  })();
+  },
 
-  proactiveTriggersPromise = request;
-  return request;
+  adjustKarmaUser: (userId, body) =>
+    runKarmaUserMutation(
+      userId,
+      () => adminApi.adjustKarmaUser(userId, body),
+      (res) =>
+        body.unblock && body.delta === undefined && body.score === undefined
+          ? "User unblocked"
+          : `Karma updated to ${res.user.score}`,
+      "Failed to update user karma.",
+    ),
+
+  resetKarmaUser: (userId) =>
+    runKarmaUserMutation(
+      userId,
+      () => adminApi.resetKarmaUser(userId),
+      () => "Karma reset to 100",
+      "Failed to reset user karma.",
+      () =>
+        showDestructiveConfirm({
+          title: "Reset User Karma?",
+          message:
+            "Reset this user's karma score to 100, clear strikes, and lift any active block?",
+          confirmText: "Reset",
+        }),
+    ),
+
+  loadMcpServers: (force = false) =>
+    runSingleFlight("mcpServers", {
+      force,
+      skipIfReady: Boolean(data?.mcpServersLoaded),
+      onStart: (d) => {
+        d.mcpServersLoading = true;
+        d.mcpServersError = null;
+        const r = currentRoute();
+        if (
+          r.name === "tools" ||
+          (r.name === "mcp-server" &&
+            r.serverId !== "new" &&
+            !d.mcpServers?.some((item) => item.id === r.serverId))
+        ) {
+          rerenderPreservingState();
+        }
+      },
+      fetch: () => adminApi.listMcpServers(),
+      onSuccess: (d, res) => {
+        d.mcpServers = res.servers;
+        d.mcpServersLoaded = true;
+        d.mcpServersError = null;
+        syncToolsSummary(d);
+      },
+      onError: (d, err) => {
+        d.mcpServersError = getErrorMessage(err, "Failed to load MCP servers.");
+      },
+      onFinally: (d) => {
+        d.mcpServersLoading = false;
+        const r = currentRoute();
+        if (
+          r.name === "tools" ||
+          r.name === "home" ||
+          (r.name === "mcp-server" &&
+            r.serverId !== "new" &&
+            !isTextEntryFocused())
+        ) {
+          rerenderPreservingState();
+        }
+      },
+    }),
+
+  createMcpServer(input: AdminMcpServerCreateInput) {
+    let shouldBackfill = false;
+    return runMcpSaveMutation({
+      execute: () => adminApi.createMcpServer(input),
+      onApplied: (d, server) => {
+        if (d.mcpServersLoaded) {
+          upsertMcpServer(d, server);
+        } else {
+          d.mcpServers = [server];
+          const s = d.toolsSummary;
+          d.toolsSummary = {
+            ...s,
+            mcpServerCount: s.mcpServerCount + 1,
+            activeMcpServerCount:
+              s.activeMcpServerCount + (server.enabled ? 1 : 0),
+            activeMcpToolCount:
+              s.activeMcpToolCount +
+              (server.enabled ? server.activeToolCount : 0),
+            mcpErrorCount:
+              s.mcpErrorCount +
+              (server.enabled && server.lastStatus === "error" ? 1 : 0),
+          };
+          shouldBackfill = true;
+        }
+        const top = navStack.at(-1);
+        if (top?.route.name === "mcp-server" && top.route.serverId === "new") {
+          top.route = { name: "mcp-server", serverId: server.id };
+          syncHistory("replace", currentRoute());
+        }
+      },
+      toast: "MCP server added",
+      fallbackError: "Failed to add MCP server.",
+      renderOnFinally: "full",
+      afterFinally: () => {
+        if (shouldBackfill) void SCREEN_ACTIONS.loadMcpServers(true);
+      },
+    });
+  },
+
+  updateMcpServer: (id: string, patch: AdminMcpServerUpdateInput) =>
+    runMcpSaveMutation({
+      execute: () => adminApi.updateMcpServer(id, patch),
+      onApplied: (d, server) => {
+        upsertMcpServer(d, server);
+        const r = currentRoute();
+        if (r.name === "mcp-server" && r.serverId === id) {
+          resetMcpServerScreenState();
+        }
+      },
+      toast: "MCP server saved",
+      fallbackError: "Failed to save MCP server.",
+      renderOnFinally: "preserve",
+    }),
+
+  deleteMcpServer(id) {
+    let navigatedAway = false;
+    return runGuardedMutation({
+      isBusy: (d) => d.mcpBusy,
+      confirm: (d) => {
+        const server = d.mcpServers?.find((item) => item.id === id);
+        return showDestructiveConfirm({
+          title: "Remove MCP Server?",
+          message: server
+            ? `Remove "${server.name}" and its cached tools?`
+            : "Remove this MCP server and its cached tools?",
+          confirmText: "Remove",
+        });
+      },
+      setBusy: (d, busy) => {
+        d.mcpBusy = busy;
+      },
+      renderStart: () => renderCurrentScreen("none"),
+      renderEnd: () => {
+        if (!navigatedAway) renderCurrentScreen("none");
+      },
+      execute: async (d) => {
+        await adminApi.deleteMcpServer(id);
+        if (data !== d) return false;
+        d.mcpServers = (d.mcpServers ?? []).filter((item) => item.id !== id);
+        syncToolsSummary(d);
+        resetMcpServerScreenState();
+        haptics.success();
+        showToast("MCP server removed");
+        d.mcpBusy = false;
+        const r = currentRoute();
+        if (r.name === "mcp-server" && r.serverId === id) {
+          navigatedAway = true;
+          if (navStack.length > 1) goBack();
+          else navigate({ name: "tools" });
+        }
+        return true;
+      },
+      fallbackError: "Failed to remove MCP server.",
+      failValue: false,
+    });
+  },
+
+  testMcpServer: (id) =>
+    runGuardedMutation<AdminMcpServer | null>({
+      isBusy: (d) => d.mcpTestingId !== null || d.mcpBusy,
+      setBusy: (d, busy) => {
+        d.mcpTestingId = busy ? id : null;
+      },
+      renderStart: () => rerenderPreservingState(),
+      renderEnd: () => rerenderPreservingState(),
+      execute: async (d) => {
+        const res = await adminApi.testMcpServer(id);
+        if (data !== d) return null;
+        upsertMcpServer(d, res.server);
+        if (res.server.lastStatus === "ok") {
+          haptics.success();
+          const n = res.server.discoveredTools.length;
+          showToast(
+            `Connected · ${n} ${n === 1 ? "tool" : "tools"} discovered`,
+          );
+        } else {
+          haptics.error();
+          showToast("Connection check failed");
+        }
+        return res.server;
+      },
+      fallbackError: "Failed to test MCP server.",
+      failValue: null,
+    }),
+
+  loadReminders: (force = false) =>
+    runSingleFlight("reminders", {
+      force,
+      skipIfReady: data?.reminders !== null,
+      onStart: (d) => {
+        d.remindersLoading = true;
+        d.remindersError = null;
+        rerenderIf(["tools"]);
+      },
+      fetch: () => adminApi.listReminders(),
+      onSuccess: (d, res) => {
+        d.reminders = res.reminders;
+        d.remindersError = null;
+        syncToolsSummary(d);
+        if (force) showToast("Reminders refreshed");
+      },
+      onError: (d, err) => {
+        d.remindersError = getErrorMessage(err, "Failed to load reminders.");
+      },
+      onFinally: (d) => {
+        d.remindersLoading = false;
+        rerenderIf(["tools", "mcp-server", "home"]);
+      },
+    }),
+
+  cancelReminder: (id) =>
+    runGuardedMutation({
+      isBusy: (d) => d.reminderBusyId !== null,
+      setBusy: (d, busy) => {
+        d.reminderBusyId = busy ? id : null;
+      },
+      renderStart: () => rerenderIf(["tools", "mcp-server", "home"]),
+      renderEnd: () => rerenderIf(["tools", "mcp-server", "home"]),
+      execute: async (d) => {
+        await adminApi.cancelReminder(id);
+        if (data !== d) return false;
+        d.reminders = (d.reminders ?? []).filter((item) => item.id !== id);
+        syncToolsSummary(d);
+        haptics.success();
+        showToast("Reminder cancelled");
+        return true;
+      },
+      fallbackError: "Failed to cancel reminder.",
+      failValue: false,
+    }),
+
+  async loadProactiveTriggers(force = false, options) {
+    if (!data) return;
+    const currentData = data;
+    const nextFilter = options?.filter ?? currentData.proactiveFilter;
+    const filterChanged =
+      nextFilter !== proactiveLoadedFilter ||
+      nextFilter !== currentData.proactiveFilter;
+    const existing = inFlightLoads.get("proactiveTriggers");
+    if (existing && !force && proactiveInFlightFilter === nextFilter) {
+      return existing;
+    }
+    if (
+      !force &&
+      !filterChanged &&
+      currentData.proactiveLoaded &&
+      currentData.proactiveError === null
+    ) {
+      return;
+    }
+
+    const requestId = ++proactiveRequestId;
+    const wasLoaded = currentData.proactiveLoaded;
+    currentData.proactiveFilter = nextFilter;
+    currentData.proactiveLoading = true;
+    currentData.proactiveError = null;
+    proactiveInFlightFilter = nextFilter;
+    rerenderIf(["proactive"]);
+
+    let request: Promise<void> | undefined;
+    request = (async () => {
+      try {
+        const res = await adminApi.getProactiveTriggers({
+          limit: 50,
+          triggeredOnly: nextFilter === "triggered",
+        });
+        if (data !== currentData || requestId !== proactiveRequestId) return;
+        currentData.proactiveSummary = res.summary;
+        currentData.proactiveHealth = res.health;
+        currentData.proactiveTriggers = res.triggers;
+        currentData.proactiveLoaded = true;
+        currentData.proactiveError = null;
+        proactiveLoadedFilter = nextFilter;
+        if (force) showToast("Trigger log refreshed");
+      } catch (error) {
+        if (data !== currentData || requestId !== proactiveRequestId) return;
+        const msg = getErrorMessage(
+          error,
+          "Failed to load proactive trigger log.",
+        );
+        currentData.proactiveError = msg;
+        if ((force || filterChanged) && wasLoaded) {
+          haptics.error();
+          showToast(msg);
+        }
+      } finally {
+        if (inFlightLoads.get("proactiveTriggers") === request) {
+          inFlightLoads.delete("proactiveTriggers");
+          proactiveInFlightFilter = null;
+        }
+        if (data === currentData && requestId === proactiveRequestId) {
+          currentData.proactiveLoading = false;
+          rerenderIf(["proactive", "home"]);
+        }
+      }
+    })();
+    inFlightLoads.set("proactiveTriggers", request);
+    return request;
+  },
+
+  clearProactiveTriggers: () =>
+    runGuardedMutation({
+      isBusy: (d) => d.proactiveBusy,
+      confirm: () =>
+        showDestructiveConfirm({
+          title: "Clear Trigger Log?",
+          message:
+            "Delete all logged proactive trigger evaluations? This cannot be undone.",
+          confirmText: "Clear",
+        }),
+      setBusy: (d, busy) => {
+        if (busy) {
+          inFlightLoads.delete("proactiveTriggers");
+          proactiveInFlightFilter = null;
+          d.proactiveLoading = false;
+        }
+        d.proactiveBusy = busy;
+      },
+      renderStart: () => rerenderIf(["proactive", "home"]),
+      renderEnd: () => rerenderIf(["proactive", "home"]),
+      execute: async (d) => {
+        const clearReqId = ++proactiveRequestId;
+        const res = await adminApi.clearProactiveTriggers();
+        if (data !== d) return false;
+        if (clearReqId === proactiveRequestId) {
+          d.proactiveTriggers = [];
+          d.proactiveSummary = res.summary;
+          d.proactiveLoaded = true;
+          d.proactiveError = null;
+          proactiveLoadedFilter = d.proactiveFilter;
+        }
+        haptics.success();
+        showToast(
+          res.cleared === 1
+            ? "Cleared 1 trigger log entry"
+            : `Cleared ${res.cleared} trigger log entries`,
+        );
+        return true;
+      },
+      fallbackError: "Failed to clear trigger log.",
+      failValue: false,
+    }),
+};
+
+function prefetchForRoute(
+  route: Route,
+  options?: { skipLoadedThread?: boolean },
+): void {
+  if (!data) return;
+  switch (route.name) {
+    case "thread-detail":
+      if (
+        !options?.skipLoadedThread ||
+        !data.threadDetails.has(route.threadKey)
+      ) {
+        void handleLoadThreadDetail(route.threadKey, {
+          skipInitialRender: true,
+        });
+      }
+      break;
+    case "model":
+      void SCREEN_ACTIONS.loadModelCatalog();
+      if (data.draft.model.trim()) {
+        void SCREEN_ACTIONS.loadModelEndpoints(data.draft.model);
+      }
+      if (data.draft.compactionModel?.trim()) {
+        void SCREEN_ACTIONS.loadModelEndpoints(data.draft.compactionModel);
+      }
+      break;
+    case "provider":
+      void SCREEN_ACTIONS.loadModelEndpoints(
+        route.target === "compaction"
+          ? (data.draft.compactionModel ?? data.draft.model)
+          : data.draft.model,
+      );
+      break;
+    case "media":
+      void SCREEN_ACTIONS.loadModelCatalog();
+      void SCREEN_ACTIONS.loadTranscriptionModels();
+      break;
+    case "karma":
+      void SCREEN_ACTIONS.loadKarmaUsers();
+      void SCREEN_ACTIONS.loadDecisionModels();
+      break;
+    case "karma-user":
+      void SCREEN_ACTIONS.loadKarmaUserDetail(route.userId, true);
+      break;
+    case "tools":
+      void SCREEN_ACTIONS.loadMcpServers();
+      if (data.draft.toolRemindersEnabled) void SCREEN_ACTIONS.loadReminders();
+      break;
+    case "mcp-server":
+      if (route.serverId !== "new") void SCREEN_ACTIONS.loadMcpServers();
+      break;
+    case "proactive":
+      void SCREEN_ACTIONS.loadProactiveTriggers();
+      break;
+    default:
+      break;
+  }
 }
 
-async function handleClearProactiveTriggers(): Promise<boolean> {
-  if (!data || data.proactiveBusy) {
-    return false;
-  }
-  const confirmed = await showDestructiveConfirm({
-    title: "Clear Trigger Log?",
-    message:
-      "Delete all logged proactive trigger evaluations? This cannot be undone.",
-    confirmText: "Clear",
-  });
-  if (!confirmed || !data || data.proactiveBusy) {
-    return false;
-  }
-
-  const currentData = data;
-  const clearRequestId = ++proactiveRequestId;
-  proactiveTriggersPromise = null;
-  proactiveInFlightFilter = null;
-  currentData.proactiveLoading = false;
-  currentData.proactiveBusy = true;
-  rerenderProactivePreservingScroll();
-
-  try {
-    const res = await adminApi.clearProactiveTriggers();
-    if (data !== currentData) {
-      return false;
-    }
-    if (clearRequestId === proactiveRequestId) {
-      currentData.proactiveTriggers = [];
-      currentData.proactiveSummary = res.summary;
-      currentData.proactiveLoaded = true;
-      currentData.proactiveError = null;
-      proactiveLoadedFilter = currentData.proactiveFilter;
-    }
-    haptics.success();
-    showToast(
-      res.cleared === 1
-        ? "Cleared 1 trigger log entry"
-        : `Cleared ${res.cleared} trigger log entries`,
-    );
-    return true;
-  } catch (error) {
-    haptics.error();
-    await showNativeAlert(
-      error instanceof Error ? error.message : "Failed to clear trigger log.",
-    );
-    return false;
-  } finally {
-    if (data === currentData) {
-      currentData.proactiveBusy = false;
-      rerenderProactivePreservingScroll();
-    }
-  }
-}
-
-function prefetchEndpointsForRoute(route: Route): void {
-  if (!data) {
-    return;
-  }
-  if (route.name === "model") {
-    void handleLoadModelCatalog();
-    if (data.draft.model.trim()) {
-      void handleLoadModelEndpoints(data.draft.model);
-    }
-    if (data.draft.compactionModel?.trim()) {
-      void handleLoadModelEndpoints(data.draft.compactionModel);
-    }
-  } else if (route.name === "provider") {
-    const targetModel =
-      route.target === "compaction"
-        ? (data.draft.compactionModel ?? data.draft.model)
-        : data.draft.model;
-    void handleLoadModelEndpoints(targetModel);
-  } else if (route.name === "media") {
-    void handleLoadModelCatalog();
-    void handleLoadTranscriptionModels();
-  } else if (route.name === "karma") {
-    void handleLoadKarmaUsers();
-    void handleLoadDecisionModels();
-  } else if (route.name === "karma-user") {
-    void handleLoadKarmaUserDetail(route.userId, true);
-  } else if (route.name === "tools") {
-    void handleLoadMcpServers();
-    if (data.draft.toolRemindersEnabled) {
-      void handleLoadReminders();
-    }
-  } else if (route.name === "mcp-server") {
-    if (route.serverId !== "new") {
-      void handleLoadMcpServers();
-    }
-  } else if (route.name === "proactive") {
-    void handleLoadProactiveTriggers();
-  }
+function finishRouteTransition(
+  transition: "push" | "pop" | "fade",
+  scrollTop: number,
+): void {
+  blurActiveElement();
+  renderCurrentScreen(transition);
+  syncChrome();
+  scrollAfterTransition(scrollTop);
 }
 
 function navigate(route: Route): void {
   autosave.flush();
   const top = navStack.at(-1);
-  if (top && routesEqual(top.route, route)) {
-    return;
-  }
-  if (top) {
-    top.scrollY = getScrollY();
-  }
+  if (top && routesEqual(top.route, route)) return;
+  if (top) top.scrollY = getScrollY();
   pendingHistoryBacks = 0;
   syncScreenResets(top?.route, route);
-  const historyBacked = pushHistoryForRoute(route);
-  navStack.push({ route, scrollY: 0, historyBacked });
-  if (route.name === "thread-detail") {
-    void handleLoadThreadDetail(route.threadKey, {
-      skipInitialRender: true,
-    });
-  }
-  prefetchEndpointsForRoute(route);
-  blurActiveElement();
-  renderCurrentScreen("push");
-  syncChrome();
-  scrollAfterTransition(0);
+  navStack.push({
+    route,
+    scrollY: 0,
+    historyBacked: syncHistory("push", route),
+  });
+  prefetchForRoute(route);
+  finishRouteTransition("push", 0);
 }
 
 function goBack(): void {
   autosave.flush();
-  if (navStack.length <= 1 || pendingHistoryBacks > 0) {
-    return;
-  }
+  if (navStack.length <= 1 || pendingHistoryBacks > 0) return;
   haptics.impactLight();
   const top = navStack.at(-1);
   if (top?.historyBacked && currentHistoryIndex > 0) {
@@ -2093,28 +1682,17 @@ function goBack(): void {
     }
   }
   const popped = navStack.pop();
-  const target = navStack.at(-1);
-  if (target) {
-    syncScreenResets(popped?.route, target.route);
-    prefetchEndpointsForRoute(target.route);
-  } else if (popped?.route.name === "access") {
-    resetAccessScreenState();
-  } else if (popped?.route.name === "provider") {
-    resetProviderScreenState();
-  }
-  replaceHistoryForCurrentRoute();
-  blurActiveElement();
-  renderCurrentScreen("pop");
-  syncChrome();
-  scrollAfterTransition(target?.scrollY ?? 0);
+  const target = navStack.at(-1)!;
+  syncScreenResets(popped?.route, target.route);
+  prefetchForRoute(target.route);
+  syncHistory("replace", target.route);
+  finishRouteTransition("pop", target.scrollY);
 }
 
 function handlePopState(event: PopStateEvent): void {
   autosave.flush();
   pendingHistoryBacks = Math.max(0, pendingHistoryBacks - 1);
-  if (!data) {
-    return;
-  }
+  if (!data) return;
   currentHistoryIndex = isAdminHistoryState(event.state)
     ? event.state.historyIndex
     : 0;
@@ -2124,445 +1702,190 @@ function handlePopState(event: PopStateEvent): void {
     data.threads[0]?.threadKey,
   );
   if (routesEqual(currentRoute(), nextRoute)) {
-    replaceHistoryForCurrentRoute();
+    syncHistory("replace", currentRoute());
     return;
   }
 
   let existingIndex = -1;
   for (let i = navStack.length - 2; i >= 0; i -= 1) {
-    const entry = navStack[i];
-    if (entry && routesEqual(entry.route, nextRoute)) {
+    if (routesEqual(navStack[i]!.route, nextRoute)) {
       existingIndex = i;
       break;
     }
   }
 
-  const previousTop = navStack.at(-1);
+  const prevTop = navStack.at(-1);
   if (existingIndex >= 0) {
     navStack.splice(existingIndex + 1);
-    const target = navStack[existingIndex];
-    if (target) {
-      syncScreenResets(previousTop?.route, target.route);
-      prefetchEndpointsForRoute(target.route);
-    }
-    blurActiveElement();
-    renderCurrentScreen("pop");
-    syncChrome();
-    scrollAfterTransition(target?.scrollY ?? 0);
+    const target = navStack[existingIndex]!;
+    syncScreenResets(prevTop?.route, target.route);
+    prefetchForRoute(target.route);
+    finishRouteTransition("pop", target.scrollY);
     return;
   }
 
-  if (previousTop) {
-    previousTop.scrollY = getScrollY();
-  }
-  syncScreenResets(previousTop?.route, nextRoute);
+  if (prevTop) prevTop.scrollY = getScrollY();
+  syncScreenResets(prevTop?.route, nextRoute);
 
-  const homeScrollY =
-    navStack[0]?.route.name === "home" ? navStack[0].scrollY : 0;
-  if (
-    (nextRoute.name === "thread-detail" &&
-      previousTop?.route.name === "threads") ||
-    (nextRoute.name === "provider" && previousTop?.route.name === "model") ||
-    (nextRoute.name === "karma-user" && previousTop?.route.name === "karma") ||
-    (nextRoute.name === "mcp-server" && previousTop?.route.name === "tools")
-  ) {
+  if (prevTop && PARENT_CHILD_ROUTES[nextRoute.name] === prevTop.route.name) {
     navStack.push({
       route: nextRoute,
       scrollY: 0,
       historyBacked: currentHistoryIndex > 0,
     });
   } else {
-    const rebuiltRoutes = buildNavStackForRoute(nextRoute);
-    const rebuilt = rebuiltRoutes.map((route, index) => ({
-      route,
-      scrollY: index === 0 && route.name === "home" ? homeScrollY : 0,
-      historyBacked:
-        index === rebuiltRoutes.length - 1 ? currentHistoryIndex > 0 : false,
-    }));
-    navStack.splice(0, navStack.length, ...rebuilt);
+    const homeScrollY =
+      navStack[0]?.route.name === "home" ? navStack[0].scrollY : 0;
+    resetNavStack(nextRoute, homeScrollY, currentHistoryIndex > 0);
   }
 
-  if (
-    nextRoute.name === "thread-detail" &&
-    !data.threadDetails.has(nextRoute.threadKey)
-  ) {
-    void handleLoadThreadDetail(nextRoute.threadKey, {
-      skipInitialRender: true,
-    });
-  }
-  prefetchEndpointsForRoute(nextRoute);
-  blurActiveElement();
-  renderCurrentScreen("push");
+  prefetchForRoute(nextRoute, { skipLoadedThread: true });
+  finishRouteTransition("push", 0);
+}
+
+function commitDraftChanges(
+  keys: readonly RuntimeSettingKey[],
+  options?: { rerender?: boolean; save?: DraftSaveMode },
+): void {
+  const mode = options?.save ?? (options?.rerender ? "immediate" : "debounced");
+  autosave.notifyDraftChanges(keys, mode);
+  if (options?.rerender) renderCurrentScreen("none");
+  else syncInlineErrors();
   syncChrome();
-  scrollAfterTransition(0);
 }
 
 function createScreenContext(): ScreenContext {
-  if (!data) {
-    throw new Error("App data is not initialized.");
-  }
+  if (!data) throw new Error("App data is not initialized.");
   const currentData = data;
+  const updateDraftBatch: ScreenContext["updateDraftBatch"] = (patch, opts) => {
+    if (isResetting) return;
+    const keys = Object.keys(patch) as RuntimeSettingKey[];
+    if (keys.length === 0) return;
+    for (const key of keys) {
+      (currentData.draft as Record<RuntimeSettingKey, unknown>)[key] =
+        patch[key];
+    }
+    commitDraftChanges(keys, opts);
+  };
+
   return {
+    ...SCREEN_ACTIONS,
     data: currentData,
     errors: getMergedErrors(),
-    navigate,
-    updateDraft<K extends keyof RuntimeSettings>(
-      key: K,
-      value: RuntimeSettings[K],
-      options?: { rerender?: boolean; save?: DraftSaveMode },
-    ) {
-      if (isResetting) {
-        return;
-      }
-      currentData.draft[key] = value;
-      const mode =
-        options?.save ?? (options?.rerender ? "immediate" : "debounced");
-      autosave.notifyDraftChange(key, mode);
-      if (options?.rerender) {
-        renderCurrentScreen("none");
-      } else {
-        syncInlineErrors();
-      }
-      syncChrome();
-    },
-    updateDraftBatch(
-      patch: Partial<RuntimeSettings>,
-      options?: { rerender?: boolean; save?: DraftSaveMode },
-    ) {
-      if (isResetting) {
-        return;
-      }
-      const keys = Object.keys(patch) as RuntimeSettingKey[];
-      if (keys.length === 0) {
-        return;
-      }
-      for (const key of keys) {
-        (currentData.draft as Record<RuntimeSettingKey, unknown>)[key] =
-          patch[key];
-      }
-      const mode =
-        options?.save ?? (options?.rerender ? "immediate" : "debounced");
-      autosave.notifyDraftChanges(keys, mode);
-      if (options?.rerender) {
-        renderCurrentScreen("none");
-      } else {
-        syncInlineErrors();
-      }
-      syncChrome();
-    },
-    flushSave: () => {
-      autosave.flush();
-    },
-    rerender: () => {
-      const active = document.activeElement;
-      let focusedFieldKey: string | null = null;
-      let selectionStart: number | null = null;
-      let selectionEnd: number | null = null;
-
-      if (active instanceof HTMLInputElement && active.dataset.fieldKey) {
-        focusedFieldKey = active.dataset.fieldKey;
-        selectionStart = active.selectionStart;
-        selectionEnd = active.selectionEnd;
-      }
-
-      const scrollY = getScrollY();
-      renderCurrentScreen("none");
-      applyScrollTop(scrollY);
-
-      if (focusedFieldKey) {
-        const nextInput = appEl.querySelector<HTMLInputElement>(
-          `input[data-field-key="${focusedFieldKey}"]`,
-        );
-        if (nextInput) {
-          nextInput.focus({ preventScroll: true });
-          if (selectionStart !== null && selectionEnd !== null) {
-            const len = nextInput.value.length;
-            try {
-              nextInput.setSelectionRange(
-                Math.min(selectionStart, len),
-                Math.min(selectionEnd, len),
-              );
-            } catch {
-              // Input types that disallow selection ranges can ignore this
-            }
-          }
-        }
-      }
-      syncChrome();
-    },
-    showToast,
-    resetAllSettings: handleResetAllSettings,
-    reapplyGroupSettings: handleReapplyGroupSettings,
-    refreshThreads: handleRefreshThreads,
-    compactThread: handleCompactThread,
-    clearThread: handleClearThread,
-    loadModelCatalog: handleLoadModelCatalog,
-    loadTranscriptionModels: handleLoadTranscriptionModels,
-    loadModelEndpoints: handleLoadModelEndpoints,
-    loadKarmaUsers: handleLoadKarmaUsers,
-    loadDecisionModels: handleLoadDecisionModels,
-    loadKarmaUserDetail: handleLoadKarmaUserDetail,
-    adjustKarmaUser: handleAdjustKarmaUser,
-    resetKarmaUser: handleResetKarmaUser,
-    loadMcpServers: handleLoadMcpServers,
-    createMcpServer: handleCreateMcpServer,
-    updateMcpServer: handleUpdateMcpServer,
-    deleteMcpServer: handleDeleteMcpServer,
-    testMcpServer: handleTestMcpServer,
-    loadReminders: handleLoadReminders,
-    cancelReminder: handleCancelReminder,
-    loadProactiveTriggers: handleLoadProactiveTriggers,
-    clearProactiveTriggers: handleClearProactiveTriggers,
+    updateDraft: (key, value, opts) =>
+      updateDraftBatch({ [key]: value } as Partial<RuntimeSettings>, opts),
+    updateDraftBatch,
   };
+}
+
+function renderScreenContent(ctx: ScreenContext, route: Route): HTMLElement {
+  switch (route.name) {
+    case "provider":
+      return renderProviderScreen(ctx, route.target);
+    case "thread-detail":
+      return renderThreadDetailScreen(ctx, route.threadKey);
+    case "karma-user":
+      return renderKarmaUserScreen(ctx, route.userId);
+    case "mcp-server":
+      return renderMcpServerScreen(ctx, route.serverId);
+    default:
+      return SIMPLE_SCREENS[route.name](ctx);
+  }
 }
 
 function renderCurrentScreen(
   transition: "push" | "pop" | "fade" | "none",
 ): void {
-  if (!data) {
-    return;
-  }
-
-  const ctx = createScreenContext();
+  if (!data) return;
   const route = currentRoute();
-  if (route.name !== "model") {
-    cleanupModelScreen();
-  }
-  if (route.name !== "media") {
-    cleanupMediaScreen();
-  }
-  if (route.name !== "karma") {
-    cleanupKarmaScreen();
-  }
-  let content: HTMLElement;
-
-  switch (route.name) {
-    case "home":
-      content = renderHomeScreen(ctx);
-      break;
-    case "model":
-      content = renderModelScreen(ctx);
-      break;
-    case "provider":
-      content = renderProviderScreen(ctx, route.target);
-      break;
-    case "prompt":
-      content = renderPromptScreen(ctx);
-      break;
-    case "access":
-      content = renderAccessScreen(ctx);
-      break;
-    case "context":
-      content = renderContextScreen(ctx);
-      break;
-    case "media":
-      content = renderMediaScreen(ctx);
-      break;
-    case "threads":
-      content = renderThreadsScreen(ctx);
-      break;
-    case "thread-detail":
-      content = renderThreadDetailScreen(ctx, route.threadKey);
-      break;
-    case "karma":
-      content = renderKarmaScreen(ctx);
-      break;
-    case "karma-user":
-      content = renderKarmaUserScreen(ctx, route.userId);
-      break;
-    case "tools":
-      content = renderToolsScreen(ctx);
-      break;
-    case "mcp-server":
-      content = renderMcpServerScreen(ctx, route.serverId);
-      break;
-    case "proactive":
-      content = renderProactiveScreen(ctx);
-      break;
-    case "diagnostics":
-      content = renderDiagnosticsScreen(ctx);
-      break;
-  }
-
-  const animClass = transition === "none" ? "" : ` screen--enter-${transition}`;
-  const screen = el("div", `screen${animClass}`);
-  screen.appendChild(content);
+  cleanupActiveComboboxScreens(route.name);
+  const screen = el(
+    "div",
+    `screen${transition === "none" ? "" : ` screen--enter-${transition}`}`,
+  );
+  screen.appendChild(renderScreenContent(createScreenContext(), route));
   appEl.replaceChildren(screen);
 }
 
-function applyInitialRouteFromQuery(): Route {
-  const initialRoute = parseRouteFromSearch(
-    window.location.search,
-    data?.threads[0]?.threadKey,
-  );
-  const initialStack = buildNavStackForRoute(initialRoute).map((route) => ({
-    route,
-    scrollY: 0,
-    historyBacked: false,
-  }));
-  navStack.splice(0, navStack.length, ...initialStack);
-  replaceHistoryForCurrentRoute();
-  return initialRoute;
-}
+const AUTH_ERROR_VIEWS = [
+  {
+    match: (e: ApiError) => e.status === 403,
+    icon: "lock" as const,
+    tone: "danger" as const,
+    title: "Access Restricted",
+    description:
+      "Only the configured bot owner can manage Vesper Agent settings.",
+  },
+  {
+    match: (e: ApiError) => e.status === 401 && e.code === "missing_init_data",
+    icon: "lock" as const,
+    tone: "accent" as const,
+    title: "Open in Telegram",
+    description:
+      "Launch this admin panel from the Vesper Agent bot inside Telegram.",
+  },
+  {
+    match: (e: ApiError) => e.status === 401 && e.code === "expired",
+    icon: "alert" as const,
+    tone: "accent" as const,
+    title: "Session Expired",
+    description: "Close this window and reopen the admin panel from the bot.",
+  },
+] as const;
 
 async function boot(): Promise<void> {
   await autosave.cancelAndWaitForIdle();
   pendingHistoryBacks = 0;
-  navStack.splice(0, navStack.length, {
-    route: { name: "home" },
-    scrollY: 0,
-    historyBacked: false,
-  });
+  resetNavStack({ name: "home" });
   renderSkeleton();
   try {
-    const res = await adminApi.getState();
-    data = {
-      status: res.status,
-      saved: cloneRuntimeSettings(res.settings),
-      draft: cloneRuntimeSettings(res.settings),
-      defaults: cloneRuntimeSettings(res.defaults),
-      overriddenKeys: res.overriddenKeys,
-      coreInstructions: res.coreInstructions,
-      threads: res.threads,
-      knownUsers: res.knownUsers,
-      threadDetails: new Map(),
-      modelCatalog: [],
-      modelCatalogStatus: "idle",
-      transcriptionModels: [],
-      transcriptionModelsStatus: "idle",
-      modelEndpointsByModel: new Map(),
-      karmaSummary: res.karmaSummary,
-      karmaUsers: [],
-      karmaUsersLoaded: false,
-      karmaUsersLoading: false,
-      karmaUsersError: null,
-      decisionModels: [],
-      decisionModelsAvailable: false,
-      decisionModelsLoading: false,
-      karmaUserDetails: {},
-      karmaUserDetailLoading: null,
-      karmaUserDetailError: null,
-      karmaUserBusy: false,
-      toolsSummary: res.toolsSummary ?? createDefaultToolsSummary(res.settings),
-      mcpServers: null,
-      mcpServersLoaded: false,
-      mcpServersLoading: false,
-      mcpServersError: null,
-      reminders: null,
-      remindersLoading: false,
-      remindersError: null,
-      mcpBusy: false,
-      mcpTestingId: null,
-      reminderBusyId: null,
-      proactiveSummary: res.proactiveSummary ?? createDefaultProactiveSummary(),
-      proactiveHealth: null,
-      proactiveTriggers: [],
-      proactiveFilter: "all",
-      proactiveLoaded: false,
-      proactiveLoading: false,
-      proactiveError: null,
-      proactiveBusy: false,
-    };
+    data = createInitialAppData(await adminApi.getState());
     serverErrors = {};
     validModelIds = null;
     validDecisionModelIds = null;
-    modelCatalogPromise = null;
-    transcriptionModelsPromise = null;
-    karmaUsersPromise = null;
-    decisionModelsPromise = null;
-    mcpServersPromise = null;
-    remindersPromise = null;
-    proactiveTriggersPromise = null;
+    inFlightLoads.clear();
     proactiveRequestId += 1;
     proactiveInFlightFilter = null;
     proactiveLoadedFilter = null;
-    modelEndpointsPromises.clear();
-    const initialRoute = applyInitialRouteFromQuery();
-    if (initialRoute.name === "access") {
-      resetAccessScreenState();
-    }
-    if (initialRoute.name === "provider") {
-      resetProviderScreenState();
-    }
-    if (initialRoute.name === "karma" || initialRoute.name === "karma-user") {
-      resetKarmaScreenState();
-    }
-    if (initialRoute.name === "tools") {
-      resetToolsScreenState();
-    }
-    if (initialRoute.name === "mcp-server") {
-      resetMcpServerScreenState();
-    }
-    if (initialRoute.name === "thread-detail") {
-      void handleLoadThreadDetail(initialRoute.threadKey, {
-        skipInitialRender: true,
-      });
-    }
-    prefetchEndpointsForRoute(initialRoute);
+    resetAllScreenStates();
+    const initialRoute = parseRouteFromSearch(
+      window.location.search,
+      data.threads[0]?.threadKey,
+    );
+    resetNavStack(initialRoute);
+    syncHistory("replace", currentRoute());
+    prefetchForRoute(initialRoute);
     renderCurrentScreen("fade");
     syncChrome();
     scrollAfterTransition(0);
   } catch (error) {
     data = null;
-    if (error instanceof ApiError) {
-      if (error.status === 403) {
-        renderStateView({
-          icon: "lock",
-          tone: "danger",
-          title: "Access Restricted",
-          description:
-            "Only the configured bot owner can manage Vesper Agent settings.",
-        });
-        return;
-      }
-      if (error.status === 401 && error.code === "missing_init_data") {
-        renderStateView({
-          icon: "lock",
-          tone: "accent",
-          title: "Open in Telegram",
-          description:
-            "Launch this admin panel from the Vesper Agent bot inside Telegram.",
-        });
-        return;
-      }
-      if (error.status === 401 && error.code === "expired") {
-        renderStateView({
-          icon: "alert",
-          tone: "accent",
-          title: "Session Expired",
-          description:
-            "Close this window and reopen the admin panel from the bot.",
-        });
-        return;
-      }
-    }
-
+    const authView =
+      error instanceof ApiError
+        ? AUTH_ERROR_VIEWS.find((v) => v.match(error))
+        : undefined;
+    if (authView) return renderStateView(authView);
     renderStateView({
       icon: "alert",
       tone: "danger",
       title: "Could Not Load Settings",
-      description:
-        error instanceof Error
-          ? error.message
-          : "Check your connection and try again.",
+      description: getErrorMessage(
+        error,
+        "Check your connection and try again.",
+      ),
       retryLabel: "Try Again",
-      onRetry: () => {
-        void boot();
-      },
+      onRetry: () => void boot(),
     });
   }
 }
 
-// Keep focused input smoothly scrolled into view when soft keyboard appears
 document.addEventListener("focusin", (event) => {
   const target = event.target;
   if (
     target instanceof HTMLInputElement ||
     target instanceof HTMLTextAreaElement
   ) {
-    if (focusScrollTimer !== undefined) {
-      clearTimeout(focusScrollTimer);
-    }
+    clearTimeout(focusScrollTimer);
     focusScrollTimer = setTimeout(() => {
       focusScrollTimer = undefined;
       if (target.isConnected) {
@@ -2580,16 +1903,10 @@ try {
   // Restricted WebViews may disallow mutating scrollRestoration
 }
 window.addEventListener("popstate", handlePopState);
-
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") {
-    autosave.flush();
-  }
+  if (document.visibilityState === "hidden") autosave.flush();
 });
-
-window.addEventListener("pagehide", () => {
-  autosave.flush();
-});
+window.addEventListener("pagehide", () => autosave.flush());
 
 initTelegramWebApp();
 bindBackButton(goBack);
