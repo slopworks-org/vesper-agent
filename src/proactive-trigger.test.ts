@@ -15,6 +15,8 @@ import {
 } from "./proactive-trigger.ts";
 import type { StoredProactiveWindowEvent } from "./thread-store.ts";
 
+const SIDECAR_URL = "http://sidecar.local:8090";
+
 function makeMsg(
   overrides: Partial<ProactiveWindowMessage> & { msgId: number },
 ): ProactiveWindowMessage {
@@ -32,6 +34,22 @@ function makeMsg(
   };
 }
 
+function makeProbs(
+  react: number,
+  reply_world: number,
+  reply_memory: number,
+  reply_social: number,
+): ProactiveProbabilities {
+  return { react, reply_world, reply_memory, reply_social };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
 describe("selectProactiveAction", () => {
   const allEnabled: Record<ProactiveActiveAction, boolean> = {
     react: true,
@@ -39,54 +57,37 @@ describe("selectProactiveAction", () => {
     reply_memory: true,
     reply_social: true,
   };
-
-  const defaultThresholds: ProactiveThresholds = {
-    react: 0.4,
-    reply_world: 0.5,
-    reply_memory: 0.4,
-    reply_social: 0.35,
-  };
+  const defaultThresholds = makeProbs(0.4, 0.5, 0.4, 0.35);
 
   test("returns silent when all heads are below threshold", () => {
-    const probs: ProactiveProbabilities = {
-      react: 0.39,
-      reply_world: 0.49,
-      reply_memory: 0.39,
-      reply_social: 0.34,
-    };
-    expect(selectProactiveAction(probs, defaultThresholds, allEnabled)).toBe(
-      "silent",
-    );
+    expect(
+      selectProactiveAction(
+        makeProbs(0.39, 0.49, 0.39, 0.34),
+        defaultThresholds,
+        allEnabled,
+      ),
+    ).toBe("silent");
   });
 
   test("picks the enabled head with the largest non-negative margin", () => {
-    const probs: ProactiveProbabilities = {
-      react: 0.55, // margin 0.15
-      reply_world: 0.72, // margin 0.22
-      reply_memory: 0.45, // margin 0.05
-      reply_social: 0.52, // margin 0.17
-    };
-    expect(selectProactiveAction(probs, defaultThresholds, allEnabled)).toBe(
-      "reply_world",
-    );
+    expect(
+      selectProactiveAction(
+        makeProbs(0.55, 0.72, 0.45, 0.52),
+        defaultThresholds,
+        allEnabled,
+      ),
+    ).toBe("reply_world");
   });
 
   test("skips disabled heads and falls back to next qualifying head or silent", () => {
-    const probs: ProactiveProbabilities = {
-      react: 0.42, // margin 0.02
-      reply_world: 0.85, // margin 0.35 (disabled)
-      reply_memory: 0.2,
-      reply_social: 0.6, // margin 0.25 (disabled)
-    };
+    const probs = makeProbs(0.42, 0.85, 0.2, 0.6);
     expect(
       selectProactiveAction(probs, defaultThresholds, {
-        react: true,
+        ...allEnabled,
         reply_world: false,
-        reply_memory: true,
         reply_social: false,
       }),
     ).toBe("react");
-
     expect(
       selectProactiveAction(probs, defaultThresholds, {
         react: false,
@@ -98,24 +99,11 @@ describe("selectProactiveAction", () => {
   });
 
   test("breaks ties in order: react > reply_world > reply_memory > reply_social", () => {
-    const thresholds: ProactiveThresholds = {
-      react: 0.5,
-      reply_world: 0.5,
-      reply_memory: 0.5,
-      reply_social: 0.5,
-    };
-    const tied: ProactiveProbabilities = {
-      react: 0.6,
-      reply_world: 0.6,
-      reply_memory: 0.6,
-      reply_social: 0.6,
-    };
+    const thresholds = makeProbs(0.5, 0.5, 0.5, 0.5);
+    const tied = makeProbs(0.6, 0.6, 0.6, 0.6);
     expect(selectProactiveAction(tied, thresholds, allEnabled)).toBe("react");
     expect(
-      selectProactiveAction(tied, thresholds, {
-        ...allEnabled,
-        react: false,
-      }),
+      selectProactiveAction(tied, thresholds, { ...allEnabled, react: false }),
     ).toBe("reply_world");
     expect(
       selectProactiveAction(tied, thresholds, {
@@ -135,15 +123,13 @@ describe("selectProactiveAction", () => {
   });
 
   test("treats exact zero margin (prob === threshold) as qualifying", () => {
-    const probs: ProactiveProbabilities = {
-      react: 0.1,
-      reply_world: 0.1,
-      reply_memory: 0.1,
-      reply_social: 0.35,
-    };
-    expect(selectProactiveAction(probs, defaultThresholds, allEnabled)).toBe(
-      "reply_social",
-    );
+    expect(
+      selectProactiveAction(
+        makeProbs(0.1, 0.1, 0.1, 0.35),
+        defaultThresholds,
+        allEnabled,
+      ),
+    ).toBe("reply_social");
   });
 });
 
@@ -157,65 +143,45 @@ describe("getProactivePreFilterSkipReason", () => {
   });
 
   test("returns slash_command for slash commands", () => {
-    expect(
-      getProactivePreFilterSkipReason(makeMsg({ msgId: 1, text: "/help" })),
-    ).toBe("slash_command");
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 2, text: "  /start_123@bot foo" }),
-      ),
-    ).toBe("slash_command");
+    for (const text of ["/help", "  /start_123@bot foo"]) {
+      expect(getProactivePreFilterSkipReason(makeMsg({ msgId: 1, text }))).toBe(
+        "slash_command",
+      );
+    }
   });
 
   test("returns no_text for empty or whitespace-only text", () => {
-    expect(
-      getProactivePreFilterSkipReason(makeMsg({ msgId: 1, text: "" })),
-    ).toBe("no_text");
-    expect(
-      getProactivePreFilterSkipReason(makeMsg({ msgId: 2, text: "   \n\t " })),
-    ).toBe("no_text");
+    for (const text of ["", "   \n\t "]) {
+      expect(getProactivePreFilterSkipReason(makeMsg({ msgId: 1, text }))).toBe(
+        "no_text",
+      );
+    }
   });
 
   test("returns other_user_mention for messages starting with @username", () => {
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 1, text: "@alice куда идем?" }),
-      ),
-    ).toBe("other_user_mention");
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 2, text: "  @russia_putin_victory_1337, доту когда" }),
-      ),
-    ).toBe("other_user_mention");
-    expect(
-      getProactivePreFilterSkipReason(makeMsg({ msgId: 3, text: "@seaz96" })),
-    ).toBe("other_user_mention");
+    for (const text of [
+      "@alice куда идем?",
+      "  @russia_putin_victory_1337, доту когда",
+      "@seaz96",
+    ]) {
+      expect(getProactivePreFilterSkipReason(makeMsg({ msgId: 1, text }))).toBe(
+        "other_user_mention",
+      );
+    }
   });
 
   test("returns null for normal human messages including mid-sentence mentions, emails, and non-command slashes", () => {
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 1, text: "Anyone up for coffee?" }),
-      ),
-    ).toBeNull();
-    expect(
-      getProactivePreFilterSkipReason(makeMsg({ msgId: 2, text: "/ shrugs" })),
-    ).toBeNull();
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 3, text: "Check out the post in @durov channel" }),
-      ),
-    ).toBeNull();
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 4, text: "contact alice@example.com for access" }),
-      ),
-    ).toBeNull();
-    expect(
-      getProactivePreFilterSkipReason(
-        makeMsg({ msgId: 5, text: "@ab too short to be a username" }),
-      ),
-    ).toBeNull();
+    for (const text of [
+      "Anyone up for coffee?",
+      "/ shrugs",
+      "Check out the post in @durov channel",
+      "contact alice@example.com for access",
+      "@ab too short to be a username",
+    ]) {
+      expect(
+        getProactivePreFilterSkipReason(makeMsg({ msgId: 1, text })),
+      ).toBeNull();
+    }
   });
 });
 
@@ -474,66 +440,39 @@ describe("buildHydratedProactiveWindowMessages", () => {
     });
 
     expect(hydrated).toEqual([
-      {
-        msgId: 101,
-        ts: 1_700_000_002,
-        senderId: "101",
-        text: "revised draft",
-        isBot: false,
-        replyToId: null,
-        replyToText: null,
-        media: null,
-        stickerEmoji: null,
-        forwarded: false,
-      },
-      {
+      makeMsg({ msgId: 101, ts: 1_700_000_002, text: "revised draft" }),
+      makeMsg({
         msgId: 102,
         ts: 1_700_000_004,
         senderId: "202",
         text: "Check [RFC] notes",
-        isBot: false,
         replyToId: 101,
         replyToText: 'quoted "ok)"',
         media: "photo",
-        stickerEmoji: null,
         forwarded: true,
-      },
-      {
+      }),
+      makeMsg({
         msgId: 900,
         ts: 1_700_000_005,
         senderId: "999",
         text: "Looks good!",
         isBot: true,
         replyToId: 102,
-        replyToText: null,
-        media: null,
-        stickerEmoji: null,
-        forwarded: false,
-      },
-      {
+      }),
+      makeMsg({
         msgId: 103,
         ts: 1_700_000_006,
         senderId: "303",
         text: "cached voice text",
-        isBot: false,
-        replyToId: null,
-        replyToText: null,
         media: "voice_message",
-        stickerEmoji: null,
-        forwarded: false,
-      },
-      {
+      }),
+      makeMsg({
         msgId: 104,
         ts: 1_700_000_007,
         senderId: "303",
         text: "",
-        isBot: false,
-        replyToId: null,
-        replyToText: null,
         media: "animation",
-        stickerEmoji: null,
-        forwarded: false,
-      },
+      }),
     ]);
     expect(mergeTextWithVoiceTranscript("  ", "spoken")).toBe("spoken");
     expect(mergeTextWithVoiceTranscript("note", "spoken")).toBe("note\nspoken");
@@ -752,64 +691,42 @@ describe("buildHydratedProactiveWindowMessages", () => {
 });
 
 describe("HttpProactiveTriggerClient", () => {
-  const thresholds: ProactiveThresholds = {
-    react: 0.4,
-    reply_world: 0.5,
-    reply_memory: 0.4,
-    reply_social: 0.35,
-  };
+  const thresholds: ProactiveThresholds = makeProbs(0.4, 0.5, 0.4, 0.35);
 
   test("posts messages and thresholds to /predict and parses camelCase and snake_case responses", async () => {
     const seenRequests: Array<{ url: string; method: string; body: unknown }> =
       [];
-    const fakeFetch = async (
-      input: string | URL | Request,
-      init?: RequestInit,
-    ) => {
-      seenRequests.push({
-        url: String(input),
-        method: init?.method ?? "GET",
-        body: init?.body ? JSON.parse(String(init.body)) : undefined,
-      });
-      return new Response(
-        JSON.stringify({
+    const client = createHttpProactiveTriggerClient({
+      baseUrl: `${SIDECAR_URL}/`,
+      fetchFn: async (input, init) => {
+        seenRequests.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return jsonResponse({
           action: "reply_social",
-          probabilities: {
-            react: 0.12,
-            reply_world: 0.05,
-            reply_memory: 0.09,
-            reply_social: 0.64,
-          },
+          probabilities: makeProbs(0.12, 0.05, 0.09, 0.64),
           skipped_reason: null,
           latency_ms: 18,
           model_variant: "tiny-v1",
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    };
-
-    const client = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090/",
-      fetchFn: fakeFetch,
+        });
+      },
     });
 
     const msg = makeMsg({ msgId: 7, text: "Good morning everyone!" });
     const result = await client.predict([msg], thresholds);
 
-    expect(seenRequests).toHaveLength(1);
-    expect(seenRequests[0]).toEqual({
-      url: "http://sidecar.local:8090/predict",
-      method: "POST",
-      body: { messages: [msg], thresholds },
-    });
+    expect(seenRequests).toEqual([
+      {
+        url: `${SIDECAR_URL}/predict`,
+        method: "POST",
+        body: { messages: [msg], thresholds },
+      },
+    ]);
     expect(result).toEqual({
       action: "reply_social",
-      probabilities: {
-        react: 0.12,
-        reply_world: 0.05,
-        reply_memory: 0.09,
-        reply_social: 0.64,
-      },
+      probabilities: makeProbs(0.12, 0.05, 0.09, 0.64),
       skippedReason: null,
       latencyMs: 18,
       variant: "tiny-v1",
@@ -817,47 +734,20 @@ describe("HttpProactiveTriggerClient", () => {
   });
 
   test("rejects non-2xx HTTP status, invalid JSON, and malformed predict payloads", async () => {
-    const statusClient = new HttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () => new Response("Service busy", { status: 503 }),
-    });
-    await expect(
-      statusClient.predict([makeMsg({ msgId: 1 })], thresholds),
-    ).rejects.toThrow("HTTP 503");
-
-    const badJsonClient = new HttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () => new Response("not-json", { status: 200 }),
-    });
-    await expect(
-      badJsonClient.predict([makeMsg({ msgId: 1 })], thresholds),
-    ).rejects.toThrow("invalid JSON");
-
-    const badShapeClient = new HttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () =>
-        new Response(
-          JSON.stringify({
+    const cases: Array<[() => Response, string]> = [
+      [() => new Response("Service busy", { status: 503 }), "HTTP 503"],
+      [() => new Response("not-json", { status: 200 }), "invalid JSON"],
+      [
+        () =>
+          jsonResponse({
             action: "unknown_action",
-            probabilities: {
-              react: 0.1,
-              reply_world: 0.1,
-              reply_memory: 0.1,
-              reply_social: 0.1,
-            },
+            probabilities: makeProbs(0.1, 0.1, 0.1, 0.1),
           }),
-          { status: 200 },
-        ),
-    });
-    await expect(
-      badShapeClient.predict([makeMsg({ msgId: 1 })], thresholds),
-    ).rejects.toThrow("unknown action");
-
-    const badProbClient = new HttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () =>
-        new Response(
-          JSON.stringify({
+        "unknown action",
+      ],
+      [
+        () =>
+          jsonResponse({
             action: "silent",
             probabilities: {
               react: "0.1",
@@ -866,17 +756,24 @@ describe("HttpProactiveTriggerClient", () => {
               reply_social: 0.1,
             },
           }),
-          { status: 200 },
-        ),
-    });
-    await expect(
-      badProbClient.predict([makeMsg({ msgId: 1 })], thresholds),
-    ).rejects.toThrow("probabilities.react");
+        "probabilities.react",
+      ],
+    ];
+
+    for (const [buildResponse, expectedError] of cases) {
+      const client = new HttpProactiveTriggerClient({
+        baseUrl: SIDECAR_URL,
+        fetchFn: async () => buildResponse(),
+      });
+      await expect(
+        client.predict([makeMsg({ msgId: 1 })], thresholds),
+      ).rejects.toThrow(expectedError);
+    }
   });
 
   test("enforces predict timeout via AbortSignal", async () => {
     const client = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
+      baseUrl: SIDECAR_URL,
       predictTimeoutMs: 25,
       fetchFn: (_input, init) =>
         new Promise<Response>((_resolve, reject) => {
@@ -893,81 +790,56 @@ describe("HttpProactiveTriggerClient", () => {
 
   test("checkHealth reports healthy, unhealthy, HTTP error, and timeout/network failure without throwing", async () => {
     const okClient = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090/",
+      baseUrl: `${SIDECAR_URL}/`,
       fetchFn: async (input) => {
-        expect(String(input)).toBe("http://sidecar.local:8090/health");
-        return new Response(JSON.stringify({ status: "ok", variant: "tiny" }), {
-          status: 200,
-        });
+        expect(String(input)).toBe(`${SIDECAR_URL}/health`);
+        return jsonResponse({ status: "ok", variant: "tiny" });
       },
     });
     const ok = await okClient.checkHealth();
-    expect(ok.configured).toBe(true);
-    expect(ok.available).toBe(true);
-    expect(ok.variant).toBe("tiny");
-    expect(ok.error).toBeNull();
+    expect(ok).toMatchObject({
+      configured: true,
+      available: true,
+      variant: "tiny",
+      error: null,
+    });
     expect(typeof ok.latencyMs).toBe("number");
 
-    const unhealthyClient = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () =>
-        new Response(
-          JSON.stringify({
-            ok: false,
-            variant: "tiny",
-            error: "model loading",
-          }),
-          { status: 200 },
-        ),
-    });
-    const unhealthy = await unhealthyClient.checkHealth();
-    expect(unhealthy).toMatchObject({
-      configured: true,
-      available: false,
-      variant: "tiny",
-      error: "model loading",
-    });
+    const unhealthyCases: Array<
+      [() => Promise<Response>, { variant: string | null; error: string }]
+    > = [
+      [
+        async () =>
+          jsonResponse({ ok: false, variant: "tiny", error: "model loading" }),
+        { variant: "tiny", error: "model loading" },
+      ],
+      [
+        async () => new Response("err", { status: 502 }),
+        { variant: null, error: "HTTP 502" },
+      ],
+      [
+        async () => jsonResponse({ status: "loading", error: null }, 503),
+        { variant: null, error: "HTTP 503: loading" },
+      ],
+      [
+        async () => {
+          throw new Error("Connection refused");
+        },
+        { variant: null, error: "Connection refused" },
+      ],
+    ];
 
-    const httpErrorClient = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () => new Response("err", { status: 502 }),
-    });
-    const httpErr = await httpErrorClient.checkHealth();
-    expect(httpErr).toMatchObject({
-      configured: true,
-      available: false,
-      variant: null,
-      error: "HTTP 502",
-    });
-
-    const loadingClient = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () =>
-        new Response(JSON.stringify({ status: "loading", error: null }), {
-          status: 503,
-        }),
-    });
-    const loading = await loadingClient.checkHealth();
-    expect(loading).toMatchObject({
-      configured: true,
-      available: false,
-      variant: null,
-      error: "HTTP 503: loading",
-    });
-
-    const netErrorClient = createHttpProactiveTriggerClient({
-      baseUrl: "http://sidecar.local:8090",
-      fetchFn: async () => {
-        throw new Error("Connection refused");
-      },
-    });
-    const netErr = await netErrorClient.checkHealth();
-    expect(netErr).toMatchObject({
-      configured: true,
-      available: false,
-      variant: null,
-      error: "Connection refused",
-    });
+    for (const [fetchFn, expected] of unhealthyCases) {
+      const client = createHttpProactiveTriggerClient({
+        baseUrl: SIDECAR_URL,
+        fetchFn,
+      });
+      expect(await client.checkHealth()).toMatchObject({
+        configured: true,
+        available: false,
+        ...expected,
+      });
+    }
   });
 
   test("uses a 10-second default predict timeout to handle CPU-bound sidecars", () => {

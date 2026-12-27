@@ -1,24 +1,23 @@
 import type { KarmaEventRecord, KarmaUserState } from "../../../karma-store.ts";
-import type { AdminModelInfo } from "../../types.ts";
 import {
   createActionRow,
+  createAddRow,
+  createEmptyRow,
+  createHeaderRefreshButton,
   createInfoRow,
-  createInputRow,
   createNavRow,
+  createNumericSettingRow,
   createSection,
+  createSkeletonRows,
   createToggleRow,
   el,
+  firstError,
   type ValueTone,
 } from "../components.ts";
-import {
-  filterModelSuggestions,
-  formatCompactNumber,
-  formatRelativeTime,
-} from "../state.ts";
+import { createModelCombobox } from "../model-combobox.ts";
+import { formatRelativeTime } from "../state.ts";
 import { haptics } from "../tg.ts";
-import type { DraftSaveMode, ScreenContext } from "./context-types.ts";
-
-const SUGGESTION_CHECKMARK_SVG = `<svg class="tg-model-option-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10.5l4 4 8-8.5"/></svg>`;
+import type { ScreenContext } from "./context-types.ts";
 
 const QUICK_DELTAS = [-15, -5, 10, 25] as const;
 
@@ -41,14 +40,6 @@ export function resetKarmaScreenState(): void {
   scoreDraft = "";
   scoreError = undefined;
   lastDetailUserId = null;
-}
-
-function parseIntOrNaN(raw: string): number {
-  const cleaned = raw.replace(/[,\s]/g, "");
-  if (!/^\d+$/.test(cleaned)) {
-    return Number.NaN;
-  }
-  return Number(cleaned);
 }
 
 function formatScore(score: number): string {
@@ -132,416 +123,6 @@ function formatOverviewStatus(user: KarmaUserState): {
   return { value: "Normal", tone: "ok" };
 }
 
-function formatDecisionModelMeta(model: AdminModelInfo): string {
-  const parts = [model.name];
-  if (model.contextLength !== null) {
-    parts.push(`${formatCompactNumber(model.contextLength)} ctx`);
-  }
-  return parts.join(" · ");
-}
-
-function isInsideElement(
-  containers: readonly HTMLElement[],
-  target: EventTarget | null,
-): boolean {
-  if (typeof Node === "undefined" || !(target instanceof Node)) {
-    return false;
-  }
-  return containers.some((container) => container.contains(target));
-}
-
-function createDecisionModelCombobox(options: {
-  value: string;
-  savedValue: string;
-  models: readonly AdminModelInfo[];
-  available: boolean;
-  loading: boolean;
-  initialError?: string | undefined;
-  signal: AbortSignal;
-  onValueChange: (value: string, save: DraftSaveMode) => void;
-  onBlur: () => void;
-}): HTMLElement[] {
-  const listboxId = "model-listbox-karmaModel";
-  const modelsById = new Map<string, AdminModelInfo>();
-  for (const model of options.models) {
-    modelsById.set(model.id, model);
-  }
-
-  const canShowList =
-    options.loading || (options.available && options.models.length > 0);
-  let isOpen = false;
-  let activeIndex = -1;
-  let visibleModels: AdminModelInfo[] = [];
-
-  const inputRow = el("div", "tg-row tg-karma-model-row");
-  inputRow.appendChild(el("span", "tg-row-label", "Decision Model"));
-
-  const inputWrap = el("div", "tg-model-input-wrap");
-  const input = el(
-    "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono tg-model-input${
-      options.initialError ? " tg-inline-input--error" : ""
-    }`,
-  );
-  input.type = "text";
-  input.value = options.value;
-  input.placeholder = "google/gemini-decision-2";
-  input.autocomplete = "off";
-  input.autocapitalize = "off";
-  input.spellcheck = false;
-  input.setAttribute("autocorrect", "off");
-  input.setAttribute("aria-label", "Decision Model");
-  input.setAttribute("role", "combobox");
-  input.setAttribute("aria-autocomplete", "list");
-  input.setAttribute("aria-expanded", "false");
-  input.setAttribute("aria-controls", listboxId);
-  input.dataset.modelField = "karmaModel";
-  input.dataset.fieldKey = "karmaModel";
-
-  const clearBtn = el("button", "tg-model-clear-btn", "×");
-  clearBtn.type = "button";
-  clearBtn.setAttribute("aria-label", "Clear decision model");
-  clearBtn.hidden = input.value.length === 0;
-
-  inputWrap.append(input, clearBtn);
-  inputRow.appendChild(inputWrap);
-
-  const metaRow = el("div", "tg-model-meta");
-  metaRow.hidden = true;
-
-  const listbox = el("div", "tg-model-listbox");
-  listbox.id = listboxId;
-  listbox.setAttribute("role", "listbox");
-  listbox.setAttribute("aria-label", "Decision models");
-  listbox.hidden = true;
-
-  const syncClearButton = (): void => {
-    clearBtn.hidden = input.value.length === 0;
-  };
-
-  const syncMetaRow = (): void => {
-    if (isOpen || !options.available || options.models.length === 0) {
-      metaRow.hidden = true;
-      return;
-    }
-    const trimmed = input.value.trim();
-    const matched = modelsById.get(trimmed);
-    if (matched) {
-      metaRow.textContent = formatDecisionModelMeta(matched);
-      metaRow.hidden = false;
-      return;
-    }
-    if (trimmed.length > 0 && trimmed === options.savedValue.trim()) {
-      metaRow.textContent = "Not in current decision model catalog";
-      metaRow.hidden = false;
-      return;
-    }
-    metaRow.hidden = true;
-  };
-
-  const syncActiveHighlight = (): void => {
-    const optionButtons = listbox.querySelectorAll<HTMLButtonElement>(
-      "button.tg-model-option",
-    );
-    let activeId = "";
-    for (const [idx, button] of optionButtons.entries()) {
-      const isActive = idx === activeIndex;
-      button.classList.toggle("tg-model-option--active", isActive);
-      if (isActive) {
-        activeId = button.id;
-        button.scrollIntoView({ block: "nearest" });
-      }
-    }
-    if (activeId) {
-      input.setAttribute("aria-activedescendant", activeId);
-    } else {
-      input.removeAttribute("aria-activedescendant");
-    }
-  };
-
-  const closeList = (shouldFlush = false): void => {
-    if (!isOpen) {
-      return;
-    }
-    isOpen = false;
-    activeIndex = -1;
-    listbox.hidden = true;
-    input.setAttribute("aria-expanded", "false");
-    input.removeAttribute("aria-activedescendant");
-    syncMetaRow();
-    if (shouldFlush) {
-      options.onBlur();
-    }
-  };
-
-  const selectModel = (model: AdminModelInfo): void => {
-    input.value = model.id;
-    syncClearButton();
-    closeList(false);
-    options.onValueChange(model.id, "immediate");
-    haptics.selection();
-  };
-
-  const renderSuggestions = (): void => {
-    listbox.replaceChildren();
-    const selectedId = input.value.trim();
-
-    if (options.loading && options.models.length === 0) {
-      visibleModels = [];
-      activeIndex = -1;
-      listbox.appendChild(
-        el("div", "tg-model-empty", "Loading decision models…"),
-      );
-      input.removeAttribute("aria-activedescendant");
-      return;
-    }
-
-    visibleModels = filterModelSuggestions(options.models, input.value, 30);
-    if (visibleModels.length === 0) {
-      activeIndex = -1;
-      listbox.appendChild(
-        el("div", "tg-model-empty", "No matching decision models"),
-      );
-      input.removeAttribute("aria-activedescendant");
-      return;
-    }
-
-    if (activeIndex >= visibleModels.length) {
-      activeIndex = visibleModels.length - 1;
-    }
-
-    for (const [index, model] of visibleModels.entries()) {
-      const isSelected = model.id === selectedId;
-      const option = el("button", "tg-model-option");
-      option.type = "button";
-      option.tabIndex = -1;
-      option.id = `${listboxId}-opt-${index}`;
-      option.setAttribute("role", "option");
-      option.setAttribute("aria-selected", String(isSelected));
-      if (index === activeIndex) {
-        option.classList.add("tg-model-option--active");
-      }
-
-      const top = el("div", "tg-model-option-top");
-      top.appendChild(el("span", "tg-model-option-name", model.name));
-
-      const badges = el("div", "tg-model-option-badges");
-      if (model.contextLength !== null) {
-        badges.appendChild(
-          el(
-            "span",
-            "tg-model-badge",
-            formatCompactNumber(model.contextLength),
-          ),
-        );
-      }
-      if (isSelected) {
-        badges.insertAdjacentHTML("beforeend", SUGGESTION_CHECKMARK_SVG);
-      }
-      if (badges.childNodes.length > 0) {
-        top.appendChild(badges);
-      }
-
-      option.append(top, el("span", "tg-model-option-id", model.id));
-
-      option.addEventListener("mousedown", (event) => {
-        event.preventDefault();
-      });
-      option.addEventListener("click", () => {
-        selectModel(model);
-      });
-
-      listbox.appendChild(option);
-    }
-
-    syncActiveHighlight();
-  };
-
-  const openList = (): void => {
-    if (!canShowList) {
-      return;
-    }
-    if (!isOpen) {
-      isOpen = true;
-      listbox.hidden = false;
-      input.setAttribute("aria-expanded", "true");
-      syncMetaRow();
-    }
-    renderSuggestions();
-  };
-
-  input.addEventListener("focus", () => {
-    openList();
-  });
-
-  input.addEventListener("click", () => {
-    if (!isOpen) {
-      openList();
-    }
-  });
-
-  input.addEventListener("input", () => {
-    syncClearButton();
-    activeIndex = -1;
-    if (canShowList) {
-      options.onValueChange(input.value, "deferred");
-      openList();
-    } else {
-      options.onValueChange(input.value, "debounced");
-      syncMetaRow();
-    }
-  });
-
-  input.addEventListener("blur", (event) => {
-    if (
-      isInsideElement(
-        [inputRow, listbox],
-        (event as FocusEvent).relatedTarget ?? null,
-      )
-    ) {
-      return;
-    }
-    options.onBlur();
-  });
-
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      if (!isOpen) {
-        activeIndex = 0;
-        openList();
-        return;
-      }
-      if (visibleModels.length > 0) {
-        activeIndex = (activeIndex + 1) % visibleModels.length;
-        syncActiveHighlight();
-      }
-      return;
-    }
-
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (!isOpen) {
-        activeIndex = Math.max(0, options.models.length - 1);
-        openList();
-        if (visibleModels.length > 0) {
-          activeIndex = visibleModels.length - 1;
-          syncActiveHighlight();
-        }
-        return;
-      }
-      if (visibleModels.length > 0) {
-        activeIndex =
-          activeIndex <= 0 ? visibleModels.length - 1 : activeIndex - 1;
-        syncActiveHighlight();
-      }
-      return;
-    }
-
-    if (event.key === "Enter") {
-      if (isOpen) {
-        event.preventDefault();
-        const highlighted =
-          activeIndex >= 0 ? visibleModels[activeIndex] : undefined;
-        if (highlighted) {
-          selectModel(highlighted);
-        } else {
-          closeList(true);
-        }
-      }
-      return;
-    }
-
-    if (event.key === "Escape" && isOpen) {
-      event.preventDefault();
-      closeList(true);
-    }
-  });
-
-  clearBtn.addEventListener("mousedown", (event) => {
-    event.preventDefault();
-  });
-  clearBtn.addEventListener("click", () => {
-    input.value = "";
-    syncClearButton();
-    activeIndex = -1;
-    options.onValueChange("", canShowList ? "deferred" : "debounced");
-    haptics.selection();
-    input.focus({ preventScroll: true });
-    openList();
-  });
-
-  document.addEventListener?.(
-    "pointerdown",
-    (event) => {
-      if (isOpen && !isInsideElement([inputRow, listbox], event.target)) {
-        closeList(true);
-      }
-    },
-    { signal: options.signal },
-  );
-
-  document.addEventListener?.(
-    "focusin",
-    (event) => {
-      if (isOpen && !isInsideElement([inputRow, listbox], event.target)) {
-        closeList(true);
-      }
-    },
-    { signal: options.signal },
-  );
-
-  syncMetaRow();
-  return [inputRow, metaRow, listbox];
-}
-
-function createNumericSettingRow(
-  ctx: ScreenContext,
-  options: {
-    label: string;
-    key:
-      | "karmaConfidenceThreshold"
-      | "karmaWarningThreshold"
-      | "karmaCooldownThreshold"
-      | "karmaCooldownMinutes"
-      | "karmaRecoveryPerDay"
-      | "karmaRecoveryPauseHours"
-      | "karmaPenaltyMild"
-      | "karmaPenaltyModerate"
-      | "karmaPenaltySevere"
-      | "karmaFirstBlockDays"
-      | "karmaSecondBlockDays"
-      | "karmaProbationScore";
-    unit: string;
-  },
-): HTMLElement {
-  const val = ctx.data.draft[options.key];
-  return createInputRow({
-    label: options.label,
-    fieldKey: options.key,
-    value: Number.isFinite(val) ? String(val) : "",
-    unit: options.unit,
-    inputMode: "numeric",
-    error: Boolean(ctx.errors[options.key]),
-    onInput: (raw) => {
-      ctx.updateDraft(options.key, parseIntOrNaN(raw));
-    },
-    onBlur: ctx.flushSave,
-  });
-}
-
-function firstError(
-  errors: Record<string, string>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    if (errors[key]) {
-      return errors[key];
-    }
-  }
-  return undefined;
-}
-
 export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
   screenAbortController?.abort();
   screenAbortController = new AbortController();
@@ -565,17 +146,12 @@ export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
   );
 
   // Section 1: System & Evaluator
-  const refreshModelsBtn = el(
-    "button",
-    "tg-text-btn",
-    decisionModelsLoading ? "Refreshing…" : "Refresh",
-  );
-  refreshModelsBtn.type = "button";
-  refreshModelsBtn.disabled = decisionModelsLoading;
-  refreshModelsBtn.addEventListener("click", () => {
-    haptics.impactLight();
-    void ctx.loadDecisionModels(true);
-  });
+  const decisionModelsById = new Map(decisionModels.map((m) => [m.id, m]));
+  const decisionCatalogStatus = decisionModelsLoading
+    ? "loading"
+    : decisionModelsAvailable && decisionModels.length > 0
+      ? "ready"
+      : "unavailable";
 
   const evaluatorRows: HTMLElement[] = [
     createToggleRow({
@@ -586,19 +162,29 @@ export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
         ctx.updateDraft("karmaEnabled", checked, { rerender: true });
       },
     }),
-    ...createDecisionModelCombobox({
+    ...createModelCombobox({
+      field: "karmaModel",
+      label: "Decision Model",
+      rowClassName: "tg-row tg-karma-model-row",
       value: draft.karmaModel,
-      savedValue: saved.karmaModel,
-      models: decisionModels,
-      available: decisionModelsAvailable,
-      loading: decisionModelsLoading,
+      getSavedValue: () => saved.karmaModel,
+      placeholder: "google/gemini-decision-2",
+      catalog: decisionModels,
+      catalogById: decisionModelsById,
+      catalogStatus: decisionCatalogStatus,
       initialError: ctx.errors.karmaModel,
       signal,
+      ariaLabel: "Decision models",
+      clearAriaLabel: "Clear decision model",
+      loadingText: "Loading decision models…",
+      emptyText: "No matching decision models",
+      notInCatalogText: "Not in current decision model catalog",
+      showModalities: false,
       onValueChange: (val, save) => {
         ctx.updateDraft("karmaModel", val, { save });
       },
       onBlur: ctx.flushSave,
-    }),
+    }).elements,
     createNumericSettingRow(ctx, {
       label: "Confidence Threshold",
       key: "karmaConfidenceThreshold",
@@ -615,7 +201,9 @@ export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
   container.appendChild(
     createSection({
       header: "System & Evaluator",
-      headerAction: refreshModelsBtn,
+      headerAction: createHeaderRefreshButton(decisionModelsLoading, () => {
+        void ctx.loadDecisionModels(true);
+      }),
       rows: evaluatorRows,
       errorKeys: evaluatorErrorKeys,
       errorFooter: firstError(ctx.errors, evaluatorErrorKeys),
@@ -627,35 +215,13 @@ export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
   );
 
   // Section 2: Tracked Users
-  const refreshUsersBtn = el(
-    "button",
-    "tg-text-btn",
-    karmaUsersLoading ? "Refreshing…" : "Refresh",
-  );
-  refreshUsersBtn.type = "button";
-  refreshUsersBtn.disabled = karmaUsersLoading;
-  refreshUsersBtn.addEventListener("click", () => {
-    haptics.impactLight();
-    void ctx.loadKarmaUsers(true);
-  });
-
   const userRows: HTMLElement[] = [];
   if (karmaUsersLoading && !karmaUsersLoaded) {
-    const loadingRow = el("div", "tg-row tg-row--empty");
-    loadingRow.appendChild(
-      el("span", "tg-row-subtitle", "Loading tracked users…"),
-    );
-    userRows.push(loadingRow);
+    userRows.push(createEmptyRow("Loading tracked users…"));
   } else if (karmaUsersError && !karmaUsersLoaded) {
-    const errRow = el("div", "tg-row tg-row--empty");
-    errRow.appendChild(el("span", "tg-row-subtitle", karmaUsersError));
-    userRows.push(errRow);
+    userRows.push(createEmptyRow(karmaUsersError));
   } else if (karmaUsers.length === 0) {
-    const emptyRow = el("div", "tg-row tg-row--empty");
-    emptyRow.appendChild(
-      el("span", "tg-row-subtitle", "No users tracked yet."),
-    );
-    userRows.push(emptyRow);
+    userRows.push(createEmptyRow("No users tracked yet."));
   } else {
     for (const user of karmaUsers) {
       const { value, tone } = formatUserRowValue(user);
@@ -672,57 +238,41 @@ export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
     }
   }
 
-  // Inline lookup row to inspect any user ID
-  const lookupRow = el("div", "tg-row tg-add-row");
-  const lookupInput = el(
-    "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-      lookupError ? " tg-inline-input--error" : ""
-    }`,
+  userRows.push(
+    createAddRow({
+      value: lookupDraft,
+      placeholder: "Inspect user ID (e.g. 123456789)",
+      buttonLabel: "Inspect",
+      ariaLabel: "Inspect user ID",
+      inputMode: "numeric",
+      error: Boolean(lookupError),
+      onInput: (value) => {
+        lookupDraft = value;
+        if (lookupError) {
+          lookupError = undefined;
+        }
+      },
+      onSubmit: (value) => {
+        const raw = value.trim();
+        const parsed = Number(raw);
+        if (
+          !/^\d+$/.test(raw) ||
+          !Number.isSafeInteger(parsed) ||
+          parsed <= 0
+        ) {
+          lookupError =
+            "Enter a valid positive Telegram user ID (e.g. 123456789).";
+          haptics.error();
+          ctx.rerender();
+          return;
+        }
+        lookupDraft = "";
+        lookupError = undefined;
+        haptics.impactLight();
+        ctx.navigate({ name: "karma-user", userId: parsed });
+      },
+    }).row,
   );
-  lookupInput.type = "text";
-  lookupInput.inputMode = "numeric";
-  lookupInput.placeholder = "Inspect user ID (e.g. 123456789)";
-  lookupInput.value = lookupDraft;
-  lookupInput.autocapitalize = "off";
-  lookupInput.autocomplete = "off";
-  lookupInput.spellcheck = false;
-  lookupInput.setAttribute("aria-label", "Inspect user ID");
-
-  const inspectBtn = el("button", "tg-primary-btn-sm", "Inspect");
-  inspectBtn.type = "button";
-
-  const submitLookup = (): void => {
-    const raw = lookupInput.value.trim();
-    const parsed = Number(raw);
-    if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed <= 0) {
-      lookupError = "Enter a valid positive Telegram user ID (e.g. 123456789).";
-      haptics.error();
-      ctx.rerender();
-      return;
-    }
-    lookupDraft = "";
-    lookupError = undefined;
-    haptics.impactLight();
-    ctx.navigate({ name: "karma-user", userId: parsed });
-  };
-
-  lookupInput.addEventListener("input", () => {
-    lookupDraft = lookupInput.value;
-    if (lookupError) {
-      lookupError = undefined;
-    }
-  });
-  lookupInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      submitLookup();
-    }
-  });
-  inspectBtn.addEventListener("click", submitLookup);
-
-  lookupRow.append(lookupInput, inspectBtn);
-  userRows.push(lookupRow);
 
   container.appendChild(
     createSection({
@@ -730,7 +280,9 @@ export function renderKarmaScreen(ctx: ScreenContext): HTMLElement {
         karmaUsers.length > 0
           ? `Tracked Users (${karmaUsers.length})`
           : "Tracked Users",
-      headerAction: refreshUsersBtn,
+      headerAction: createHeaderRefreshButton(karmaUsersLoading, () => {
+        void ctx.loadKarmaUsers(true);
+      }),
       rows: userRows,
       errorFooter: lookupError,
       footer:
@@ -909,16 +461,8 @@ export function renderKarmaUserScreen(
   container.appendChild(el("div", "tg-subscreen-heading", heading));
 
   if (!detail && ctx.data.karmaUserDetailLoading === userId) {
-    const skelRows = [0, 1, 2].map(() => {
-      const row = el("div", "tg-row");
-      const bar = el("div", "tg-skeleton-bar");
-      bar.style.width = "65%";
-      bar.style.height = "16px";
-      row.appendChild(bar);
-      return row;
-    });
     container.appendChild(
-      createSection({ header: "Overview", rows: skelRows }),
+      createSection({ header: "Overview", rows: createSkeletonRows() }),
     );
     return container;
   }
@@ -1009,65 +553,44 @@ export function renderKarmaUserScreen(
     quickRow.appendChild(btn);
   }
 
-  const exactRow = el("div", "tg-row tg-add-row");
-  const scoreInput = el(
-    "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-      scoreError ? " tg-inline-input--error" : ""
-    }`,
-  );
-  scoreInput.type = "text";
-  scoreInput.inputMode = "decimal";
-  scoreInput.placeholder = "Set score (0–100)";
-  scoreInput.value = scoreDraft;
-  scoreInput.disabled = ctx.data.karmaUserBusy;
-  scoreInput.autocapitalize = "off";
-  scoreInput.autocomplete = "off";
-  scoreInput.spellcheck = false;
-  scoreInput.setAttribute("aria-label", "Set exact score");
-
-  const applyBtn = el("button", "tg-primary-btn-sm", "Apply");
-  applyBtn.type = "button";
-  applyBtn.disabled = ctx.data.karmaUserBusy;
-
-  const submitExactScore = (): void => {
-    const raw = scoreInput.value.trim();
-    const parsed = Number(raw);
-    if (
-      !/^\d+(?:\.\d+)?$/.test(raw) ||
-      !Number.isFinite(parsed) ||
-      parsed < 0 ||
-      parsed > 100
-    ) {
-      scoreError = "Enter a score between 0 and 100.";
-      haptics.error();
-      ctx.rerender();
-      return;
-    }
-    scoreError = undefined;
-    haptics.selection();
-    void ctx.adjustKarmaUser(userId, { score: parsed }).then((ok) => {
-      if (ok && lastDetailUserId === userId) {
-        scoreDraft = "";
-        ctx.rerender();
+  const { row: exactRow } = createAddRow({
+    value: scoreDraft,
+    placeholder: "Set score (0–100)",
+    buttonLabel: "Apply",
+    ariaLabel: "Set exact score",
+    inputMode: "decimal",
+    error: Boolean(scoreError),
+    disabled: ctx.data.karmaUserBusy,
+    onInput: (value) => {
+      scoreDraft = value;
+      if (scoreError) {
+        scoreError = undefined;
       }
-    });
-  };
-
-  scoreInput.addEventListener("input", () => {
-    scoreDraft = scoreInput.value;
-    if (scoreError) {
+    },
+    onSubmit: (value) => {
+      const raw = value.trim();
+      const parsed = Number(raw);
+      if (
+        !/^\d+(?:\.\d+)?$/.test(raw) ||
+        !Number.isFinite(parsed) ||
+        parsed < 0 ||
+        parsed > 100
+      ) {
+        scoreError = "Enter a score between 0 and 100.";
+        haptics.error();
+        ctx.rerender();
+        return;
+      }
       scoreError = undefined;
-    }
+      haptics.selection();
+      void ctx.adjustKarmaUser(userId, { score: parsed }).then((ok) => {
+        if (ok && lastDetailUserId === userId) {
+          scoreDraft = "";
+          ctx.rerender();
+        }
+      });
+    },
   });
-  scoreInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      submitExactScore();
-    }
-  });
-  applyBtn.addEventListener("click", submitExactScore);
-  exactRow.append(scoreInput, applyBtn);
 
   const adjustmentRows: HTMLElement[] = [quickRow, exactRow];
   if (user.status === "blocked") {
@@ -1105,32 +628,26 @@ export function renderKarmaUserScreen(
   );
 
   // History section
-  const historyRows: HTMLElement[] = [];
-  if (events.length === 0) {
-    const emptyRow = el("div", "tg-row tg-row--empty");
-    emptyRow.appendChild(
-      el("span", "tg-row-subtitle", "No karma events recorded yet."),
-    );
-    historyRows.push(emptyRow);
-  } else {
-    for (const ev of events) {
-      const item = el("div", "tg-event-item");
-      const meta = el("div", "tg-event-meta");
+  const historyRows: HTMLElement[] =
+    events.length === 0
+      ? [createEmptyRow("No karma events recorded yet.")]
+      : events.map((ev) => {
+          const item = el("div", "tg-event-item");
+          const meta = el("div", "tg-event-meta");
 
-      const left = el("span", "tg-karma-event-left");
-      const badge = getEventBadge(ev);
-      left.appendChild(el("span", badge.className, badge.label));
-      left.appendChild(el("span", "", formatEventSummaryText(ev)));
+          const left = el("span", "tg-karma-event-left");
+          const badge = getEventBadge(ev);
+          left.appendChild(el("span", badge.className, badge.label));
+          left.appendChild(el("span", "", formatEventSummaryText(ev)));
 
-      meta.append(left, el("span", "", formatRelativeTime(ev.createdAt)));
-      item.appendChild(meta);
+          meta.append(left, el("span", "", formatRelativeTime(ev.createdAt)));
+          item.appendChild(meta);
 
-      if (ev.excerpt) {
-        item.appendChild(el("div", "tg-event-body", ev.excerpt));
-      }
-      historyRows.push(item);
-    }
-  }
+          if (ev.excerpt) {
+            item.appendChild(el("div", "tg-event-body", ev.excerpt));
+          }
+          return item;
+        });
 
   container.appendChild(
     createSection({

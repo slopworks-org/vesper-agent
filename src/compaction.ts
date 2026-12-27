@@ -4,7 +4,6 @@ import type {
   CompactionCommit,
   CompactionEvent,
   CompactionPlan,
-  StoredCompaction,
 } from "./thread-store.ts";
 
 export type ContextSummarizer = Pick<Agent, "summarize">;
@@ -53,12 +52,10 @@ export async function compactThreadIfNeeded(
   const planOptions =
     options?.thresholdRatio !== undefined || options?.upToSeq !== undefined
       ? {
-          ...(options.thresholdRatio !== undefined
-            ? { thresholdRatio: options.thresholdRatio }
-            : {}),
-          ...(options.upToSeq !== undefined
-            ? { upToSeq: options.upToSeq }
-            : {}),
+          ...(options.thresholdRatio !== undefined && {
+            thresholdRatio: options.thresholdRatio,
+          }),
+          ...(options.upToSeq !== undefined && { upToSeq: options.upToSeq }),
         }
       : undefined;
   const plan = store.planCompaction(threadKey, planOptions);
@@ -113,19 +110,18 @@ export async function compactThreadIfNeeded(
   }
 
   // Step B: Fold oldest Tier 1 episodes (+ any existing Tier 2 archive) into Tier 2 when over budget.
-  const activeEpisodes: readonly StoredCompaction[] = plan.activeEpisodes;
   const allEpisodes: EpisodeCandidate[] = [
-    ...activeEpisodes.map((episode) => ({
-      existingId: episode.id,
-      seqFrom: episode.seqFrom,
-      seqTo: episode.seqTo,
-      content: episode.content,
+    ...plan.activeEpisodes.map(({ id, seqFrom, seqTo, content }) => ({
+      existingId: id,
+      seqFrom,
+      seqTo,
+      content,
     })),
-    ...newEpisodes.map((episode) => ({
+    ...newEpisodes.map(({ seqFrom, seqTo, content }) => ({
       existingId: null,
-      seqFrom: episode.seqFrom,
-      seqTo: episode.seqTo,
-      content: episode.content,
+      seqFrom,
+      seqTo,
+      content,
     })),
   ];
 
@@ -222,14 +218,10 @@ function commitAndBuildResult(
 }
 
 function collectAllSummaryIds(plan: CompactionPlan): number[] {
-  const ids: number[] = [];
-  if (plan.activeArchive) {
-    ids.push(plan.activeArchive.id);
-  }
-  for (const episode of plan.activeEpisodes) {
-    ids.push(episode.id);
-  }
-  return ids;
+  return [
+    ...(plan.activeArchive ? [plan.activeArchive.id] : []),
+    ...plan.activeEpisodes.map((episode) => episode.id),
+  ];
 }
 
 function computeEpisodeTargetChars(budgets: CompactionPlan["budgets"]): number {
@@ -273,16 +265,10 @@ function chunkEventsForSummary(
       maxChunkChars,
     );
 
-    if (lines.length === 0) {
-      lines = [line];
-      currentChars = line.length;
-      seqFrom = event.seq;
-      seqTo = event.seq;
-      continue;
-    }
-
-    if (currentChars + 1 + line.length > maxChunkChars) {
-      chunks.push({ seqFrom, seqTo, content: lines.join("\n") });
+    if (lines.length === 0 || currentChars + 1 + line.length > maxChunkChars) {
+      if (lines.length > 0) {
+        chunks.push({ seqFrom, seqTo, content: lines.join("\n") });
+      }
       lines = [line];
       currentChars = line.length;
       seqFrom = event.seq;

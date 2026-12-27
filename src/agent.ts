@@ -400,23 +400,42 @@ function parseStreamFailureStatusCode(value: unknown): number | undefined {
   return STREAM_ERROR_SYMBOLIC_STATUS_CODES[normalized];
 }
 
-function resolveStreamFailureStatusCode(
-  event: Record<string, unknown>,
-): number | undefined {
+function getStreamErrorPayload(event: Record<string, unknown>): {
+  errObj: unknown;
+  responseError: Record<string, unknown> | undefined;
+  eventError: Record<string, unknown> | undefined;
+} {
   const response = isRecord(event.response) ? event.response : undefined;
   const responseError =
     response && isRecord(response.error) ? response.error : undefined;
   const eventError = isRecord(event.error) ? event.error : undefined;
+  return {
+    errObj: response?.error ?? event.error,
+    responseError,
+    eventError,
+  };
+}
 
-  const candidates: unknown[] = [
-    extractStreamFailureCode(event),
+function resolveStreamFailureStatusCode(
+  event: Record<string, unknown>,
+): number | undefined {
+  const { errObj, responseError, eventError } = getStreamErrorPayload(event);
+  const primaryCode =
+    isRecord(errObj) &&
+    (typeof errObj.code === "string" || typeof errObj.code === "number")
+      ? errObj.code
+      : typeof event.code === "string" || typeof event.code === "number"
+        ? event.code
+        : undefined;
+
+  for (const candidate of [
+    primaryCode,
     responseError?.status,
     eventError?.code,
     eventError?.status,
     event.code,
     event.status,
-  ];
-  for (const candidate of candidates) {
+  ]) {
     const statusCode = parseStreamFailureStatusCode(candidate);
     if (statusCode !== undefined) {
       return statusCode;
@@ -433,17 +452,9 @@ function buildProviderPreferences(
   if (!slug) {
     return undefined;
   }
-  if (allowFallbacks) {
-    return {
-      order: [slug],
-      allowFallbacks: true,
-    };
-  }
-  return {
-    order: [slug],
-    only: [slug],
-    allowFallbacks: false,
-  };
+  return allowFallbacks
+    ? { order: [slug], allowFallbacks: true }
+    : { order: [slug], only: [slug], allowFallbacks: false };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -463,32 +474,11 @@ function formatErrorFields(
       : typeof record.code === "string" && record.code.trim()
         ? record.code
         : undefined;
-  if (message && code) {
-    return `${code}: ${message}`;
-  }
-  return message ?? code;
-}
-
-function extractStreamFailureCode(
-  event: Record<string, unknown>,
-): string | number | undefined {
-  const response = isRecord(event.response) ? event.response : undefined;
-  const errObj = response?.error ?? event.error;
-  if (
-    isRecord(errObj) &&
-    (typeof errObj.code === "string" || typeof errObj.code === "number")
-  ) {
-    return errObj.code;
-  }
-  if (typeof event.code === "string" || typeof event.code === "number") {
-    return event.code;
-  }
-  return undefined;
+  return message && code ? `${code}: ${message}` : (message ?? code);
 }
 
 function extractStreamFailureMessage(event: Record<string, unknown>): string {
-  const response = isRecord(event.response) ? event.response : undefined;
-  const errObj = response?.error ?? event.error;
+  const { errObj } = getStreamErrorPayload(event);
   if (typeof errObj === "string" && errObj.trim()) {
     return errObj;
   }
@@ -515,9 +505,11 @@ interface ModelConsumeTelemetry {
   onToolResult?: () => void;
 }
 
+type ModelCallPayload = Omit<ModelCallRequest, "signal">;
+
 async function consumeModelResponse(
   client: ModelClient,
-  request: Omit<ModelCallRequest, "signal">,
+  request: ModelCallPayload,
   streamIdleTimeoutMs: number,
   telemetry?: ModelConsumeTelemetry,
 ): Promise<string> {
@@ -608,6 +600,15 @@ async function consumeModelResponse(
     });
     telemetry?.onResult?.(result);
 
+    const finalizeText = async (bufferedText: string): Promise<string> => {
+      if (typeof result.getText === "function") {
+        resetIdleTimer();
+        const finalText = await raceWithIdleTimeout(result.getText());
+        return (finalText || bufferedText).trim();
+      }
+      return bufferedText.trim();
+    };
+
     if (typeof result.getFullResponsesStream === "function") {
       let bufferedText = "";
       await iterateWithIdleTimeout(result.getFullResponsesStream(), (event) => {
@@ -649,13 +650,7 @@ async function consumeModelResponse(
           bufferedText += event.delta;
         }
       });
-
-      if (typeof result.getText === "function") {
-        resetIdleTimer();
-        const finalText = await raceWithIdleTimeout(result.getText());
-        return (finalText || bufferedText).trim();
-      }
-      return bufferedText.trim();
+      return await finalizeText(bufferedText);
     }
 
     if (typeof result.getTextStream === "function") {
@@ -668,19 +663,11 @@ async function consumeModelResponse(
           bufferedText += delta;
         }
       });
-
-      if (typeof result.getText === "function") {
-        resetIdleTimer();
-        const finalText = await raceWithIdleTimeout(result.getText());
-        return (finalText || bufferedText).trim();
-      }
-      return bufferedText.trim();
+      return await finalizeText(bufferedText);
     }
 
     if (typeof result.getText === "function") {
-      resetIdleTimer();
-      const text = await raceWithIdleTimeout(result.getText());
-      return text.trim();
+      return await finalizeText("");
     }
 
     throw new Error(
@@ -760,8 +747,7 @@ function wrapToolsWithSteering(
 
 async function consumeModelResponseWithRateLimitRetry(
   client: ModelClient,
-  requestOrFactory:
-    Omit<ModelCallRequest, "signal"> | (() => Omit<ModelCallRequest, "signal">),
+  requestOrFactory: ModelCallPayload | (() => ModelCallPayload),
   streamIdleTimeoutMs: number,
   retryOptions: RateLimitRetryOptions,
   canRetry?: () => boolean,
@@ -801,25 +787,88 @@ async function consumeModelResponseWithRateLimitRetry(
   }
 }
 
+interface ResolvedModelProfile {
+  model: string;
+  provider?: ModelProviderPreferences | undefined;
+  reasoning?: ModelReasoningConfig | undefined;
+  serviceTier?: Exclude<AgentServiceTier, "auto"> | undefined;
+}
+
 function buildReasoningConfig(
   effort: AgentReasoningEffort | null | undefined,
 ): ModelReasoningConfig | undefined {
   if (effort === null || effort === undefined) {
     return undefined;
   }
-  if (effort === "none") {
-    return { enabled: false };
-  }
-  return { effort };
+  return effort === "none" ? { enabled: false } : { effort };
 }
 
 function buildServiceTier(
   tier: AgentServiceTier | null | undefined,
 ): Exclude<AgentServiceTier, "auto"> | undefined {
-  if (!tier || tier === "auto") {
-    return undefined;
+  return tier && tier !== "auto" ? tier : undefined;
+}
+
+function pickDefined<T>(
+  primary: T | undefined,
+  fallback: T | undefined,
+): T | undefined {
+  return primary !== undefined ? primary : fallback;
+}
+
+function resolveModelProfile(
+  model: string,
+  provider: ModelProviderPreferences | undefined,
+  reasoningEffort: AgentReasoningEffort | null | undefined,
+  serviceTier: AgentServiceTier | undefined,
+): ResolvedModelProfile {
+  return {
+    model,
+    provider,
+    reasoning: buildReasoningConfig(reasoningEffort),
+    serviceTier: buildServiceTier(serviceTier),
+  };
+}
+
+function buildProfileFields(profile: ResolvedModelProfile) {
+  return {
+    model: profile.model,
+    cacheControl: { type: "ephemeral" as const },
+    ...(profile.provider ? { provider: profile.provider } : {}),
+    ...(profile.serviceTier ? { serviceTier: profile.serviceTier } : {}),
+  };
+}
+
+async function withStatusFallbackCascade<State>(
+  initial: State,
+  run: (state: State) => Promise<string>,
+  resolveFallback: (
+    state: State,
+    statusCode: number,
+  ) => { next: State; warning: string; onFallback?: () => void } | null,
+  canFallback?: () => boolean,
+): Promise<string> {
+  let state = initial;
+  while (true) {
+    try {
+      return await run(state);
+    } catch (error) {
+      if (canFallback && !canFallback()) {
+        throw error;
+      }
+      const statusCode = getStatusCode(error);
+      if (statusCode === undefined) {
+        throw error;
+      }
+      const fallback = resolveFallback(state, statusCode);
+      if (!fallback) {
+        throw error;
+      }
+      fallback.onFallback?.();
+      console.warn(fallback.warning);
+      state = fallback.next;
+    }
   }
-  return tier;
 }
 
 export function createAgent(
@@ -851,96 +900,57 @@ export function createAgent(
           setTimeout(resolve, ms);
         })),
   };
+
   const getLiveSettings = (): {
-    model: string;
-    modelProvider: ModelProviderPreferences | undefined;
-    modelReasoning: ModelReasoningConfig | undefined;
-    modelServiceTier: Exclude<AgentServiceTier, "auto"> | undefined;
-    compactionModel: string;
-    compactionProvider: ModelProviderPreferences | undefined;
-    compactionReasoning: ModelReasoningConfig | undefined;
-    compactionServiceTier: Exclude<AgentServiceTier, "auto"> | undefined;
+    primary: ResolvedModelProfile;
+    compaction: ResolvedModelProfile;
     customInstructions: string | undefined;
   } => {
     const live = config.getSettings?.();
+    const source = live ?? config;
     const model = live?.model ?? config.model;
-    const primaryProviderSlug =
-      live !== undefined
-        ? (live.modelProvider ?? null)
-        : (config.modelProvider ?? null);
-    const primaryAllowFallbacks =
-      live !== undefined
-        ? (live.modelProviderAllowFallbacks ?? true)
-        : (config.modelProviderAllowFallbacks ?? true);
-    const modelProvider = buildProviderPreferences(
-      primaryProviderSlug,
-      primaryAllowFallbacks,
+    const primaryProvider = buildProviderPreferences(
+      source.modelProvider ?? null,
+      source.modelProviderAllowFallbacks ?? true,
     );
-    const modelReasoningEffort =
-      live !== undefined && live.modelReasoningEffort !== undefined
-        ? live.modelReasoningEffort
-        : (config.modelReasoningEffort ?? null);
-    const modelReasoning = buildReasoningConfig(modelReasoningEffort);
-    const modelServiceTier = buildServiceTier(
-      live !== undefined && live.modelServiceTier !== undefined
-        ? live.modelServiceTier
-        : config.modelServiceTier,
-    );
-
-    const hasDedicatedCompactionModel =
-      live !== undefined
-        ? live.compactionModel !== null && live.compactionModel !== undefined
-        : config.compactionModel !== undefined &&
-          config.compactionModel !== config.model;
-    const compactionModel =
-      live !== undefined
-        ? (live.compactionModel ?? model)
-        : (config.compactionModel ?? model);
-    const compactionProvider = hasDedicatedCompactionModel
+    const hasDedicatedCompaction = live
+      ? live.compactionModel != null
+      : config.compactionModel !== undefined &&
+        config.compactionModel !== config.model;
+    const compactionProvider = hasDedicatedCompaction
       ? buildProviderPreferences(
-          live !== undefined
-            ? (live.compactionProvider ?? null)
-            : (config.compactionProvider ?? null),
-          live !== undefined
-            ? (live.compactionProviderAllowFallbacks ?? true)
-            : (config.compactionProviderAllowFallbacks ?? true),
+          source.compactionProvider ?? null,
+          source.compactionProviderAllowFallbacks ?? true,
         )
-      : modelProvider;
-    const compactionReasoningEffort =
-      live !== undefined && live.compactionReasoningEffort !== undefined
-        ? live.compactionReasoningEffort
-        : config.compactionReasoningEffort !== undefined
-          ? config.compactionReasoningEffort
-          : "none";
-    const compactionReasoning = buildReasoningConfig(compactionReasoningEffort);
-    const compactionServiceTier = buildServiceTier(
-      live !== undefined && live.compactionServiceTier !== undefined
-        ? live.compactionServiceTier
-        : config.compactionServiceTier,
+      : primaryProvider;
+    const compactionReasoningEffort = pickDefined(
+      live?.compactionReasoningEffort,
+      config.compactionReasoningEffort,
     );
 
     return {
-      model,
-      modelProvider,
-      modelReasoning,
-      modelServiceTier,
-      compactionModel,
-      compactionProvider,
-      compactionReasoning,
-      compactionServiceTier,
+      primary: resolveModelProfile(
+        model,
+        primaryProvider,
+        pickDefined(live?.modelReasoningEffort, config.modelReasoningEffort) ??
+          null,
+        pickDefined(live?.modelServiceTier, config.modelServiceTier),
+      ),
+      compaction: resolveModelProfile(
+        source.compactionModel ?? model,
+        compactionProvider,
+        compactionReasoningEffort !== undefined
+          ? compactionReasoningEffort
+          : "none",
+        pickDefined(live?.compactionServiceTier, config.compactionServiceTier),
+      ),
       customInstructions: live?.customInstructions,
     };
   };
 
   return {
     async reply(request: AgentReplyRequest): Promise<string> {
-      const {
-        model,
-        modelProvider,
-        modelReasoning,
-        modelServiceTier,
-        customInstructions,
-      } = getLiveSettings();
+      const { primary, customInstructions } = getLiveSettings();
 
       let sideEffectExecuted = false;
       const canRetry = (): boolean => !sideEffectExecuted;
@@ -984,7 +994,7 @@ export function createAgent(
               ? () => modelResult.getResponse!()
               : undefined,
           completedEvents,
-          fallbackModel: model,
+          fallbackModel: primary.model,
         });
         request.onTelemetry({
           toolResolveMs,
@@ -1085,17 +1095,7 @@ export function createAgent(
             : activeTools.timeoutMs
           : undefined;
 
-        const toolRequestOptions:
-          | Pick<
-              ModelCallRequest,
-              | "tools"
-              | "stopWhen"
-              | "allowFinalResponse"
-              | "toolTimeoutMs"
-              | "toolConcurrency"
-              | "doomLoop"
-            >
-          | undefined =
+        const toolRequestOptions =
           activeTools !== undefined && effectiveToolTimeoutMs !== undefined
             ? {
                 tools: activeTools.tools,
@@ -1103,7 +1103,7 @@ export function createAgent(
                 allowFinalResponse: true,
                 toolTimeoutMs: effectiveToolTimeoutMs,
                 toolConcurrency: DEFAULT_TOOL_CONCURRENCY,
-                doomLoop: true,
+                doomLoop: true as DoomLoopOption,
               }
             : undefined;
 
@@ -1116,28 +1116,13 @@ export function createAgent(
         const appliedSteerMessages: AgentInputMessage[] = [];
         let usedDegradedFallback = false;
 
-        const baseRequest: Omit<
-          ModelCallRequest,
-          | "instructions"
-          | "input"
-          | "reasoning"
-          | "tools"
-          | "stopWhen"
-          | "allowFinalResponse"
-          | "toolTimeoutMs"
-          | "toolConcurrency"
-          | "doomLoop"
-          | "signal"
-        > = {
-          model,
+        const baseRequest = {
+          ...buildProfileFields(primary),
           sessionId: request.sessionId,
           promptCacheKey: request.cacheKey,
-          cacheControl: { type: "ephemeral" },
-          ...(modelProvider ? { provider: modelProvider } : {}),
-          ...(modelServiceTier ? { serviceTier: modelServiceTier } : {}),
         };
 
-        const executeReply = async (opts: {
+        const runAttempt = (opts: {
           includeReasoning: boolean;
           includeTools: boolean;
           allowImages: boolean;
@@ -1168,20 +1153,19 @@ export function createAgent(
                 : activeTools.tools
               : undefined;
 
-          const buildCallRequest = (): Omit<ModelCallRequest, "signal"> => {
+          const buildCallRequest = (): ModelCallPayload => {
             const combinedInput =
               appliedSteerMessages.length > 0
                 ? [...input, ...appliedSteerMessages]
                 : input;
-            const effectiveInput = opts.allowImages
-              ? combinedInput
-              : stripImageParts(combinedInput);
             return {
               ...baseRequest,
               instructions: effectiveInstructions,
-              input: effectiveInput,
-              ...(opts.includeReasoning && modelReasoning
-                ? { reasoning: modelReasoning }
+              input: opts.allowImages
+                ? combinedInput
+                : stripImageParts(combinedInput),
+              ...(opts.includeReasoning && primary.reasoning
+                ? { reasoning: primary.reasoning }
                 : {}),
               ...(opts.includeTools && toolRequestOptions && toolsForAttempt
                 ? { ...toolRequestOptions, tools: toolsForAttempt }
@@ -1189,87 +1173,74 @@ export function createAgent(
             };
           };
 
-          try {
-            return await consumeModelResponseWithRateLimitRetry(
-              client,
-              buildCallRequest,
-              streamIdleTimeoutMs,
-              rateLimitRetryOptions,
-              canRetry,
-              consumeTelemetry,
-            );
-          } catch (error) {
-            if (sideEffectExecuted) {
-              throw error;
-            }
-            const statusCode = getStatusCode(error);
-            if (statusCode === undefined) {
-              throw error;
-            }
-            const hasAnyImages =
-              hasImages || hasImageParts(appliedSteerMessages);
-            if (
-              opts.allowImages &&
-              hasAnyImages &&
-              VISION_REJECTION_STATUS_CODES.has(statusCode)
-            ) {
-              usedDegradedFallback = true;
-              console.warn(
-                `Model rejected image payload (status ${statusCode}); retrying without images.`,
-              );
-              return await executeReply({
-                ...opts,
-                allowImages: false,
-              });
-            }
-            if (
-              opts.includeReasoning &&
-              modelReasoning !== undefined &&
-              REASONING_REJECTION_STATUS_CODES.has(statusCode)
-            ) {
-              console.warn(
-                `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
-              );
-              return await executeReply({
-                ...opts,
-                includeReasoning: false,
-              });
-            }
-            if (
-              opts.includeTools &&
-              hasTools &&
-              TOOLS_REJECTION_STATUS_CODES.has(statusCode)
-            ) {
-              usedDegradedFallback = true;
-              console.warn(
-                `Model rejected tool configuration (status ${statusCode}); retrying without tools.`,
-              );
-              return await executeReply({
-                ...opts,
-                includeTools: false,
-              });
-            }
-            throw error;
-          }
+          return consumeModelResponseWithRateLimitRetry(
+            client,
+            buildCallRequest,
+            streamIdleTimeoutMs,
+            rateLimitRetryOptions,
+            canRetry,
+            consumeTelemetry,
+          );
         };
 
-        const primaryInstructions = hasTools
-          ? instructionsWithTools
-          : instructionsWithoutTools;
-        const primaryTools = hasTools ? activeTools?.tools : undefined;
         const stagedPrefix = prefixGuard.checkAndStage({
           ...parsePromptScope(request.sessionId, request.cacheKey),
-          instructions: primaryInstructions,
-          tools: primaryTools,
+          instructions: hasTools
+            ? instructionsWithTools
+            : instructionsWithoutTools,
+          tools: hasTools ? activeTools?.tools : undefined,
           input,
         });
 
         try {
-          const answer = await executeReply({
-            includeReasoning: modelReasoning !== undefined,
-            includeTools: hasTools,
-            allowImages: true,
-          });
+          const answer = await withStatusFallbackCascade(
+            {
+              includeReasoning: primary.reasoning !== undefined,
+              includeTools: hasTools,
+              allowImages: true,
+            },
+            runAttempt,
+            (opts, statusCode) => {
+              if (
+                opts.allowImages &&
+                (hasImages || hasImageParts(appliedSteerMessages)) &&
+                VISION_REJECTION_STATUS_CODES.has(statusCode)
+              ) {
+                return {
+                  next: { ...opts, allowImages: false },
+                  warning: `Model rejected image payload (status ${statusCode}); retrying without images.`,
+                  onFallback: () => {
+                    usedDegradedFallback = true;
+                  },
+                };
+              }
+              if (
+                opts.includeReasoning &&
+                primary.reasoning !== undefined &&
+                REASONING_REJECTION_STATUS_CODES.has(statusCode)
+              ) {
+                return {
+                  next: { ...opts, includeReasoning: false },
+                  warning: `Model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
+                };
+              }
+              if (
+                opts.includeTools &&
+                hasTools &&
+                TOOLS_REJECTION_STATUS_CODES.has(statusCode)
+              ) {
+                return {
+                  next: { ...opts, includeTools: false },
+                  warning: `Model rejected tool configuration (status ${statusCode}); retrying without tools.`,
+                  onFallback: () => {
+                    usedDegradedFallback = true;
+                  },
+                };
+              }
+              return null;
+            },
+            canRetry,
+          );
           if (answer.trim().length > 0 && !usedDegradedFallback) {
             stagedPrefix.commit();
           }
@@ -1288,14 +1259,9 @@ export function createAgent(
     },
 
     async summarize(request: AgentSummarizeRequest): Promise<string> {
-      const {
-        compactionModel,
-        compactionProvider,
-        compactionReasoning,
-        compactionServiceTier,
-      } = getLiveSettings();
-      const baseRequest: Omit<ModelCallRequest, "reasoning" | "signal"> = {
-        model: compactionModel,
+      const { compaction } = getLiveSettings();
+      const baseRequest: ModelCallPayload = {
+        ...buildProfileFields(compaction),
         instructions: SUMMARY_INSTRUCTIONS[request.mode],
         input: [
           {
@@ -1306,50 +1272,27 @@ export function createAgent(
         ],
         sessionId: `tg:${request.threadKey}:compact`,
         promptCacheKey: `tg:compact:${request.mode}`,
-        cacheControl: { type: "ephemeral" },
-        ...(compactionProvider ? { provider: compactionProvider } : {}),
-        ...(compactionServiceTier
-          ? { serviceTier: compactionServiceTier }
-          : {}),
       };
 
-      if (!compactionReasoning) {
-        return await consumeModelResponseWithRateLimitRetry(
-          client,
-          baseRequest,
-          streamIdleTimeoutMs,
-          rateLimitRetryOptions,
-        );
-      }
-
-      try {
-        return await consumeModelResponseWithRateLimitRetry(
-          client,
-          {
-            ...baseRequest,
-            reasoning: compactionReasoning,
-          },
-          streamIdleTimeoutMs,
-          rateLimitRetryOptions,
-        );
-      } catch (error) {
-        const statusCode = getStatusCode(error);
-        if (
-          statusCode !== undefined &&
-          REASONING_REJECTION_STATUS_CODES.has(statusCode)
-        ) {
-          console.warn(
-            `Compaction model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
-          );
-          return await consumeModelResponseWithRateLimitRetry(
+      return await withStatusFallbackCascade(
+        compaction.reasoning !== undefined,
+        (includeReasoning) =>
+          consumeModelResponseWithRateLimitRetry(
             client,
-            baseRequest,
+            includeReasoning && compaction.reasoning
+              ? { ...baseRequest, reasoning: compaction.reasoning }
+              : baseRequest,
             streamIdleTimeoutMs,
             rateLimitRetryOptions,
-          );
-        }
-        throw error;
-      }
+          ),
+        (includeReasoning, statusCode) =>
+          includeReasoning && REASONING_REJECTION_STATUS_CODES.has(statusCode)
+            ? {
+                next: false,
+                warning: `Compaction model rejected reasoning config (status ${statusCode}); retrying without reasoning override.`,
+              }
+            : null,
+      );
     },
   };
 }

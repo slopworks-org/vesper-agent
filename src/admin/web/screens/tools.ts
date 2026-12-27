@@ -1,11 +1,16 @@
 import type { AdminMcpServer, AdminReminder } from "../../types.ts";
 import {
-  createInputRow,
+  createAddRow,
+  createEmptyRow,
+  createHeaderRefreshButton,
   createNavRow,
+  createNumericSettingRow,
+  createRemovableListRow,
   createSection,
   createStepperRow,
   createToggleRow,
   el,
+  firstError,
   type ValueTone,
 } from "../components.ts";
 import { formatRelativeFutureTime, isValidDomainHostname } from "../state.ts";
@@ -30,26 +35,6 @@ const domainDrafts: Record<DomainListKey, DomainListDraftState> = {
 export function resetToolsScreenState(): void {
   domainDrafts.toolUrlFetchAllowedDomains = { input: "", error: undefined };
   domainDrafts.toolUrlFetchBlockedDomains = { input: "", error: undefined };
-}
-
-function parseIntOrNaN(raw: string): number {
-  const cleaned = raw.replace(/[,\s]/g, "");
-  if (!/^\d+$/.test(cleaned)) {
-    return Number.NaN;
-  }
-  return Number(cleaned);
-}
-
-function firstError(
-  errors: Record<string, string>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    if (errors[key]) {
-      return errors[key];
-    }
-  }
-  return undefined;
 }
 
 function formatMcpServerStatus(server: AdminMcpServer): {
@@ -120,91 +105,64 @@ function createDomainListSection(
 ): HTMLElement {
   const domains = ctx.data.draft[options.key];
   const localState = domainDrafts[options.key];
-  const rows: HTMLElement[] = [];
-
-  for (const domain of domains) {
-    const row = el("div", "tg-row tg-list-item-row");
-    const main = el("div", "tg-row-main");
-    main.appendChild(el("span", "tg-row-label tg-row-label--mono", domain));
-    row.appendChild(main);
-
-    const removeBtn = el(
-      "button",
-      "tg-text-btn tg-text-btn--destructive",
-      "Remove",
-    );
-    removeBtn.type = "button";
-    removeBtn.setAttribute("aria-label", `Remove ${domain}`);
-    removeBtn.addEventListener("click", () => {
-      haptics.impactLight();
-      const next = domains.filter((item) => item !== domain);
-      ctx.updateDraft(options.key, next, { rerender: true });
-    });
-    row.appendChild(removeBtn);
-    rows.push(row);
-  }
-
-  const addRow = el("div", "tg-row tg-add-row");
-  const input = el(
-    "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-      localState.error ? " tg-inline-input--error" : ""
-    }`,
+  const rows: HTMLElement[] = domains.map((domain) =>
+    createRemovableListRow(
+      domain,
+      () => {
+        ctx.updateDraft(
+          options.key,
+          domains.filter((item) => item !== domain),
+          { rerender: true },
+        );
+      },
+      { monospace: true },
+    ),
   );
-  input.type = "text";
-  input.placeholder = options.placeholder;
-  input.value = localState.input;
-  input.autocapitalize = "off";
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  input.setAttribute("aria-label", options.inputAriaLabel);
 
-  const addBtn = el("button", "tg-primary-btn-sm", "Add");
-  addBtn.type = "button";
-
-  const handleAdd = (): void => {
-    const normalized = input.value.trim().toLowerCase();
-    if (!isValidDomainHostname(normalized)) {
-      localState.error =
-        "Enter a valid hostname like example.com or sub.example.com.";
-      haptics.error();
-      ctx.rerender();
-      return;
-    }
-    if (domains.includes(normalized)) {
-      localState.input = "";
-      localState.error = undefined;
-      ctx.rerender();
-      ctx.showToast(options.duplicateToast);
-      return;
-    }
-    if (domains.length >= MAX_DOMAIN_LIST_ITEMS) {
-      localState.error = `At most ${MAX_DOMAIN_LIST_ITEMS} domains are supported.`;
-      haptics.error();
-      ctx.rerender();
-      return;
-    }
-    localState.input = "";
-    localState.error = undefined;
-    haptics.selection();
-    ctx.updateDraft(options.key, [...domains, normalized], { rerender: true });
-  };
-
-  input.addEventListener("input", () => {
-    localState.input = input.value;
-    if (localState.error) {
-      localState.error = undefined;
-    }
-  });
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      handleAdd();
-    }
-  });
-  addBtn.addEventListener("click", handleAdd);
-  addRow.append(input, addBtn);
-  rows.push(addRow);
+  rows.push(
+    createAddRow({
+      value: localState.input,
+      placeholder: options.placeholder,
+      buttonLabel: "Add",
+      ariaLabel: options.inputAriaLabel,
+      error: Boolean(localState.error),
+      onInput: (value) => {
+        localState.input = value;
+        if (localState.error) {
+          localState.error = undefined;
+        }
+      },
+      onSubmit: (value) => {
+        const normalized = value.trim().toLowerCase();
+        if (!isValidDomainHostname(normalized)) {
+          localState.error =
+            "Enter a valid hostname like example.com or sub.example.com.";
+          haptics.error();
+          ctx.rerender();
+          return;
+        }
+        if (domains.includes(normalized)) {
+          localState.input = "";
+          localState.error = undefined;
+          ctx.rerender();
+          ctx.showToast(options.duplicateToast);
+          return;
+        }
+        if (domains.length >= MAX_DOMAIN_LIST_ITEMS) {
+          localState.error = `At most ${MAX_DOMAIN_LIST_ITEMS} domains are supported.`;
+          haptics.error();
+          ctx.rerender();
+          return;
+        }
+        localState.input = "";
+        localState.error = undefined;
+        haptics.selection();
+        ctx.updateDraft(options.key, [...domains, normalized], {
+          rerender: true,
+        });
+      },
+    }).row,
+  );
 
   let clearBtn: HTMLButtonElement | undefined;
   if (domains.length > 0) {
@@ -289,33 +247,15 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
             ctx.updateDraft("toolsMaxSteps", next, { rerender: true });
           },
         }),
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Tool Timeout",
-          fieldKey: "toolsTimeoutMs",
-          value: Number.isFinite(draft.toolsTimeoutMs)
-            ? String(draft.toolsTimeoutMs)
-            : "",
+          key: "toolsTimeoutMs",
           unit: "ms",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.toolsTimeoutMs),
-          onInput: (raw) => {
-            ctx.updateDraft("toolsTimeoutMs", parseIntOrNaN(raw));
-          },
-          onBlur: ctx.flushSave,
         }),
-        createInputRow({
+        createNumericSettingRow(ctx, {
           label: "Max Tool Output",
-          fieldKey: "toolsMaxOutputChars",
-          value: Number.isFinite(draft.toolsMaxOutputChars)
-            ? String(draft.toolsMaxOutputChars)
-            : "",
+          key: "toolsMaxOutputChars",
           unit: "chars",
-          inputMode: "numeric",
-          error: Boolean(ctx.errors.toolsMaxOutputChars),
-          onInput: (raw) => {
-            ctx.updateDraft("toolsMaxOutputChars", parseIntOrNaN(raw));
-          },
-          onBlur: ctx.flushSave,
         }),
       ],
       errorKeys: limitErrorKeys,
@@ -440,25 +380,13 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
 
   const mcpRows: HTMLElement[] = [];
   if (mcpServersLoading && !mcpServersLoaded) {
-    const loadingRow = el("div", "tg-row tg-row--empty");
-    loadingRow.appendChild(
-      el("span", "tg-row-subtitle", "Loading MCP servers…"),
-    );
-    mcpRows.push(loadingRow);
+    mcpRows.push(createEmptyRow("Loading MCP servers…"));
   } else if (mcpServersError && !mcpServersLoaded) {
-    const errRow = el("div", "tg-row tg-row--empty");
-    errRow.appendChild(el("span", "tg-row-subtitle", mcpServersError));
-    mcpRows.push(errRow);
+    mcpRows.push(createEmptyRow(mcpServersError));
   } else if (!mcpServers || mcpServers.length === 0) {
-    const emptyRow = el("div", "tg-row tg-row--empty");
-    emptyRow.appendChild(
-      el(
-        "span",
-        "tg-row-subtitle",
-        "No MCP servers configured. Tap + Add to connect one.",
-      ),
+    mcpRows.push(
+      createEmptyRow("No MCP servers configured. Tap + Add to connect one."),
     );
-    mcpRows.push(emptyRow);
   } else {
     for (const server of mcpServers) {
       const status = formatMcpServerStatus(server);
@@ -495,29 +423,11 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
       remindersError !== null ||
       (reminders !== null && reminders.length > 0))
   ) {
-    const refreshRemindersBtn = el(
-      "button",
-      "tg-text-btn",
-      remindersLoading ? "Refreshing…" : "Refresh",
-    );
-    refreshRemindersBtn.type = "button";
-    refreshRemindersBtn.disabled = remindersLoading;
-    refreshRemindersBtn.addEventListener("click", () => {
-      haptics.impactLight();
-      void ctx.loadReminders(true);
-    });
-
     const reminderRows: HTMLElement[] = [];
     if (remindersLoading && reminders === null) {
-      const loadingRow = el("div", "tg-row tg-row--empty");
-      loadingRow.appendChild(
-        el("span", "tg-row-subtitle", "Loading pending reminders…"),
-      );
-      reminderRows.push(loadingRow);
+      reminderRows.push(createEmptyRow("Loading pending reminders…"));
     } else if (remindersError && reminders === null) {
-      const errRow = el("div", "tg-row tg-row--empty");
-      errRow.appendChild(el("span", "tg-row-subtitle", remindersError));
-      reminderRows.push(errRow);
+      reminderRows.push(createEmptyRow(remindersError));
     } else if (reminders) {
       for (const reminder of reminders) {
         const row = el("div", "tg-row tg-reminder-row");
@@ -551,7 +461,9 @@ export function renderToolsScreen(ctx: ScreenContext): HTMLElement {
           reminders && reminders.length > 0
             ? `Pending Reminders (${reminders.length})`
             : "Pending Reminders",
-        headerAction: refreshRemindersBtn,
+        headerAction: createHeaderRefreshButton(remindersLoading, () => {
+          void ctx.loadReminders(true);
+        }),
         rows: reminderRows,
       }),
     );

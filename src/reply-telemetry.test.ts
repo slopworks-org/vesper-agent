@@ -1,49 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { formatLog } from "./log.ts";
 import {
-  createReplyMetricsTracker,
   createReplyTelemetryCollector,
   extractOpenRouterUsageTelemetry,
   formatReplyLogFields,
-  type ReplyTelemetrySnapshot,
   sanitizeReplyErrorMessage,
 } from "./reply-telemetry.ts";
-
-function makeSnapshot(
-  overrides: Partial<ReplyTelemetrySnapshot>,
-): ReplyTelemetrySnapshot {
-  return {
-    threadKey: "-1001",
-    outcome: "ok",
-    voiceMs: 0,
-    voiceCandidates: 0,
-    voiceTranscribed: 0,
-    voiceCacheHits: 0,
-    voiceFailed: 0,
-    compactionMs: 0,
-    compactionRan: false,
-    compactionOutcome: "skipped",
-    backgroundCompactionScheduled: false,
-    mediaResolveMs: 0,
-    mediaActiveImages: 0,
-    mediaCacheHits: 0,
-    mediaCacheMisses: 0,
-    mediaNegativeCacheHits: 0,
-    mediaFailedCount: 0,
-    mediaOmittedImages: 0,
-    mediaPayloadBytes: 0,
-    toolResolveMs: 0,
-    toolCount: 0,
-    mcpToolCount: 0,
-    mcpLazyDiscoveryTriggered: false,
-    mcpLazyDiscoveryMs: 0,
-    llmTotalMs: 0,
-    toolSteps: 0,
-    telegramSendMs: 0,
-    totalMs: 0,
-    ...overrides,
-  };
-}
 
 describe("reply-telemetry", () => {
   test("accumulates stage timings, counts, and rounds durations cleanly", () => {
@@ -348,66 +310,5 @@ describe("reply-telemetry", () => {
     expect(prettyLine).toContain("threadKey=-1001");
     expect(prettyLine).toContain("failedStage=llm");
     expect(prettyLine).not.toContain("ABCDEF_secret_token_99");
-  });
-
-  test("tracks bounded rolling summary metrics including percentiles and cache hit rates", () => {
-    const tracker = createReplyMetricsTracker({ windowSize: 2 });
-
-    // Dropped once windowSize (2) is exceeded.
-    tracker.record(makeSnapshot({ totalMs: 9999, outcome: "failed" }));
-    tracker.record(
-      makeSnapshot({
-        outcome: "ok",
-        totalMs: 100,
-        llmTtftMs: 40,
-        llmTotalMs: 80,
-        mediaCacheHits: 1,
-        mediaCacheMisses: 1,
-        voiceCandidates: 2,
-        voiceCacheHits: 1,
-        inputTokens: 100,
-        cachedTokens: 50,
-        outputTokens: 20,
-        reasoningTokens: 5,
-        cost: 0.01,
-      }),
-    );
-    tracker.record(
-      makeSnapshot({
-        outcome: "empty",
-        totalMs: 300,
-        llmTtftMs: 120,
-        llmTotalMs: 240,
-        mediaCacheHits: 2,
-        mediaCacheMisses: 0,
-        inputTokens: 300,
-        cachedTokens: 250,
-        outputTokens: 40,
-        cost: 0.02,
-      }),
-    );
-
-    const summary = tracker.getSummary();
-    expect(summary.windowSize).toBe(2);
-    expect(summary.sampleCount).toBe(2);
-    expect(summary.completedCount).toBe(1);
-    expect(summary.emptyCount).toBe(1);
-    expect(summary.failedCount).toBe(0);
-    expect(summary.stages.total).toEqual({
-      count: 2,
-      avgMs: 200,
-      p50Ms: 100,
-      p95Ms: 300,
-      maxMs: 300,
-    });
-    expect(summary.stages.llmTtft.avgMs).toBe(80);
-    expect(summary.mediaCacheHitRate).toBeCloseTo(0.75, 5);
-    expect(summary.voiceCacheHitRate).toBeCloseTo(0.5, 5);
-    expect(summary.promptCacheHitRate).toBeCloseTo(0.75, 5);
-    expect(summary.totalInputTokens).toBe(400);
-    expect(summary.totalCachedTokens).toBe(300);
-    expect(summary.totalReasoningTokens).toBe(5);
-    expect(summary.totalOutputTokens).toBe(60);
-    expect(summary.totalCost).toBeCloseTo(0.03, 5);
   });
 });

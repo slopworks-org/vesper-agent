@@ -94,19 +94,16 @@ export class BackgroundCompactionCoordinator {
       return false;
     }
 
-    const plan = this.store.planCompaction(threadKey, {
-      thresholdRatio: this.thresholdRatio,
-      ...(nextTargetSeq !== undefined ? { upToSeq: nextTargetSeq } : {}),
-    });
+    const plan = this.store.planCompaction(
+      threadKey,
+      this.buildPlanOptions(nextTargetSeq),
+    );
     if (!plan) {
-      if (existing) {
-        this.states.delete(threadKey);
-      }
+      this.states.delete(threadKey);
       return false;
     }
 
-    const state = existing ?? this.createState();
-    this.states.set(threadKey, state);
+    const state = existing ?? this.getOrCreateState(threadKey);
     state.inFlight = true;
     state.dirty = false;
     state.targetSeq = nextTargetSeq;
@@ -147,12 +144,7 @@ export class BackgroundCompactionCoordinator {
             this.store,
             this.summarizer,
             threadKey,
-            {
-              thresholdRatio: this.thresholdRatio,
-              ...(state.targetSeq !== undefined
-                ? { upToSeq: state.targetSeq }
-                : {}),
-            },
+            this.buildPlanOptions(state.targetSeq),
           );
         } catch (error) {
           this.applyFailureBackoff(state);
@@ -208,24 +200,26 @@ export class BackgroundCompactionCoordinator {
     state.retryAfterMs = this.nowMs() + delay;
   }
 
-  private createState(): ThreadCompactionState {
+  private buildPlanOptions(upToSeq: number | undefined) {
     return {
-      inFlight: false,
-      dirty: false,
-      targetSeq: undefined,
-      conflictRetries: 0,
-      consecutiveFailures: 0,
-      retryAfterMs: 0,
+      thresholdRatio: this.thresholdRatio,
+      ...(upToSeq !== undefined ? { upToSeq } : {}),
     };
   }
 
   private getOrCreateState(threadKey: string): ThreadCompactionState {
-    const existing = this.states.get(threadKey);
-    if (existing) {
-      return existing;
+    let state = this.states.get(threadKey);
+    if (!state) {
+      state = {
+        inFlight: false,
+        dirty: false,
+        targetSeq: undefined,
+        conflictRetries: 0,
+        consecutiveFailures: 0,
+        retryAfterMs: 0,
+      };
+      this.states.set(threadKey, state);
     }
-    const created = this.createState();
-    this.states.set(threadKey, created);
-    return created;
+    return state;
   }
 }

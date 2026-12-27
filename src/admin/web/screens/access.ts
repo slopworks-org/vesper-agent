@@ -1,5 +1,7 @@
 import type { KnownUserSummary } from "../../../thread-store.ts";
 import {
+  createAddRow,
+  createEmptyRow,
   createRadioRow,
   createSection,
   createToggleRow,
@@ -183,74 +185,51 @@ function appendAccessAxis(
       );
     }
   } else {
-    const emptyRow = el("div", "tg-row tg-row--empty");
-    emptyRow.appendChild(el("span", "tg-row-subtitle", config.emptyText));
-    rows.push(emptyRow);
+    rows.push(createEmptyRow(config.emptyText));
   }
 
-  const addWrap = el("div", "tg-row tg-add-row");
-  const input = el(
-    "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-      state.manualError ? " tg-inline-input--error" : ""
-    }`,
-  );
-  input.type = "text";
-  input.inputMode = config.inputMode;
-  input.placeholder = config.placeholder;
-  input.value = state.manualDraft;
-  input.autocapitalize = "off";
-  input.autocomplete = "off";
-  input.spellcheck = false;
-  input.setAttribute("aria-label", config.inputAriaLabel);
-
-  const addBtn = el("button", "tg-primary-btn-sm", "Add");
-  addBtn.type = "button";
-
-  const handleSubmit = (): void => {
-    const raw = input.value.trim();
-    const result = config.parseAndValidate(raw);
-    if ("error" in result) {
-      state.manualError = result.error;
-      haptics.error();
-      ctx.rerender();
-      return;
-    }
-    if (draftIds.includes(result.id)) {
+  const { row: addWrap, input } = createAddRow({
+    value: state.manualDraft,
+    placeholder: config.placeholder,
+    buttonLabel: "Add",
+    ariaLabel: config.inputAriaLabel,
+    inputMode: config.inputMode,
+    error: Boolean(state.manualError),
+    onInput: (value) => {
+      state.manualDraft = value;
+      if (state.manualError) {
+        state.manualError = undefined;
+      }
+    },
+    onSubmit: (value) => {
+      const result = config.parseAndValidate(value.trim());
+      if ("error" in result) {
+        state.manualError = result.error;
+        haptics.error();
+        ctx.rerender();
+        return;
+      }
+      if (draftIds.includes(result.id)) {
+        state.manualDraft = "";
+        state.manualError = undefined;
+        ctx.rerender();
+        ctx.showToast(config.duplicateToast);
+        return;
+      }
+      if (draftIds.length >= MAX_ALLOWLIST_ITEMS) {
+        state.manualError = config.maxLimitError;
+        haptics.error();
+        ctx.rerender();
+        return;
+      }
       state.manualDraft = "";
       state.manualError = undefined;
-      ctx.rerender();
-      ctx.showToast(config.duplicateToast);
-      return;
-    }
-    if (draftIds.length >= MAX_ALLOWLIST_ITEMS) {
-      state.manualError = config.maxLimitError;
-      haptics.error();
-      ctx.rerender();
-      return;
-    }
-    state.manualDraft = "";
-    state.manualError = undefined;
-    haptics.selection();
-    ctx.updateDraft(config.settingsKey, [...draftIds, result.id], {
-      rerender: true,
-    });
-  };
-
-  input.addEventListener("input", () => {
-    state.manualDraft = input.value;
-    if (state.manualError) {
-      state.manualError = undefined;
-    }
+      haptics.selection();
+      ctx.updateDraft(config.settingsKey, [...draftIds, result.id], {
+        rerender: true,
+      });
+    },
   });
-  input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      handleSubmit();
-    }
-  });
-  addBtn.addEventListener("click", handleSubmit);
-  addWrap.append(input, addBtn);
   rows.push(addWrap);
 
   if (pendingFocusAxis === config.axis) {

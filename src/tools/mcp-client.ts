@@ -39,7 +39,7 @@ export interface BuildMcpAgentToolsOptions extends McpClientOptions {
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
-const MAX_JSON_RPC_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_JSON_RPC_BYTES = 2 * 1024 * 1024;
 const MAX_TOOLS_LIST_PAGES = 10;
 const MAX_TOOL_NAME_LEN = 64;
 
@@ -59,16 +59,12 @@ interface OperationBudget {
   signal: AbortSignal;
 }
 
-interface JsonRpcError {
-  code?: number | undefined;
-  message?: string | undefined;
-}
-
 interface JsonRpcResponse {
   jsonrpc?: string | undefined;
   id?: string | number | null | undefined;
   result?: unknown;
-  error?: JsonRpcError | undefined;
+  error?:
+    { code?: number | undefined; message?: string | undefined } | undefined;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -86,23 +82,22 @@ function canonicalizeJsonValue(value: unknown): unknown {
   if (!isPlainRecord(value)) {
     return value;
   }
-  const sortedKeys = Object.keys(value).toSorted(compareCodeUnits);
   const normalized: Record<string, unknown> = {};
-  for (const key of sortedKeys) {
-    const entry = value[key];
-    if (entry !== undefined) {
-      normalized[key] = canonicalizeJsonValue(entry);
+  for (const key of Object.keys(value).toSorted(compareCodeUnits)) {
+    if (value[key] !== undefined) {
+      normalized[key] = canonicalizeJsonValue(value[key]);
     }
   }
   return normalized;
 }
 
 function sanitizeSegment(raw: string, fallback: string): string {
-  const cleaned = raw
-    .replace(/[^a-zA-Z0-9_-]+/g, "_")
-    .replace(/_+/g, "_")
-    .replace(/^_+|_+$/g, "");
-  return cleaned.length > 0 ? cleaned : fallback;
+  return (
+    raw
+      .replace(/[^a-zA-Z0-9_-]+/g, "_")
+      .replace(/_+/g, "_")
+      .replace(/^_+|_+$/g, "") || fallback
+  );
 }
 
 export function sanitizeMcpToolName(
@@ -110,26 +105,21 @@ export function sanitizeMcpToolName(
   toolName: string,
   usedNames: Set<string>,
 ): string {
-  const safeServer = sanitizeSegment(serverId, "server");
-  const safeTool = sanitizeSegment(toolName, "tool");
-  let base = `mcp__${safeServer}__${safeTool}`;
+  let base = `mcp__${sanitizeSegment(serverId, "server")}__${sanitizeSegment(toolName, "tool")}`;
 
   if (base.length > MAX_TOOL_NAME_LEN) {
     const hash = createHash("sha256")
       .update(`${serverId}\0${toolName}`)
       .digest("hex")
       .slice(0, 8);
-    const maxPrefixLen = MAX_TOOL_NAME_LEN - hash.length - 1;
-    base = `${base.slice(0, maxPrefixLen).replace(/_+$/, "")}_${hash}`;
+    base = `${base.slice(0, MAX_TOOL_NAME_LEN - hash.length - 1).replace(/_+$/, "")}_${hash}`;
   }
 
   let candidate = base;
   let counter = 2;
   while (usedNames.has(candidate)) {
-    const suffix = `_${counter}`;
-    const trimmed = base.slice(0, MAX_TOOL_NAME_LEN - suffix.length);
-    candidate = `${trimmed}${suffix}`;
-    counter++;
+    const suffix = `_${counter++}`;
+    candidate = `${base.slice(0, MAX_TOOL_NAME_LEN - suffix.length)}${suffix}`;
   }
 
   usedNames.add(candidate);
@@ -141,14 +131,9 @@ export function isMcpToolAllowed(
   mode: McpToolAccessMode,
   toolList: readonly string[],
 ): boolean {
-  switch (mode) {
-    case "all":
-      return true;
-    case "allowlist":
-      return toolList.includes(toolName);
-    case "blocklist":
-      return !toolList.includes(toolName);
-  }
+  if (mode === "all") return true;
+  const included = toolList.includes(toolName);
+  return mode === "allowlist" ? included : !included;
 }
 
 function buildRequestHeaders(
@@ -160,19 +145,14 @@ function buildRequestHeaders(
     "Content-Type": "application/json",
     "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
   });
-  if (server.authHeaderName && server.authHeaderValue) {
-    const headerName = server.authHeaderName.trim();
-    if (
-      headerName.length > 0 &&
-      RESERVED_AUTH_HEADER_NAMES.has(headerName.toLowerCase())
-    ) {
+  const headerName = server.authHeaderName?.trim();
+  if (headerName && server.authHeaderValue) {
+    if (RESERVED_AUTH_HEADER_NAMES.has(headerName.toLowerCase())) {
       throw new Error(
         `MCP auth header name "${headerName}" is reserved and cannot be used.`,
       );
     }
-    if (headerName.length > 0) {
-      headers.set(headerName, server.authHeaderValue);
-    }
+    headers.set(headerName, server.authHeaderValue);
   }
   if (sessionId) {
     headers.set("Mcp-Session-Id", sessionId);
@@ -181,12 +161,8 @@ function buildRequestHeaders(
 }
 
 function buildSensitiveHeaders(server: McpServerConnectionConfig): string[] {
-  const sensitive = ["mcp-session-id"];
   const authName = server.authHeaderName?.trim();
-  if (authName) {
-    sensitive.push(authName);
-  }
-  return sensitive;
+  return authName ? ["mcp-session-id", authName] : ["mcp-session-id"];
 }
 
 function createOperationBudget(
@@ -196,12 +172,11 @@ function createOperationBudget(
   const effectiveTimeoutMs =
     options.timeoutMs ?? server.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timeoutSignal = AbortSignal.timeout(Math.max(0, effectiveTimeoutMs));
-  const signal = options.signal
-    ? AbortSignal.any([timeoutSignal, options.signal])
-    : timeoutSignal;
   return {
     deadlineAt: Date.now() + effectiveTimeoutMs,
-    signal,
+    signal: options.signal
+      ? AbortSignal.any([timeoutSignal, options.signal])
+      : timeoutSignal,
   };
 }
 
@@ -232,21 +207,14 @@ function findMatchingRpcResponse(
   payload: unknown,
   expectedId: number,
 ): JsonRpcResponse | null {
-  const items = Array.isArray(payload) ? payload : [payload];
   let nullErrorFallback: JsonRpcResponse | null = null;
-
-  for (const item of items) {
-    if (!isJsonRpcResponseObject(item)) {
-      continue;
-    }
-    if (item.id === expectedId) {
-      return item;
-    }
-    if (item.id === null && "error" in item && nullErrorFallback === null) {
-      nullErrorFallback = item;
+  for (const item of Array.isArray(payload) ? payload : [payload]) {
+    if (!isJsonRpcResponseObject(item)) continue;
+    if (item.id === expectedId) return item;
+    if (item.id === null && "error" in item) {
+      nullErrorFallback ??= item;
     }
   }
-
   return nullErrorFallback;
 }
 
@@ -254,23 +222,16 @@ function parseSseJsonRpcResponse(
   body: string,
   expectedId: number,
 ): JsonRpcResponse {
-  const events = body.split(/\r?\n\r?\n/);
   let fallbackResponse: JsonRpcResponse | null = null;
+  for (const event of body.split(/\r?\n\r?\n/)) {
+    const rawData = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n")
+      .trim();
+    if (!rawData || rawData === "[DONE]") continue;
 
-  for (const event of events) {
-    const dataLines: string[] = [];
-    for (const rawLine of event.split(/\r?\n/)) {
-      if (rawLine.startsWith("data:")) {
-        dataLines.push(rawLine.slice(5).trimStart());
-      }
-    }
-    if (dataLines.length === 0) {
-      continue;
-    }
-    const rawData = dataLines.join("\n").trim();
-    if (rawData.length === 0 || rawData === "[DONE]") {
-      continue;
-    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawData);
@@ -279,16 +240,11 @@ function parseSseJsonRpcResponse(
     }
     const matched = findMatchingRpcResponse(parsed, expectedId);
     if (matched) {
-      if (matched.id === expectedId) {
-        return matched;
-      }
+      if (matched.id === expectedId) return matched;
       fallbackResponse ??= matched;
     }
   }
-
-  if (fallbackResponse) {
-    return fallbackResponse;
-  }
+  if (fallbackResponse) return fallbackResponse;
   throw new Error(
     `MCP SSE response did not contain a JSON-RPC message matching id ${expectedId}.`,
   );
@@ -322,6 +278,38 @@ function parseJsonRpcResponse(
   return matched;
 }
 
+async function postMcpPayload(
+  server: McpServerConnectionConfig,
+  options: McpClientOptions,
+  budget: OperationBudget,
+  payload: Record<string, unknown>,
+  sessionId: string | null | undefined,
+  maxBytes: number,
+  allowStatus405 = false,
+) {
+  const response = await safeFetch(server.url, {
+    method: "POST",
+    headers: buildRequestHeaders(server, sessionId),
+    body: JSON.stringify(payload),
+    timeoutMs: getRemainingTimeoutMs(budget),
+    maxBytes,
+    allowCrossOriginRedirects: false,
+    sensitiveHeaders: buildSensitiveHeaders(server),
+    allowPrivateNetwork: options.allowPrivateNetwork,
+    signal: budget.signal,
+    fetchFn: options.fetchFn,
+    lookupFn: options.lookupFn,
+  });
+
+  if (response.status >= 400 && !(allowStatus405 && response.status === 405)) {
+    const excerpt = response.body.trim().slice(0, 200);
+    throw new Error(
+      `MCP HTTP ${response.status} on ${String(payload.method)}${excerpt ? `: ${excerpt}` : ""}`,
+    );
+  }
+  return response;
+}
+
 async function sendRpcRequest(
   server: McpServerConnectionConfig,
   options: McpClientOptions,
@@ -337,33 +325,17 @@ async function sendRpcRequest(
     jsonrpc: "2.0",
     id: request.id,
     method: request.method,
+    ...(request.params !== undefined ? { params: request.params } : {}),
   };
-  if (request.params !== undefined) {
-    payload.params = request.params;
-  }
 
-  const remainingTimeoutMs = getRemainingTimeoutMs(budget);
-  const response = await safeFetch(server.url, {
-    method: "POST",
-    headers: buildRequestHeaders(server, sessionId),
-    body: JSON.stringify(payload),
-    timeoutMs: remainingTimeoutMs,
-    maxBytes: MAX_JSON_RPC_BYTES,
-    allowCrossOriginRedirects: false,
-    sensitiveHeaders: buildSensitiveHeaders(server),
-    allowPrivateNetwork: options.allowPrivateNetwork,
-    signal: budget.signal,
-    fetchFn: options.fetchFn,
-    lookupFn: options.lookupFn,
-  });
-
-  if (response.status >= 400) {
-    const excerpt = response.body.trim().slice(0, 200);
-    throw new Error(
-      `MCP HTTP ${response.status} on ${request.method}${excerpt ? `: ${excerpt}` : ""}`,
-    );
-  }
-
+  const response = await postMcpPayload(
+    server,
+    options,
+    budget,
+    payload,
+    sessionId,
+    MAX_JSON_RPC_BYTES,
+  );
   if (response.truncated) {
     throw new Error(
       `MCP response for ${request.method} exceeded maximum allowed size.`,
@@ -376,48 +348,15 @@ async function sendRpcRequest(
     request.id,
   );
   if (rpc.error) {
-    const code = rpc.error.code ?? -1;
-    const message = rpc.error.message ?? "Unknown MCP RPC error";
-    throw new Error(`MCP error (${code}) on ${request.method}: ${message}`);
-  }
-
-  const nextSessionId =
-    response.headers.get("mcp-session-id") ?? sessionId ?? null;
-  return { result: rpc.result, sessionId: nextSessionId };
-}
-
-async function sendRpcNotification(
-  server: McpServerConnectionConfig,
-  options: McpClientOptions,
-  budget: OperationBudget,
-  method: string,
-  sessionId: string | null,
-): Promise<void> {
-  const remainingTimeoutMs = getRemainingTimeoutMs(budget);
-  const response = await safeFetch(server.url, {
-    method: "POST",
-    headers: buildRequestHeaders(server, sessionId),
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      method,
-    }),
-    timeoutMs: remainingTimeoutMs,
-    maxBytes: 65_536,
-    allowCrossOriginRedirects: false,
-    sensitiveHeaders: buildSensitiveHeaders(server),
-    allowPrivateNetwork: options.allowPrivateNetwork,
-    signal: budget.signal,
-    fetchFn: options.fetchFn,
-    lookupFn: options.lookupFn,
-  });
-
-  // 200, 202, 204, and 405 are all acceptable/non-fatal for notifications/initialized
-  if (response.status >= 400 && response.status !== 405) {
-    const excerpt = response.body.trim().slice(0, 200);
     throw new Error(
-      `MCP HTTP ${response.status} on ${method}${excerpt ? `: ${excerpt}` : ""}`,
+      `MCP error (${rpc.error.code ?? -1}) on ${request.method}: ${rpc.error.message ?? "Unknown MCP RPC error"}`,
     );
   }
+
+  return {
+    result: rpc.result,
+    sessionId: response.headers.get("mcp-session-id") ?? sessionId ?? null,
+  };
 }
 
 async function initializeMcpSession(
@@ -435,21 +374,21 @@ async function initializeMcpSession(
       params: {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: {
-          name: "vesper-agent",
-          version: "0.1.0",
-        },
+        clientInfo: { name: "vesper-agent", version: "0.1.0" },
       },
     },
     null,
   );
 
-  await sendRpcNotification(
+  // 200, 202, 204, and 405 are all acceptable/non-fatal for notifications/initialized
+  await postMcpPayload(
     server,
     options,
     budget,
-    "notifications/initialized",
+    { jsonrpc: "2.0", method: "notifications/initialized" },
     initRes.sessionId,
+    65_536,
+    true,
   );
 
   return { sessionId: initRes.sessionId, nextId: 2 };
@@ -469,8 +408,6 @@ export async function discoverMcpTools(
   let requestId = session.nextId;
 
   for (let page = 0; page < MAX_TOOLS_LIST_PAGES; page++) {
-    const params: Record<string, unknown> =
-      cursor !== undefined ? { cursor } : {};
     const { result } = await sendRpcRequest(
       server,
       options,
@@ -478,7 +415,7 @@ export async function discoverMcpTools(
       {
         id: requestId++,
         method: "tools/list",
-        params,
+        params: cursor !== undefined ? { cursor } : {},
       },
       session.sessionId,
     );
@@ -488,32 +425,26 @@ export async function discoverMcpTools(
     }
 
     for (const rawTool of result.tools) {
-      if (!isPlainRecord(rawTool) || typeof rawTool.name !== "string") {
-        continue;
-      }
+      if (!isPlainRecord(rawTool) || typeof rawTool.name !== "string") continue;
       const name = rawTool.name.trim();
-      if (name.length === 0 || seenNames.has(name)) {
-        continue;
-      }
+      if (!name || seenNames.has(name)) continue;
       seenNames.add(name);
-
-      const entry: McpDiscoveredTool = { name };
-      if (typeof rawTool.description === "string") {
-        entry.description = rawTool.description;
-      }
-      if (isPlainRecord(rawTool.inputSchema)) {
-        entry.inputSchema = rawTool.inputSchema;
-      }
-      discovered.push(entry);
+      discovered.push({
+        name,
+        ...(typeof rawTool.description === "string"
+          ? { description: rawTool.description }
+          : {}),
+        ...(isPlainRecord(rawTool.inputSchema)
+          ? { inputSchema: rawTool.inputSchema }
+          : {}),
+      });
     }
 
     const nextCursor =
       typeof result.nextCursor === "string" && result.nextCursor.length > 0
         ? result.nextCursor
         : undefined;
-    if (!nextCursor || seenCursors.has(nextCursor)) {
-      break;
-    }
+    if (!nextCursor || seenCursors.has(nextCursor)) break;
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
@@ -527,40 +458,33 @@ function formatMcpCallResult(result: unknown): string {
     return typeof result === "string" ? result : JSON.stringify(result);
   }
 
-  const isError = result.isError === true;
-  const parts: string[] = [];
-
+  let parts: string[];
   if (Array.isArray(result.content)) {
-    for (const block of result.content) {
-      if (!isPlainRecord(block)) {
-        parts.push(String(block));
-        continue;
-      }
+    parts = result.content.map((block) => {
+      if (!isPlainRecord(block)) return String(block);
       if (block.type === "text" && typeof block.text === "string") {
-        parts.push(block.text);
-      } else if (block.type === "resource" && isPlainRecord(block.resource)) {
-        if (typeof block.resource.text === "string") {
-          parts.push(block.resource.text);
-        } else {
-          parts.push(JSON.stringify(block.resource));
-        }
-      } else {
-        parts.push(JSON.stringify(block));
+        return block.text;
       }
-    }
+      if (block.type === "resource" && isPlainRecord(block.resource)) {
+        return typeof block.resource.text === "string"
+          ? block.resource.text
+          : JSON.stringify(block.resource);
+      }
+      return JSON.stringify(block);
+    });
   } else if (result.structuredContent !== undefined) {
-    parts.push(JSON.stringify(result.structuredContent, null, 2));
+    parts = [JSON.stringify(result.structuredContent, null, 2)];
   } else {
-    parts.push(JSON.stringify(result));
+    parts = [JSON.stringify(result)];
   }
 
   const body = parts.join("\n").trim();
-  if (isError) {
-    return body.length > 0
+  if (result.isError === true) {
+    return body
       ? `MCP tool error: ${body}`
       : "MCP tool returned an error with no details.";
   }
-  return body.length > 0 ? body : "(empty MCP tool output)";
+  return body || "(empty MCP tool output)";
 }
 
 export async function callMcpTool(
@@ -580,10 +504,7 @@ export async function callMcpTool(
     {
       id: session.nextId,
       method: "tools/call",
-      params: {
-        name: toolName,
-        arguments: args,
-      },
+      params: { name: toolName, arguments: args },
     },
     session.sessionId,
   );
@@ -596,15 +517,8 @@ function normalizeWireInputSchema(
 ): Record<string, unknown> {
   const base: Record<string, unknown> =
     schema && isPlainRecord(schema) && schema.type === "object"
-      ? {
-          properties: {},
-          ...schema,
-          type: "object",
-        }
-      : {
-          type: "object",
-          properties: {},
-        };
+      ? { properties: {}, ...schema, type: "object" }
+      : { type: "object", properties: {} };
   return canonicalizeJsonValue(base) as Record<string, unknown>;
 }
 
@@ -617,49 +531,40 @@ export function buildMcpAgentTools(
   const mode = server.toolAccessMode ?? "all";
   const toolList = server.toolList ?? [];
   const maxOutputChars = options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS;
-  const result: Tool[] = [];
-  const sortedTools = tools.toSorted((a, b) =>
-    compareCodeUnits(a.name, b.name),
-  );
 
-  for (const def of sortedTools) {
-    if (!isMcpToolAllowed(def.name, mode, toolList)) {
-      continue;
-    }
-
-    const agentToolName = sanitizeMcpToolName(server.id, def.name, usedNames);
-    const wireInputSchema = normalizeWireInputSchema(def.inputSchema);
-
-    const baseTool = tool({
-      name: agentToolName,
-      description:
-        def.description ??
-        `MCP tool "${def.name}" provided by "${server.name}".`,
-      inputSchema: z.object({}).catchall(z.unknown()),
-      execute: async (params, ctx) => {
-        options.onSideEffect?.();
-        try {
-          return await callMcpTool(server, def.name, params, {
-            timeoutMs: options.timeoutMs ?? server.timeoutMs,
-            maxOutputChars,
-            allowPrivateNetwork: options.allowPrivateNetwork,
-            signal: ctx?.signal ?? options.signal,
-            fetchFn: options.fetchFn,
-            lookupFn: options.lookupFn,
-          });
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
-          return truncateToolOutput(
-            `Error calling MCP tool "${def.name}" on "${server.name}": ${message}`,
-            maxOutputChars,
-          );
-        }
-      },
+  return tools
+    .toSorted((a, b) => compareCodeUnits(a.name, b.name))
+    .filter((def) => isMcpToolAllowed(def.name, mode, toolList))
+    .map((def) => {
+      const baseTool = tool({
+        name: sanitizeMcpToolName(server.id, def.name, usedNames),
+        description:
+          def.description ??
+          `MCP tool "${def.name}" provided by "${server.name}".`,
+        inputSchema: z.object({}).catchall(z.unknown()),
+        execute: async (params, ctx) => {
+          options.onSideEffect?.();
+          try {
+            return await callMcpTool(server, def.name, params, {
+              timeoutMs: options.timeoutMs ?? server.timeoutMs,
+              maxOutputChars,
+              allowPrivateNetwork: options.allowPrivateNetwork,
+              signal: ctx?.signal ?? options.signal,
+              fetchFn: options.fetchFn,
+              lookupFn: options.lookupFn,
+            });
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            return truncateToolOutput(
+              `Error calling MCP tool "${def.name}" on "${server.name}": ${message}`,
+              maxOutputChars,
+            );
+          }
+        },
+      });
+      return markMcp(baseTool, {
+        wireInputSchema: normalizeWireInputSchema(def.inputSchema),
+      });
     });
-
-    result.push(markMcp(baseTool, { wireInputSchema }));
-  }
-
-  return result;
 }

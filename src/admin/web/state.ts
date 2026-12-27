@@ -4,12 +4,18 @@ import type {
   KarmaSummary,
   KarmaUserState,
 } from "../../karma-store.ts";
-import type {
-  ProactiveHealthStatus,
-  ProactiveMode,
-} from "../../proactive-trigger.ts";
+import type { ProactiveHealthStatus } from "../../proactive-trigger.ts";
 import type { KnownUserSummary } from "../../thread-store.ts";
-import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
+import {
+  cloneRuntimeSettings,
+  DEFAULT_RUNTIME_SETTINGS,
+  isValidDomainHostname,
+  type RuntimeSettingKey,
+  type RuntimeSettings,
+  SETTING_KEYS,
+  validateRuntimeSettingsPatch,
+  valuesEqual,
+} from "../settings-schema.ts";
 import type {
   AdminMcpServer,
   AdminModelEndpointInfo,
@@ -17,11 +23,14 @@ import type {
   AdminProactiveSummary,
   AdminProactiveTriggerRecord,
   AdminReminder,
+  AdminStateResponse,
   AdminStatus,
   AdminThreadDetail,
   AdminThreadSummary,
   AdminToolsSummary,
 } from "../types.ts";
+
+export { cloneRuntimeSettings, isValidDomainHostname };
 
 export type ProviderTarget = "primary" | "compaction";
 
@@ -101,92 +110,97 @@ export interface AppData {
   proactiveBusy: boolean;
 }
 
-const RUNTIME_KEYS: readonly RuntimeSettingKey[] = [
-  "model",
-  "modelProvider",
-  "modelProviderAllowFallbacks",
-  "modelReasoningEffort",
-  "modelServiceTier",
-  "compactionModel",
-  "compactionProvider",
-  "compactionProviderAllowFallbacks",
-  "compactionReasoningEffort",
-  "compactionServiceTier",
-  "customInstructions",
-  "repliesEnabled",
-  "allowedChatIds",
-  "allowedUserIds",
-  "maxContextChars",
-  "retainContextPercent",
-  "maxSummaryPercent",
-  "maxRecentSummaries",
-  "maxActiveImages",
-  "imageContextCharWeight",
-  "imagesEnabled",
-  "imageDetail",
-  "maxImagesPerRequest",
-  "maxImageBytes",
-  "maxTotalImageBytesPerRequest",
-  "maxPhotoDimension",
-  "mediaGroupDebounceMs",
-  "mediaGroupMaxWaitMs",
-  "audioEnabled",
-  "transcriptionModel",
-  "passiveAudioLookbackCount",
-  "karmaEnabled",
-  "karmaModel",
-  "karmaWarningThreshold",
-  "karmaCooldownThreshold",
-  "karmaCooldownMinutes",
-  "karmaRecoveryPerDay",
-  "karmaRecoveryPauseHours",
-  "karmaPenaltyMild",
-  "karmaPenaltyModerate",
-  "karmaPenaltySevere",
-  "karmaFirstBlockDays",
-  "karmaSecondBlockDays",
-  "karmaProbationScore",
-  "karmaConfidenceThreshold",
-  "toolsEnabled",
-  "toolsMaxSteps",
-  "toolsTimeoutMs",
-  "toolsMaxOutputChars",
-  "toolWebSearchEnabled",
-  "toolWebSearchMaxResults",
-  "toolUrlFetchEnabled",
-  "toolUrlFetchAllowedDomains",
-  "toolUrlFetchBlockedDomains",
-  "toolRemindersEnabled",
-  "toolRemindersMaxPerChat",
-  "proactiveMode",
-  "proactiveReactEnabled",
-  "proactiveReactThreshold",
-  "proactiveWorldEnabled",
-  "proactiveWorldThreshold",
-  "proactiveMemoryEnabled",
-  "proactiveMemoryThreshold",
-  "proactiveSocialEnabled",
-  "proactiveSocialThreshold",
-  "proactiveLogSilent",
-];
+const DEFAULT_ADMIN_STATUS: AdminStatus = {
+  appVersion: "1.0.0",
+  bunVersion: "1.0.0",
+  startedAt: 0,
+  uptimeSeconds: 120,
+  ownerId: 1,
+  webAppUrl: "https://example.com/admin",
+  databasePath: ":memory:",
+  dbSizeBytes: 0,
+  bot: {
+    id: 1,
+    username: "vesper_bot",
+    firstName: "Vesper",
+    canJoinGroups: true,
+    canReadAllGroupMessages: true,
+  },
+  stats: {
+    threadCount: 0,
+    eventCount: 0,
+    attachmentCount: 0,
+    activeCompactionCount: 0,
+  },
+};
 
-export function cloneRuntimeSettings(
-  settings: RuntimeSettings,
-): RuntimeSettings {
+const DEFAULT_KARMA_SUMMARY: KarmaSummary = {
+  trackedCount: 0,
+  warningCount: 0,
+  cooldownCount: 0,
+  blockedCount: 0,
+};
+
+export function createInitialAppData(
+  res?: Partial<AdminStateResponse>,
+  overrides?: Partial<AppData>,
+): AppData {
+  const saved = cloneRuntimeSettings(res?.settings ?? DEFAULT_RUNTIME_SETTINGS);
+  const defaults = cloneRuntimeSettings(
+    res?.defaults ?? DEFAULT_RUNTIME_SETTINGS,
+  );
   return {
-    ...settings,
-    allowedChatIds: [...settings.allowedChatIds],
-    allowedUserIds: [...settings.allowedUserIds],
-    toolUrlFetchAllowedDomains: [...settings.toolUrlFetchAllowedDomains],
-    toolUrlFetchBlockedDomains: [...settings.toolUrlFetchBlockedDomains],
+    status: res?.status ?? {
+      ...DEFAULT_ADMIN_STATUS,
+      bot: { ...DEFAULT_ADMIN_STATUS.bot },
+      stats: { ...DEFAULT_ADMIN_STATUS.stats },
+    },
+    saved,
+    draft: cloneRuntimeSettings(saved),
+    defaults,
+    overriddenKeys: res?.overriddenKeys ? [...res.overriddenKeys] : [],
+    coreInstructions: res?.coreInstructions ?? "",
+    threads: res?.threads ?? [],
+    knownUsers: res?.knownUsers ?? [],
+    threadDetails: new Map(),
+    modelCatalog: [],
+    modelCatalogStatus: "idle",
+    transcriptionModels: [],
+    transcriptionModelsStatus: "idle",
+    modelEndpointsByModel: new Map(),
+    karmaSummary: res?.karmaSummary ?? { ...DEFAULT_KARMA_SUMMARY },
+    karmaUsers: [],
+    karmaUsersLoaded: false,
+    karmaUsersLoading: false,
+    karmaUsersError: null,
+    decisionModels: [],
+    decisionModelsAvailable: false,
+    decisionModelsLoading: false,
+    karmaUserDetails: {},
+    karmaUserDetailLoading: null,
+    karmaUserDetailError: null,
+    karmaUserBusy: false,
+    toolsSummary: res?.toolsSummary ?? createDefaultToolsSummary(saved),
+    mcpServers: null,
+    mcpServersLoaded: false,
+    mcpServersLoading: false,
+    mcpServersError: null,
+    reminders: null,
+    remindersLoading: false,
+    remindersError: null,
+    mcpBusy: false,
+    mcpTestingId: null,
+    reminderBusyId: null,
+    proactiveSummary: res?.proactiveSummary ?? createDefaultProactiveSummary(),
+    proactiveHealth: null,
+    proactiveTriggers: [],
+    proactiveFilter: "all",
+    proactiveLoaded: false,
+    proactiveLoading: false,
+    proactiveError: null,
+    proactiveBusy: false,
+    ...overrides,
   };
-}
-
-function valuesEqual(a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((v, idx) => v === b[idx]);
-  }
-  return a === b;
 }
 
 /**
@@ -197,7 +211,7 @@ export function computeSettingsDiff(
   draft: RuntimeSettings,
 ): Partial<RuntimeSettings> {
   const diff: Record<string, unknown> = {};
-  for (const key of RUNTIME_KEYS) {
+  for (const key of SETTING_KEYS) {
     const savedVal = saved[key];
     const draftVal = draft[key];
     if (!valuesEqual(savedVal, draftVal)) {
@@ -212,99 +226,6 @@ export function isSettingsDirty(
   draft: RuntimeSettings,
 ): boolean {
   return Object.keys(computeSettingsDiff(saved, draft)).length > 0;
-}
-
-function validateIdArray(
-  ids: unknown,
-  options: {
-    nonArrayMessage: string;
-    maxItemsMessage: string;
-    invalidItemMessage: string;
-    isValidId: (value: number) => boolean;
-  },
-): string | undefined {
-  if (!Array.isArray(ids)) {
-    return options.nonArrayMessage;
-  }
-  if (ids.length > 500) {
-    return options.maxItemsMessage;
-  }
-  for (const item of ids) {
-    if (
-      typeof item !== "number" ||
-      !Number.isSafeInteger(item) ||
-      !options.isValidId(item)
-    ) {
-      return options.invalidItemMessage;
-    }
-  }
-  return undefined;
-}
-
-const VALID_REASONING_EFFORTS = new Set<AgentReasoningEffort>([
-  "none",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-]);
-
-const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
-  "auto",
-  "default",
-  "flex",
-  "priority",
-  "ultrafast",
-]);
-
-const VALID_PROACTIVE_MODES = new Set<ProactiveMode>(["off", "shadow"]);
-
-const MAX_DOMAIN_LIST_ITEMS = 100;
-const MAX_DOMAIN_LENGTH = 253;
-const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-
-export function isValidDomainHostname(hostname: string): boolean {
-  if (hostname.length === 0 || hostname.length > MAX_DOMAIN_LENGTH) {
-    return false;
-  }
-  const labels = hostname.split(".");
-  if (labels.length < 2) {
-    return false;
-  }
-  for (const label of labels) {
-    if (!DOMAIN_LABEL_PATTERN.test(label)) {
-      return false;
-    }
-  }
-  const tld = labels[labels.length - 1];
-  if (!tld || !/[a-z]/.test(tld)) {
-    return false;
-  }
-  return true;
-}
-
-function validateDomainList(
-  rawValue: unknown,
-  label: string,
-): string | undefined {
-  if (!Array.isArray(rawValue)) {
-    return `${label} must be a list of domain hostnames.`;
-  }
-  if (rawValue.length > MAX_DOMAIN_LIST_ITEMS) {
-    return `At most ${MAX_DOMAIN_LIST_ITEMS} domains are supported.`;
-  }
-  for (const item of rawValue) {
-    if (typeof item !== "string") {
-      return `${label} entries must be domain hostnames like example.com.`;
-    }
-    const normalized = item.trim().toLowerCase();
-    if (!isValidDomainHostname(normalized)) {
-      return `Invalid domain "${item}": expected a hostname like example.com or sub.example.com.`;
-    }
-  }
-  return undefined;
 }
 
 export function createDefaultProactiveSummary(): AdminProactiveSummary {
@@ -323,7 +244,7 @@ export function createDefaultProactiveSummary(): AdminProactiveSummary {
   };
 }
 
-export function createDefaultToolsSummary(
+function createDefaultToolsSummary(
   settings: Pick<
     RuntimeSettings,
     | "toolsEnabled"
@@ -379,9 +300,6 @@ export function computeToolsSummary(
     }
   }
 
-  const pendingReminderCount =
-    reminders !== null ? reminders.length : base.pendingReminderCount;
-
   return {
     enabled: draft.toolsEnabled,
     activeBuiltinCount,
@@ -389,7 +307,8 @@ export function computeToolsSummary(
     activeMcpServerCount,
     activeMcpToolCount,
     mcpErrorCount,
-    pendingReminderCount,
+    pendingReminderCount:
+      reminders !== null ? reminders.length : base.pendingReminderCount,
   };
 }
 
@@ -419,7 +338,7 @@ export function getValidTranscriptionModelIds(
 }
 
 /**
- * Client-side validation mirroring server rules in `src/admin/settings-store.ts`.
+ * Client-side validation mirroring server rules in `src/admin/settings-schema.ts`.
  */
 export function validateDraftSettings(
   draft: RuntimeSettings,
@@ -430,525 +349,37 @@ export function validateDraftSettings(
     saved?: RuntimeSettings | null | undefined;
   },
 ): Record<string, string> {
-  const errors: Record<string, string> = {};
-
-  const allowedChatIdsError = validateIdArray(draft.allowedChatIds, {
-    nonArrayMessage: "Allowed chats must be a list of chat IDs.",
-    maxItemsMessage: "At most 500 allowed chat IDs are supported.",
-    invalidItemMessage:
-      "Telegram group chat IDs must be negative integers (e.g. -1001234567890).",
-    isValidId: (id) => id < 0,
+  const { fieldErrors: errors } = validateRuntimeSettingsPatch(draft, draft, {
+    clientMessages: true,
+    allowEmptyAsNull: false,
   });
-  if (allowedChatIdsError) {
-    errors.allowedChatIds = allowedChatIdsError;
-  }
 
-  const allowedUserIdsError = validateIdArray(draft.allowedUserIds, {
-    nonArrayMessage: "Allowed users must be a list of user IDs.",
-    maxItemsMessage: "At most 500 allowed user IDs are supported.",
-    invalidItemMessage:
-      "Telegram user IDs must be positive integers (e.g. 123456789).",
-    isValidId: (id) => id > 0,
-  });
-  if (allowedUserIdsError) {
-    errors.allowedUserIds = allowedUserIdsError;
-  }
-
-  const validModelIds = options?.validModelIds ?? null;
   const saved = options?.saved ?? null;
-
-  const model = draft.model.trim();
-  const modelChangedFromSaved = !saved || model !== saved.model.trim();
-  if (model.length === 0 || model.length > 200 || /\s/.test(model)) {
-    errors.model = "Enter a valid OpenRouter model ID without spaces.";
-  } else if (
-    validModelIds !== null &&
-    modelChangedFromSaved &&
-    !validModelIds.has(model)
-  ) {
-    errors.model = "Unknown OpenRouter model ID.";
-  }
-
-  if (draft.modelProvider !== null) {
-    const provider = draft.modelProvider.trim();
-    if (provider.length === 0 || provider.length > 120 || /\s/.test(provider)) {
-      errors.modelProvider = "Enter a valid provider slug without spaces.";
-    }
-  }
-
-  if (
-    draft.modelReasoningEffort !== null &&
-    !VALID_REASONING_EFFORTS.has(draft.modelReasoningEffort)
-  ) {
-    errors.modelReasoningEffort = "Select a valid reasoning effort level.";
-  }
-
-  if (!VALID_SERVICE_TIERS.has(draft.modelServiceTier)) {
-    errors.modelServiceTier = "Select a valid service tier.";
-  }
-
-  if (draft.compactionModel !== null) {
-    const cm = draft.compactionModel.trim();
-    const compactionChangedFromSaved =
-      !saved || cm !== (saved.compactionModel?.trim() ?? "");
-    if (cm.length === 0 || cm.length > 200 || /\s/.test(cm)) {
-      errors.compactionModel =
-        "Enter a valid compaction model ID without spaces.";
-    } else if (
-      validModelIds !== null &&
-      compactionChangedFromSaved &&
-      !validModelIds.has(cm)
-    ) {
-      errors.compactionModel = "Unknown OpenRouter model ID.";
-    }
-  }
-
-  if (draft.compactionProvider !== null) {
-    const provider = draft.compactionProvider.trim();
-    if (provider.length === 0 || provider.length > 120 || /\s/.test(provider)) {
-      errors.compactionProvider = "Enter a valid provider slug without spaces.";
-    }
-  }
-
-  if (
-    draft.compactionReasoningEffort !== null &&
-    !VALID_REASONING_EFFORTS.has(draft.compactionReasoningEffort)
-  ) {
-    errors.compactionReasoningEffort = "Select a valid reasoning effort level.";
-  }
-
-  if (!VALID_SERVICE_TIERS.has(draft.compactionServiceTier)) {
-    errors.compactionServiceTier = "Select a valid service tier.";
-  }
-
-  if (draft.customInstructions.trim().length > 4_000) {
-    errors.customInstructions =
-      "Custom instructions must be at most 4,000 characters.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxContextChars) ||
-    draft.maxContextChars < 4_000 ||
-    draft.maxContextChars > 1_000_000
-  ) {
-    errors.maxContextChars = "Must be between 4,000 and 1,000,000 chars.";
-  }
-
-  if (
-    !Number.isInteger(draft.retainContextPercent) ||
-    draft.retainContextPercent < 15 ||
-    draft.retainContextPercent > 80
-  ) {
-    errors.retainContextPercent = "Must be between 15% and 80%.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxSummaryPercent) ||
-    draft.maxSummaryPercent < 0 ||
-    draft.maxSummaryPercent > 50
-  ) {
-    errors.maxSummaryPercent = "Must be between 0% and 50%.";
-  } else if (
-    !errors.retainContextPercent &&
-    draft.retainContextPercent + draft.maxSummaryPercent > 90
-  ) {
-    errors.maxSummaryPercent = "Retention % + Summary % cannot exceed 90%.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxRecentSummaries) ||
-    draft.maxRecentSummaries < 1 ||
-    draft.maxRecentSummaries > 12
-  ) {
-    errors.maxRecentSummaries = "Must be between 1 and 12.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxActiveImages) ||
-    draft.maxActiveImages < 1 ||
-    draft.maxActiveImages > 30
-  ) {
-    errors.maxActiveImages = "Must be between 1 and 30.";
-  }
-
-  if (
-    !Number.isInteger(draft.imageContextCharWeight) ||
-    draft.imageContextCharWeight < 0 ||
-    draft.imageContextCharWeight > 20_000
-  ) {
-    errors.imageContextCharWeight = "Must be between 0 and 20,000.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxImagesPerRequest) ||
-    draft.maxImagesPerRequest < 1 ||
-    draft.maxImagesPerRequest > 20
-  ) {
-    errors.maxImagesPerRequest = "Must be between 1 and 20.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxImageBytes) ||
-    draft.maxImageBytes < 262_144 ||
-    draft.maxImageBytes > 20_971_520
-  ) {
-    errors.maxImageBytes = "Must be between 0.25 MB and 20 MB.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxTotalImageBytesPerRequest) ||
-    draft.maxTotalImageBytesPerRequest < 262_144 ||
-    draft.maxTotalImageBytesPerRequest > 52_428_800
-  ) {
-    errors.maxTotalImageBytesPerRequest = "Must be between 0.25 MB and 50 MB.";
-  } else if (
-    !errors.maxImageBytes &&
-    draft.maxTotalImageBytesPerRequest < draft.maxImageBytes
-  ) {
-    errors.maxTotalImageBytesPerRequest =
-      "Total payload limit must be at least the single image limit.";
-  }
-
-  if (
-    !Number.isInteger(draft.maxPhotoDimension) ||
-    draft.maxPhotoDimension < 320 ||
-    draft.maxPhotoDimension > 4_096
-  ) {
-    errors.maxPhotoDimension = "Must be between 320 px and 4,096 px.";
-  }
-
-  if (
-    !Number.isInteger(draft.mediaGroupDebounceMs) ||
-    draft.mediaGroupDebounceMs < 100 ||
-    draft.mediaGroupDebounceMs > 5_000
-  ) {
-    errors.mediaGroupDebounceMs = "Must be between 100 ms and 5,000 ms.";
-  }
-
-  if (
-    !Number.isInteger(draft.mediaGroupMaxWaitMs) ||
-    draft.mediaGroupMaxWaitMs < 500 ||
-    draft.mediaGroupMaxWaitMs > 15_000
-  ) {
-    errors.mediaGroupMaxWaitMs = "Must be between 500 ms and 15,000 ms.";
-  } else if (
-    !errors.mediaGroupDebounceMs &&
-    draft.mediaGroupMaxWaitMs < draft.mediaGroupDebounceMs
-  ) {
-    errors.mediaGroupMaxWaitMs =
-      "Max wait time must be at least the debounce delay.";
-  }
-
-  if (typeof draft.audioEnabled !== "boolean") {
-    errors.audioEnabled = "Must be true or false.";
-  }
-
-  const validTranscriptionModelIds =
-    options?.validTranscriptionModelIds ?? null;
-  const transcriptionModel = draft.transcriptionModel.trim();
-  const transcriptionModelChangedFromSaved =
-    !saved || transcriptionModel !== saved.transcriptionModel.trim();
-  if (
-    transcriptionModel.length === 0 ||
-    transcriptionModel.length > 200 ||
-    /\s/.test(transcriptionModel)
-  ) {
-    errors.transcriptionModel =
-      "Enter a valid OpenRouter model ID without spaces.";
-  } else if (
-    validTranscriptionModelIds !== null &&
-    transcriptionModelChangedFromSaved &&
-    !validTranscriptionModelIds.has(transcriptionModel)
-  ) {
-    errors.transcriptionModel = "Unknown OpenRouter model ID.";
-  }
-
-  if (
-    !Number.isInteger(draft.passiveAudioLookbackCount) ||
-    draft.passiveAudioLookbackCount < 0 ||
-    draft.passiveAudioLookbackCount > 5
-  ) {
-    errors.passiveAudioLookbackCount = "Must be between 0 and 5.";
-  }
-
-  if (typeof draft.karmaEnabled !== "boolean") {
-    errors.karmaEnabled = "Must be true or false.";
-  }
-
-  const validDecisionModelIds = options?.validDecisionModelIds ?? null;
-  const karmaModel = draft.karmaModel.trim();
-  const karmaModelChangedFromSaved =
-    !saved || karmaModel !== saved.karmaModel.trim();
-  if (
-    karmaModel.length === 0 ||
-    karmaModel.length > 200 ||
-    /\s/.test(karmaModel)
-  ) {
-    errors.karmaModel = "Enter a valid OpenRouter model ID without spaces.";
-  } else if (
-    validDecisionModelIds !== null &&
-    karmaModelChangedFromSaved &&
-    !validDecisionModelIds.has(karmaModel)
-  ) {
-    errors.karmaModel = "Unknown OpenRouter model ID.";
-  }
-
-  const karmaIntegerSpecs: ReadonlyArray<{
-    key:
-      | "karmaWarningThreshold"
-      | "karmaCooldownThreshold"
-      | "karmaCooldownMinutes"
-      | "karmaRecoveryPerDay"
-      | "karmaRecoveryPauseHours"
-      | "karmaPenaltyMild"
-      | "karmaPenaltyModerate"
-      | "karmaPenaltySevere"
-      | "karmaFirstBlockDays"
-      | "karmaSecondBlockDays"
-      | "karmaProbationScore"
-      | "karmaConfidenceThreshold";
-    min: number;
-    max: number;
-    label: string;
+  const catalogChecks: ReadonlyArray<{
+    key: "model" | "compactionModel" | "transcriptionModel" | "karmaModel";
+    validIds: ReadonlySet<string> | null | undefined;
   }> = [
+    { key: "model", validIds: options?.validModelIds },
+    { key: "compactionModel", validIds: options?.validModelIds },
     {
-      key: "karmaWarningThreshold",
-      min: 10,
-      max: 80,
-      label: "Karma warning threshold",
+      key: "transcriptionModel",
+      validIds: options?.validTranscriptionModelIds,
     },
-    {
-      key: "karmaCooldownThreshold",
-      min: 1,
-      max: 70,
-      label: "Karma cooldown threshold",
-    },
-    {
-      key: "karmaCooldownMinutes",
-      min: 1,
-      max: 1_440,
-      label: "Karma cooldown minutes",
-    },
-    {
-      key: "karmaRecoveryPerDay",
-      min: 0,
-      max: 50,
-      label: "Karma recovery per day",
-    },
-    {
-      key: "karmaRecoveryPauseHours",
-      min: 0,
-      max: 168,
-      label: "Karma recovery pause hours",
-    },
-    {
-      key: "karmaPenaltyMild",
-      min: 1,
-      max: 50,
-      label: "Mild karma penalty",
-    },
-    {
-      key: "karmaPenaltyModerate",
-      min: 1,
-      max: 80,
-      label: "Moderate karma penalty",
-    },
-    {
-      key: "karmaPenaltySevere",
-      min: 1,
-      max: 100,
-      label: "Severe karma penalty",
-    },
-    {
-      key: "karmaFirstBlockDays",
-      min: 1,
-      max: 365,
-      label: "First block duration",
-    },
-    {
-      key: "karmaSecondBlockDays",
-      min: 1,
-      max: 365,
-      label: "Second block duration",
-    },
-    {
-      key: "karmaProbationScore",
-      min: 10,
-      max: 100,
-      label: "Karma probation score",
-    },
-    {
-      key: "karmaConfidenceThreshold",
-      min: 50,
-      max: 99,
-      label: "Karma confidence threshold",
-    },
+    { key: "karmaModel", validIds: options?.validDecisionModelIds },
   ];
 
-  for (const spec of karmaIntegerSpecs) {
-    const val = draft[spec.key];
-    if (!Number.isInteger(val)) {
-      errors[spec.key] = `${spec.label} must be a whole number.`;
-    } else if (val < spec.min || val > spec.max) {
-      errors[spec.key] =
-        `${spec.label} must be between ${spec.min.toLocaleString("en-US")} and ${spec.max.toLocaleString("en-US")}.`;
+  for (const { key, validIds } of catalogChecks) {
+    if (errors[key] || !validIds) {
+      continue;
     }
-  }
-
-  if (
-    !errors.karmaCooldownThreshold &&
-    !errors.karmaWarningThreshold &&
-    draft.karmaCooldownThreshold >= draft.karmaWarningThreshold
-  ) {
-    errors.karmaCooldownThreshold =
-      "Cooldown threshold must be lower than warning threshold.";
-  }
-
-  if (
-    !errors.karmaPenaltyModerate &&
-    !errors.karmaPenaltyMild &&
-    draft.karmaPenaltyModerate < draft.karmaPenaltyMild
-  ) {
-    errors.karmaPenaltyModerate =
-      "Moderate penalty must be greater than or equal to mild penalty.";
-  }
-
-  if (
-    !errors.karmaPenaltySevere &&
-    !errors.karmaPenaltyModerate &&
-    draft.karmaPenaltySevere < draft.karmaPenaltyModerate
-  ) {
-    errors.karmaPenaltySevere =
-      "Severe penalty must be greater than or equal to moderate penalty.";
-  }
-
-  if (
-    !errors.karmaSecondBlockDays &&
-    !errors.karmaFirstBlockDays &&
-    draft.karmaSecondBlockDays < draft.karmaFirstBlockDays
-  ) {
-    errors.karmaSecondBlockDays =
-      "Second block duration must be greater than or equal to first block duration.";
-  }
-
-  const toolBooleanKeys = [
-    "toolsEnabled",
-    "toolWebSearchEnabled",
-    "toolUrlFetchEnabled",
-    "toolRemindersEnabled",
-  ] as const;
-  for (const key of toolBooleanKeys) {
-    if (typeof draft[key] !== "boolean") {
-      errors[key] = "Must be true or false.";
+    const raw = draft[key];
+    if (raw === null) {
+      continue;
     }
-  }
-
-  const toolIntegerSpecs: ReadonlyArray<{
-    key:
-      | "toolsMaxSteps"
-      | "toolsTimeoutMs"
-      | "toolsMaxOutputChars"
-      | "toolWebSearchMaxResults"
-      | "toolRemindersMaxPerChat";
-    min: number;
-    max: number;
-    label: string;
-  }> = [
-    { key: "toolsMaxSteps", min: 1, max: 12, label: "Max tool steps" },
-    { key: "toolsTimeoutMs", min: 3_000, max: 60_000, label: "Tool timeout" },
-    {
-      key: "toolsMaxOutputChars",
-      min: 1_000,
-      max: 32_000,
-      label: "Max tool output characters",
-    },
-    {
-      key: "toolWebSearchMaxResults",
-      min: 1,
-      max: 10,
-      label: "Max web search results",
-    },
-    {
-      key: "toolRemindersMaxPerChat",
-      min: 1,
-      max: 100,
-      label: "Max reminders per chat",
-    },
-  ];
-  for (const spec of toolIntegerSpecs) {
-    const val = draft[spec.key];
-    if (!Number.isInteger(val)) {
-      errors[spec.key] = `${spec.label} must be a whole number.`;
-    } else if (val < spec.min || val > spec.max) {
-      errors[spec.key] =
-        `${spec.label} must be between ${spec.min.toLocaleString("en-US")} and ${spec.max.toLocaleString("en-US")}.`;
-    }
-  }
-
-  const allowedDomainsError = validateDomainList(
-    draft.toolUrlFetchAllowedDomains,
-    "Allowed domains",
-  );
-  if (allowedDomainsError) {
-    errors.toolUrlFetchAllowedDomains = allowedDomainsError;
-  }
-
-  const blockedDomainsError = validateDomainList(
-    draft.toolUrlFetchBlockedDomains,
-    "Blocked domains",
-  );
-  if (blockedDomainsError) {
-    errors.toolUrlFetchBlockedDomains = blockedDomainsError;
-  }
-
-  if (
-    typeof draft.proactiveMode !== "string" ||
-    !VALID_PROACTIVE_MODES.has(draft.proactiveMode)
-  ) {
-    errors.proactiveMode = "Proactive mode must be one of: off, shadow.";
-  }
-
-  const proactiveBooleanKeys = [
-    "proactiveReactEnabled",
-    "proactiveWorldEnabled",
-    "proactiveMemoryEnabled",
-    "proactiveSocialEnabled",
-    "proactiveLogSilent",
-  ] as const;
-  for (const key of proactiveBooleanKeys) {
-    if (typeof draft[key] !== "boolean") {
-      errors[key] = "Must be true or false.";
-    }
-  }
-
-  const proactiveThresholdSpecs: ReadonlyArray<{
-    key:
-      | "proactiveReactThreshold"
-      | "proactiveWorldThreshold"
-      | "proactiveMemoryThreshold"
-      | "proactiveSocialThreshold";
-    label: string;
-  }> = [
-    { key: "proactiveReactThreshold", label: "Proactive react threshold" },
-    {
-      key: "proactiveWorldThreshold",
-      label: "Proactive world reply threshold",
-    },
-    {
-      key: "proactiveMemoryThreshold",
-      label: "Proactive memory reply threshold",
-    },
-    {
-      key: "proactiveSocialThreshold",
-      label: "Proactive social reply threshold",
-    },
-  ];
-  for (const spec of proactiveThresholdSpecs) {
-    const val = draft[spec.key];
-    if (!Number.isInteger(val)) {
-      errors[spec.key] = `${spec.label} must be a whole number.`;
-    } else if (val < 5 || val > 99) {
-      errors[spec.key] = `${spec.label} must be between 5 and 99.`;
+    const trimmed = raw.trim();
+    const savedVal = saved ? (saved[key]?.trim() ?? "") : null;
+    if ((savedVal === null || trimmed !== savedVal) && !validIds.has(trimmed)) {
+      errors[key] = "Unknown OpenRouter model ID.";
     }
   }
 
@@ -1117,8 +548,7 @@ export function getEndpointMetrics(
     const b = right?.[key] ?? null;
     let winner: "left" | "right" | null = null;
     if (a !== null && b !== null && a !== b) {
-      const leftWins = higher ? a > b : a < b;
-      winner = leftWins ? "left" : "right";
+      winner = (higher ? a > b : a < b) ? "left" : "right";
     }
     return {
       label,
@@ -1160,42 +590,32 @@ export interface ModelServiceTierCapabilities {
   allowedTiers: readonly AgentServiceTier[];
 }
 
+const REASONING_EFFORT_LABELS: Record<AgentReasoningEffort, string> = {
+  none: "Off",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "XHigh",
+  max: "Max",
+};
+
+const SERVICE_TIER_LABELS: Record<AgentServiceTier, string> = {
+  auto: "Auto",
+  default: "Standard",
+  flex: "Flex",
+  priority: "Priority",
+  ultrafast: "Ultrafast",
+};
+
 export function formatReasoningEffortLabel(
   effort: AgentReasoningEffort | null,
 ): string {
-  switch (effort) {
-    case null:
-      return "Default";
-    case "none":
-      return "Off";
-    case "minimal":
-      return "Minimal";
-    case "low":
-      return "Low";
-    case "medium":
-      return "Medium";
-    case "high":
-      return "High";
-    case "xhigh":
-      return "XHigh";
-    case "max":
-      return "Max";
-  }
+  return effort === null ? "Default" : REASONING_EFFORT_LABELS[effort];
 }
 
 export function formatServiceTierLabel(tier: AgentServiceTier): string {
-  switch (tier) {
-    case "auto":
-      return "Auto";
-    case "default":
-      return "Standard";
-    case "flex":
-      return "Flex";
-    case "priority":
-      return "Priority";
-    case "ultrafast":
-      return "Ultrafast";
-  }
+  return SERVICE_TIER_LABELS[tier];
 }
 
 export function resolveModelReasoningCapabilities(
@@ -1221,16 +641,11 @@ export function resolveModelReasoningCapabilities(
   const { mandatory, defaultEnabled, defaultEffort, supportedEfforts } =
     model.reasoning;
 
-  const allowedEfforts =
-    supportedEfforts !== null
-      ? ALL_REASONING_EFFORTS.filter(
-          (effort) =>
-            supportedEfforts.includes(effort) &&
-            (!mandatory || effort !== "none"),
-        )
-      : mandatory
-        ? ALL_REASONING_EFFORTS.filter((effort) => effort !== "none")
-        : ALL_REASONING_EFFORTS;
+  const allowedEfforts = ALL_REASONING_EFFORTS.filter(
+    (effort) =>
+      (supportedEfforts === null || supportedEfforts.includes(effort)) &&
+      (!mandatory || effort !== "none"),
+  );
 
   const defaultLabel =
     defaultEnabled === false
@@ -1255,10 +670,7 @@ export function isReasoningEffortCompatible(
     return true;
   }
   const caps = resolveModelReasoningCapabilities(model);
-  if (!caps.supported) {
-    return false;
-  }
-  return caps.allowedEfforts.includes(effort);
+  return caps.supported && caps.allowedEfforts.includes(effort);
 }
 
 export function resolveModelServiceTierCapabilities(
@@ -1272,58 +684,21 @@ export function resolveModelServiceTierCapabilities(
     };
   }
 
-  let hasStandard = false;
-  let hasFlex = false;
-  let hasPriority = false;
-  let hasUltrafast = false;
-
-  for (const endpoint of entry.endpoints) {
-    switch (endpoint.serviceTier) {
-      case null:
-        hasStandard = true;
-        break;
-      case "flex":
-        hasFlex = true;
-        break;
-      case "priority":
-        hasPriority = true;
-        break;
-      case "ultrafast":
-        hasUltrafast = true;
-        break;
-      default:
-        break;
-    }
-  }
-
-  const hasSpecialTiers = hasFlex || hasPriority || hasUltrafast;
-  if (!hasSpecialTiers) {
-    return {
-      known: true,
-      hasSpecialTiers: false,
-      allowedTiers: ["auto"],
-    };
+  const seen = new Set(entry.endpoints.map((ep) => ep.serviceTier));
+  const specialTiers = (["flex", "priority", "ultrafast"] as const).filter(
+    (t) => seen.has(t),
+  );
+  if (specialTiers.length === 0) {
+    return { known: true, hasSpecialTiers: false, allowedTiers: ["auto"] };
   }
 
   const allowedTiers: AgentServiceTier[] = ["auto"];
-  if (hasStandard) {
+  if (seen.has(null)) {
     allowedTiers.push("default");
   }
-  if (hasFlex) {
-    allowedTiers.push("flex");
-  }
-  if (hasPriority) {
-    allowedTiers.push("priority");
-  }
-  if (hasUltrafast) {
-    allowedTiers.push("ultrafast");
-  }
+  allowedTiers.push(...specialTiers);
 
-  return {
-    known: true,
-    hasSpecialTiers: true,
-    allowedTiers,
-  };
+  return { known: true, hasSpecialTiers: true, allowedTiers };
 }
 
 export function isServiceTierCompatible(
@@ -1334,10 +709,7 @@ export function isServiceTierCompatible(
     return true;
   }
   const caps = resolveModelServiceTierCapabilities(entry);
-  if (!caps.known) {
-    return true;
-  }
-  if (!caps.hasSpecialTiers && tier === "default") {
+  if (!caps.known || (!caps.hasSpecialTiers && tier === "default")) {
     return true;
   }
   return caps.allowedTiers.includes(tier);
@@ -1350,17 +722,10 @@ export function formatProviderSummaryValue(
   if (!provider) {
     return "Auto";
   }
-  const exact = endpoints?.find((endpoint) => endpoint.tag === provider);
-  if (exact) {
-    return exact.providerName;
-  }
-  const byBaseSlug = endpoints?.find(
-    (endpoint) => endpoint.tag.split("/")[0] === provider,
-  );
-  if (byBaseSlug) {
-    return byBaseSlug.providerName;
-  }
-  return provider;
+  const match =
+    endpoints?.find((ep) => ep.tag === provider) ??
+    endpoints?.find((ep) => ep.tag.split("/")[0] === provider);
+  return match ? match.providerName : provider;
 }
 
 export function filterEndpointSuggestions(
@@ -1372,12 +737,12 @@ export function filterEndpointSuggestions(
     return [...endpoints];
   }
   const tokens = trimmed.split(/\s+/).filter(Boolean);
-  return endpoints.filter((endpoint) => {
+  return endpoints.filter((ep) => {
     const haystack = [
-      endpoint.providerName,
-      endpoint.tag,
-      endpoint.quantization ?? "",
-      endpoint.serviceTier ?? "",
+      ep.providerName,
+      ep.tag,
+      ep.quantization ?? "",
+      ep.serviceTier ?? "",
     ]
       .join(" ")
       .toLowerCase();
@@ -1407,30 +772,31 @@ export function filterModelSuggestions(
   for (const [index, model] of models.entries()) {
     const idLower = model.id.toLowerCase();
     const nameLower = model.name.toLowerCase();
-    const matchesAllTokens = tokens.every(
-      (token) => idLower.includes(token) || nameLower.includes(token),
-    );
-    if (!matchesAllTokens) {
+    if (
+      !tokens.every(
+        (token) => idLower.includes(token) || nameLower.includes(token),
+      )
+    ) {
       continue;
     }
 
     const slash = idLower.indexOf("/");
     const slugAfterSlash = slash >= 0 ? idLower.slice(slash + 1) : idLower;
 
-    let rank = 6;
-    if (idLower === trimmed) {
-      rank = 0;
-    } else if (idLower.startsWith(trimmed)) {
-      rank = 1;
-    } else if (nameLower.startsWith(trimmed)) {
-      rank = 2;
-    } else if (slugAfterSlash.startsWith(trimmed)) {
-      rank = 3;
-    } else if (idLower.includes(trimmed)) {
-      rank = 4;
-    } else if (nameLower.includes(trimmed)) {
-      rank = 5;
-    }
+    const rank =
+      idLower === trimmed
+        ? 0
+        : idLower.startsWith(trimmed)
+          ? 1
+          : nameLower.startsWith(trimmed)
+            ? 2
+            : slugAfterSlash.startsWith(trimmed)
+              ? 3
+              : idLower.includes(trimmed)
+                ? 4
+                : nameLower.includes(trimmed)
+                  ? 5
+                  : 6;
 
     scored.push({ model, rank, index });
   }

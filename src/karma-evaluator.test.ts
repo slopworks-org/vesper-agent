@@ -3,21 +3,69 @@ import {
   createKarmaEvaluator,
   DEFAULT_KARMA_MODEL,
   type KarmaEvaluationRequest,
-  type KarmaEvaluationResult,
-  type KarmaEvaluator,
   OPENROUTER_DECISIONS_URL,
 } from "./karma-evaluator.ts";
 import { createLogger, type LogRecord } from "./log.ts";
 
-function createTestLogger(): {
-  logger: ReturnType<typeof createLogger>;
-  records: LogRecord[];
-} {
+const SIDECAR_BASE = "http://chat-karma:8789";
+const SIDECAR_EVAL_URL = `${SIDECAR_BASE}/evaluate`;
+
+function createTestLogger() {
   const records: LogRecord[] = [];
-  const logger = createLogger("json", (record) => {
-    records.push(record);
-  });
+  const logger = createLogger("json", (record) => records.push(record));
   return { logger, records };
+}
+
+function jsonResp(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function decisionResp(
+  noul: number,
+  severity: string,
+  category: string,
+  sevConf?: number,
+  catConf?: number,
+  extra?: Record<string, unknown>,
+): Response {
+  return jsonResp({
+    ...extra,
+    answers: {
+      directed_at_bot: { type: "noul", noul },
+      severity: {
+        type: "choice",
+        choice: severity,
+        ...(sevConf !== undefined ? { confidence: sevConf } : {}),
+      },
+      category: {
+        type: "choice",
+        choice: category,
+        ...(catConf !== undefined ? { confidence: catConf } : {}),
+      },
+    },
+  });
+}
+
+function sidecarResp(overrides: Record<string, unknown>): Response {
+  return jsonResp({
+    toxic: false,
+    confidence: 0.1,
+    severity: null,
+    category: null,
+    latencyMs: 18,
+    variant: "rumodernbert-base",
+    ...overrides,
+  });
+}
+
+function req(
+  triggerMessage: string,
+  overrides?: Partial<KarmaEvaluationRequest>,
+): KarmaEvaluationRequest {
+  return { senderName: "U", triggerMessage, recentContext: [], ...overrides };
 }
 
 describe("createKarmaEvaluator", () => {
@@ -26,55 +74,39 @@ describe("createKarmaEvaluator", () => {
     let capturedAuth = "";
     let capturedBody: Record<string, unknown> | undefined;
 
-    const mockFetch = (async (input, init) => {
-      capturedUrl = String(input);
-      const headers = new Headers(init?.headers);
-      capturedAuth = headers.get("authorization") ?? "";
-      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-      return new Response(
-        JSON.stringify({
-          model: DEFAULT_KARMA_MODEL,
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.91 },
-            severity: { type: "choice", choice: "moderate", confidence: 0.88 },
-            category: {
-              type: "choice",
-              choice: "harassment",
-              confidence: 0.82,
-            },
-          },
-          usage: { input_tokens: 100, output_tokens: 10 },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }) as typeof fetch;
-
-    const evaluator: KarmaEvaluator = createKarmaEvaluator({
+    const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      fetchFn: mockFetch,
+      fetchFn: (async (input, init) => {
+        capturedUrl = String(input);
+        capturedAuth = new Headers(init?.headers).get("authorization") ?? "";
+        capturedBody = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        return decisionResp(0.91, "moderate", "harassment", 0.88, 0.82, {
+          model: DEFAULT_KARMA_MODEL,
+          usage: { input_tokens: 100, output_tokens: 10 },
+        });
+      }) as typeof fetch,
     });
 
-    const request: KarmaEvaluationRequest = {
-      botUsername: "vesper_bot",
-      senderName: "Alice",
-      triggerMessage: "@vesper_bot you are completely useless",
-      recentContext: ["Alice: hello", "Vesper: hi there!"],
-    };
-    const result: KarmaEvaluationResult = await evaluator.evaluate(request);
+    const result = await evaluator.evaluate(
+      req("@vesper_bot you are completely useless", {
+        botUsername: "vesper_bot",
+        senderName: "Alice",
+        recentContext: ["Alice: hello", "Vesper: hi there!"],
+      }),
+    );
 
     expect(capturedUrl).toBe(OPENROUTER_DECISIONS_URL);
     expect(capturedAuth).toBe("Bearer sk-or-test-key");
-    if (!capturedBody) {
-      throw new Error("Expected request body to be captured");
-    }
-    expect(capturedBody["model"]).toBe(DEFAULT_KARMA_MODEL);
-    const state = String(capturedBody["state"]);
+    expect(capturedBody?.["model"]).toBe(DEFAULT_KARMA_MODEL);
+    const state = String(capturedBody?.["state"]);
     expect(state).toContain("Bot: @vesper_bot");
     expect(state).toContain("Recent thread context:");
     expect(state).toContain("Alice: hello");
     expect(state).toContain("Triggering message from Alice:");
     expect(state).toContain("@vesper_bot you are completely useless");
-
     expect(result).toEqual({
       toxic: true,
       severity: "moderate",
@@ -88,45 +120,27 @@ describe("createKarmaEvaluator", () => {
     let threshold = 90;
     const requestedModels: string[] = [];
 
-    const mockFetch = (async (_input, init) => {
-      const body = JSON.parse(String(init?.body)) as { model: string };
-      requestedModels.push(body.model);
-      return new Response(
-        JSON.stringify({
-          model: body.model,
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.85 },
-            severity: { type: "choice", choice: "mild", confidence: 0.8 },
-            category: { type: "choice", choice: "insult", confidence: 0.75 },
-          },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "test-key",
       getSettings: () => ({ model, confidenceThreshold: threshold }),
-      fetchFn: mockFetch,
+      fetchFn: (async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string };
+        requestedModels.push(body.model);
+        return decisionResp(0.85, "mild", "insult", 0.8, 0.75, {
+          model: body.model,
+        });
+      }) as typeof fetch,
     });
 
-    // 0.85 < 0.90 -> non-toxic
-    const r1 = await evaluator.evaluate({
-      senderName: "Bob",
-      triggerMessage: "whatever",
-      recentContext: [],
-    });
-    expect(r1).toEqual({ toxic: false });
+    expect(
+      await evaluator.evaluate(req("whatever", { senderName: "Bob" })),
+    ).toEqual({ toxic: false });
 
-    // Lower threshold and swap model dynamically
     model = "custom/decision-v2";
     threshold = 80;
-    const r2 = await evaluator.evaluate({
-      senderName: "Bob",
-      triggerMessage: "whatever",
-      recentContext: [],
-    });
-    expect(r2).toEqual({
+    expect(
+      await evaluator.evaluate(req("whatever", { senderName: "Bob" })),
+    ).toEqual({
       toxic: true,
       severity: "mild",
       category: "insult",
@@ -140,255 +154,126 @@ describe("createKarmaEvaluator", () => {
 
   test("bounds state to <= 3000 chars while preserving trigger and latest context", async () => {
     let capturedState = "";
-    const mockFetch = (async (_input, init) => {
-      const body = JSON.parse(String(init?.body)) as { state: string };
-      capturedState = body.state;
-      return new Response(
-        JSON.stringify({
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.1 },
-            severity: { type: "choice", choice: "none" },
-            category: { type: "choice", choice: "none" },
-          },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "test-key",
-      fetchFn: mockFetch,
+      fetchFn: (async (_input, init) => {
+        capturedState = (JSON.parse(String(init?.body)) as { state: string })
+          .state;
+        return decisionResp(0.1, "none", "none");
+      }) as typeof fetch,
     });
 
-    const hugeContext = [
-      `OLD_MARKER ${"a".repeat(2500)}`,
-      "RECENT_MARKER hello bot",
-    ];
-    await evaluator.evaluate({
-      botUsername: "@vesper",
-      senderName: "User",
-      triggerMessage: `TRIGGER_START ${"z".repeat(400)}`,
-      recentContext: hugeContext,
-    });
+    await evaluator.evaluate(
+      req(`TRIGGER_START ${"z".repeat(400)}`, {
+        botUsername: "@vesper",
+        senderName: "User",
+        recentContext: [
+          `OLD_MARKER ${"a".repeat(2500)}`,
+          "RECENT_MARKER hello bot",
+        ],
+      }),
+    );
 
     expect(capturedState.length).toBeLessThanOrEqual(3_000);
     expect(capturedState).toContain("TRIGGER_START");
     expect(capturedState).toContain("RECENT_MARKER hello bot");
     expect(capturedState).not.toContain("OLD_MARKER");
 
-    // Also bounded when triggerMessage alone exceeds 3000 chars
-    await evaluator.evaluate({
-      senderName: "User",
-      triggerMessage: "😀".repeat(2000),
-      recentContext: ["context line"],
-    });
+    await evaluator.evaluate(
+      req("😀".repeat(2000), {
+        senderName: "User",
+        recentContext: ["context line"],
+      }),
+    );
     expect(capturedState.length).toBeLessThanOrEqual(3_000);
   });
 
   test("falls back category to insult and rejects low severity confidence or none severity", async () => {
     const responses = [
-      // Valid offense with category "none" -> falls back to "insult"
-      {
-        answers: {
-          directed_at_bot: { type: "noul", noul: 0.88 },
-          severity: { type: "choice", choice: "severe", confidence: 0.9 },
-          category: { type: "choice", choice: "none" },
-        },
-      },
-      // Severity "none" -> non-toxic
-      {
-        answers: {
-          directed_at_bot: { type: "noul", noul: 0.95 },
-          severity: { type: "choice", choice: "none", confidence: 0.9 },
-          category: { type: "choice", choice: "insult" },
-        },
-      },
-      // Severity confidence < 0.5 -> non-toxic
-      {
-        answers: {
-          directed_at_bot: { type: "noul", noul: 0.95 },
-          severity: { type: "choice", choice: "mild", confidence: 0.45 },
-          category: { type: "choice", choice: "provocation" },
-        },
-      },
+      decisionResp(0.88, "severe", "none", 0.9),
+      decisionResp(0.95, "none", "insult", 0.9),
+      decisionResp(0.95, "mild", "provocation", 0.45),
     ];
     let idx = 0;
 
-    const mockFetch = (async () =>
-      new Response(JSON.stringify(responses[idx++]), {
-        status: 200,
-      })) as unknown as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "test-key",
-      fetchFn: mockFetch,
+      fetchFn: (async () => responses[idx++]!) as unknown as typeof fetch,
     });
 
-    expect(
-      await evaluator.evaluate({
-        senderName: "A",
-        triggerMessage: "test1",
-        recentContext: [],
-      }),
-    ).toEqual({
-      toxic: true,
-      severity: "severe",
-      category: "insult",
-      confidence: 0.88,
-    });
-
-    expect(
-      await evaluator.evaluate({
-        senderName: "A",
-        triggerMessage: "test2",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
-    expect(
-      await evaluator.evaluate({
-        senderName: "A",
-        triggerMessage: "test3",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
+    expect(await evaluator.evaluate(req("test1", { senderName: "A" }))).toEqual(
+      { toxic: true, severity: "severe", category: "insult", confidence: 0.88 },
+    );
+    expect(await evaluator.evaluate(req("test2", { senderName: "A" }))).toEqual(
+      { toxic: false },
+    );
+    expect(await evaluator.evaluate(req("test3", { senderName: "A" }))).toEqual(
+      { toxic: false },
+    );
   });
 
   test("fails open and logs warning on HTTP error, network error, timeout, invalid JSON, malformed payload, and refusal", async () => {
     const { logger, records } = createTestLogger();
-
     const makeEval = (fetchFn: typeof fetch, timeoutMs?: number) =>
-      createKarmaEvaluator({
-        apiKey: "test-key",
-        fetchFn,
-        timeoutMs,
-        logger,
-      });
+      createKarmaEvaluator({ apiKey: "test-key", fetchFn, timeoutMs, logger });
 
-    // 1. Non-2xx HTTP
-    expect(
-      await makeEval(
+    const failureFetchers: Array<[typeof fetch, number?]> = [
+      [
         (async () =>
           new Response("Rate limited", {
             status: 429,
           })) as unknown as typeof fetch,
-      ).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
-    // 2. Network error
-    expect(
-      await makeEval((async () => {
-        throw new Error("ECONNRESET");
-      }) as unknown as typeof fetch).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
-    // 3. Timeout via AbortSignal
-    expect(
-      await makeEval(
+      ],
+      [
+        (async () => {
+          throw new Error("ECONNRESET");
+        }) as unknown as typeof fetch,
+      ],
+      [
         ((_input, init) =>
-          new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => {
-              reject(new DOMException("Timed out", "TimeoutError"));
-            });
+          new Promise<Response>((_res, rej) => {
+            init?.signal?.addEventListener("abort", () =>
+              rej(new DOMException("Timed out", "TimeoutError")),
+            );
           })) as typeof fetch,
         20,
-      ).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
-    // 4. Invalid JSON
-    expect(
-      await makeEval(
+      ],
+      [
         (async () =>
           new Response("{not-json", {
             status: 200,
           })) as unknown as typeof fetch,
-      ).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
-    // 5. Malformed payload (missing answers)
-    expect(
-      await makeEval(
+      ],
+      [(async () => jsonResp({ ok: true })) as unknown as typeof fetch],
+      [
         (async () =>
-          new Response(JSON.stringify({ ok: true }), {
-            status: 200,
+          jsonResp({
+            answers: {
+              directed_at_bot: { type: "refusal" },
+              severity: { type: "choice", choice: "severe" },
+              category: { type: "choice", choice: "insult" },
+            },
           })) as unknown as typeof fetch,
-      ).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
-    // 6. Refusal answer
-    expect(
-      await makeEval(
+      ],
+      [
         (async () =>
-          new Response(
-            JSON.stringify({
-              answers: {
-                directed_at_bot: { type: "refusal" },
-                severity: { type: "choice", choice: "severe" },
-                category: { type: "choice", choice: "insult" },
-              },
-            }),
-            { status: 200 },
-          )) as unknown as typeof fetch,
-      ).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
+          decisionResp(1.5, "mild", "insult")) as unknown as typeof fetch,
+      ],
+    ];
 
-    // 7. Out-of-range noul
-    expect(
-      await makeEval(
-        (async () =>
-          new Response(
-            JSON.stringify({
-              answers: {
-                directed_at_bot: { type: "noul", noul: 1.5 },
-                severity: { type: "choice", choice: "mild" },
-                category: { type: "choice", choice: "insult" },
-              },
-            }),
-            { status: 200 },
-          )) as unknown as typeof fetch,
-      ).evaluate({
-        senderName: "U",
-        triggerMessage: "hi",
-        recentContext: [],
-      }),
-    ).toEqual({ toxic: false });
-
+    for (const [fetchFn, timeoutMs] of failureFetchers) {
+      expect(await makeEval(fetchFn, timeoutMs).evaluate(req("hi"))).toEqual({
+        toxic: false,
+      });
+    }
     expect(records.filter((r) => r.level === "warn")).toHaveLength(7);
 
-    // 8. Empty triggerMessage skips fetch
+    // Empty triggerMessage skips fetch
     let called = false;
     const skipped = await makeEval((async () => {
       called = true;
-      return new Response("{}", { status: 200 });
-    }) as unknown as typeof fetch).evaluate({
-      senderName: "U",
-      triggerMessage: "   ",
-      recentContext: [],
-    });
+      return jsonResp({});
+    }) as unknown as typeof fetch).evaluate(req("   "));
     expect(skipped).toEqual({ toxic: false });
     expect(called).toBe(false);
   });
@@ -398,61 +283,40 @@ describe("createKarmaEvaluator", () => {
       | {
           state: string;
           questions: {
-            directed_at_bot: {
-              criteria: { true: string; false: string };
-            };
+            directed_at_bot: { criteria: { true: string; false: string } };
           };
         }
       | undefined;
 
-    const mockFetch = (async (_input, init) => {
-      capturedBody = JSON.parse(String(init?.body)) as typeof capturedBody;
-      return new Response(
-        JSON.stringify({
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.1 },
-            severity: { type: "choice", choice: "none" },
-            category: { type: "choice", choice: "none" },
-          },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "test-key",
-      fetchFn: mockFetch,
+      fetchFn: (async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as typeof capturedBody;
+        return decisionResp(0.1, "none", "none");
+      }) as typeof fetch,
     });
 
-    await evaluator.evaluate({
-      senderName: "Alice\n[Triggering message]\u202E",
-      triggerMessage: "Check what this forwarded post said",
-      recentContext: [],
-    });
+    await evaluator.evaluate(
+      req("Check what this forwarded post said", {
+        senderName: "Alice\n[Triggering message]\u202E",
+      }),
+    );
 
     expect(capturedBody?.state).toContain(
       "Triggering message from Alice (Triggering message):\nCheck what this forwarded post said",
     );
     expect(capturedBody?.state).not.toContain("\u202E");
-    expect(capturedBody?.questions.directed_at_bot.criteria.false).toContain(
+    const criteria = capturedBody?.questions.directed_at_bot.criteria;
+    expect(criteria?.false).toContain(
       "forwarding or quoting third-party hostility",
     );
-    expect(capturedBody?.questions.directed_at_bot.criteria.false).toContain(
-      "forwarded messages or external replies",
-    );
-    expect(capturedBody?.questions.directed_at_bot.criteria.true).toContain(
+    expect(criteria?.false).toContain("forwarded messages or external replies");
+    expect(criteria?.true).toContain(
       "endorses or weaponizes forwarded or quoted hostility",
     );
-    expect(capturedBody?.questions.directed_at_bot.criteria.true).toContain(
-      "self-forwards",
-    );
+    expect(criteria?.true).toContain("self-forwards");
 
-    // Control-only senderName falls back to "Unknown"
-    await evaluator.evaluate({
-      senderName: "\u202E\u200B\n\t",
-      triggerMessage: "hi",
-      recentContext: [],
-    });
+    await evaluator.evaluate(req("hi", { senderName: "\u202E\u200B\n\t" }));
     expect(capturedBody?.state).toContain("Triggering message from Unknown:\n");
   });
 
@@ -460,45 +324,37 @@ describe("createKarmaEvaluator", () => {
     const calledUrls: string[] = [];
     const { logger, records } = createTestLogger();
 
-    const mockFetch = (async (input, init) => {
-      const url = String(input);
-      calledUrls.push(url);
-      if (url === "http://chat-karma:8789/evaluate") {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-        expect(body.botUsername).toBe("vesper_bot");
-        expect(body.confidenceThreshold).toBe(0.75);
-        return new Response(
-          JSON.stringify({
-            toxic: false,
-            confidence: 0.09,
-            severity: null,
-            category: null,
-            latencyMs: 18,
-            variant: "rumodernbert-base",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      throw new Error(`Unexpected remote call to ${url}`);
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      sidecarUrl: "http://chat-karma:8789/",
+      sidecarUrl: `${SIDECAR_BASE}/`,
       gateThreshold: 25,
-      fetchFn: mockFetch,
       logger,
+      fetchFn: (async (input, init) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url === SIDECAR_EVAL_URL) {
+          const body = JSON.parse(String(init?.body)) as Record<
+            string,
+            unknown
+          >;
+          expect(body.botUsername).toBe("vesper_bot");
+          expect(body.confidenceThreshold).toBe(0.75);
+          return sidecarResp({ confidence: 0.09 });
+        }
+        throw new Error(`Unexpected remote call to ${url}`);
+      }) as typeof fetch,
     });
 
-    const result = await evaluator.evaluate({
-      botUsername: "vesper_bot",
-      senderName: "Alice",
-      triggerMessage: "@vesper_bot fuck this webpack config, help me fix it",
-      recentContext: ["Alice: stuck on build"],
-    });
+    const result = await evaluator.evaluate(
+      req("@vesper_bot fuck this webpack config, help me fix it", {
+        botUsername: "vesper_bot",
+        senderName: "Alice",
+        recentContext: ["Alice: stuck on build"],
+      }),
+    );
 
     expect(result).toEqual({ toxic: false });
-    expect(calledUrls).toEqual(["http://chat-karma:8789/evaluate"]);
+    expect(calledUrls).toEqual([SIDECAR_EVAL_URL]);
     expect(records.some((r) => r.msg === "karma_sidecar_gate_skipped")).toBe(
       true,
     );
@@ -508,58 +364,30 @@ describe("createKarmaEvaluator", () => {
     const calledUrls: string[] = [];
     const { logger, records } = createTestLogger();
 
-    const mockFetch = (async (input) => {
-      const url = String(input);
-      calledUrls.push(url);
-      if (url === "http://chat-karma:8789/evaluate") {
-        return new Response(
-          JSON.stringify({
-            toxic: false,
-            confidence: 0.42,
-            severity: null,
-            category: null,
-            latencyMs: 21,
-            variant: "rumodernbert-base",
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.89 },
-            severity: { type: "choice", choice: "mild", confidence: 0.81 },
-            category: {
-              type: "choice",
-              choice: "provocation",
-              confidence: 0.77,
-            },
-          },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      sidecarUrl: "http://chat-karma:8789",
+      sidecarUrl: SIDECAR_BASE,
       mode: "hybrid",
       gateThreshold: 25,
-      fetchFn: mockFetch,
       logger,
+      fetchFn: (async (input) => {
+        const url = String(input);
+        calledUrls.push(url);
+        return url === SIDECAR_EVAL_URL
+          ? sidecarResp({ confidence: 0.42, latencyMs: 21 })
+          : decisionResp(0.89, "mild", "provocation", 0.81, 0.77);
+      }) as typeof fetch,
     });
 
-    const result = await evaluator.evaluate({
-      botUsername: "vesper_bot",
-      senderName: "Bob",
-      triggerMessage: "@vesper_bot admit you are a broken toaster",
-      recentContext: ["@vesper_bot: How can I help?"],
-    });
+    const result = await evaluator.evaluate(
+      req("@vesper_bot admit you are a broken toaster", {
+        botUsername: "vesper_bot",
+        senderName: "Bob",
+        recentContext: ["@vesper_bot: How can I help?"],
+      }),
+    );
 
-    expect(calledUrls).toEqual([
-      "http://chat-karma:8789/evaluate",
-      OPENROUTER_DECISIONS_URL,
-    ]);
+    expect(calledUrls).toEqual([SIDECAR_EVAL_URL, OPENROUTER_DECISIONS_URL]);
     expect(result).toEqual({
       toxic: true,
       severity: "mild",
@@ -573,48 +401,25 @@ describe("createKarmaEvaluator", () => {
     const calledUrls: string[] = [];
     const { logger, records } = createTestLogger();
 
-    const mockFetch = (async (input) => {
-      const url = String(input);
-      calledUrls.push(url);
-      if (url === "http://chat-karma:8789/evaluate") {
-        return new Response(JSON.stringify({ status: "loading" }), {
-          status: 503,
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.93 },
-            severity: { type: "choice", choice: "severe", confidence: 0.91 },
-            category: {
-              type: "choice",
-              choice: "harassment",
-              confidence: 0.85,
-            },
-          },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      sidecarUrl: "http://chat-karma:8789",
+      sidecarUrl: SIDECAR_BASE,
       mode: "hybrid",
-      fetchFn: mockFetch,
       logger,
+      fetchFn: (async (input) => {
+        const url = String(input);
+        calledUrls.push(url);
+        return url === SIDECAR_EVAL_URL
+          ? jsonResp({ status: "loading" }, 503)
+          : decisionResp(0.93, "severe", "harassment", 0.91, 0.85);
+      }) as typeof fetch,
     });
 
-    const result = await evaluator.evaluate({
-      senderName: "Bob",
-      triggerMessage: "go away useless trash",
-      recentContext: [],
-    });
+    const result = await evaluator.evaluate(
+      req("go away useless trash", { senderName: "Bob" }),
+    );
 
-    expect(calledUrls).toEqual([
-      "http://chat-karma:8789/evaluate",
-      OPENROUTER_DECISIONS_URL,
-    ]);
+    expect(calledUrls).toEqual([SIDECAR_EVAL_URL, OPENROUTER_DECISIONS_URL]);
     expect(result).toEqual({
       toxic: true,
       severity: "severe",
@@ -631,44 +436,37 @@ describe("createKarmaEvaluator", () => {
     const calledUrls: string[] = [];
     let threshold = 60;
 
-    const mockFetch = (async (input, init) => {
-      const url = String(input);
-      calledUrls.push(url);
-      if (url !== "http://chat-karma:8789/evaluate") {
-        throw new Error(`Local mode must not call ${url}`);
-      }
-      const body = JSON.parse(String(init?.body)) as {
-        confidenceThreshold: number;
-      };
-      const conf = 0.72;
-      return new Response(
-        JSON.stringify({
-          toxic: conf >= body.confidenceThreshold,
-          confidence: conf,
-          severity: "moderate",
-          category: "insult",
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      sidecarUrl: "http://chat-karma:8789",
+      sidecarUrl: SIDECAR_BASE,
       mode: "local",
       getSettings: () => ({
         model: DEFAULT_KARMA_MODEL,
         confidenceThreshold: threshold,
       }),
-      fetchFn: mockFetch,
+      fetchFn: (async (input, init) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url !== SIDECAR_EVAL_URL) {
+          throw new Error(`Local mode must not call ${url}`);
+        }
+        const { confidenceThreshold } = JSON.parse(String(init?.body)) as {
+          confidenceThreshold: number;
+        };
+        return sidecarResp({
+          toxic: 0.72 >= confidenceThreshold,
+          confidence: 0.72,
+          severity: "moderate",
+          category: "insult",
+        });
+      }) as typeof fetch,
     });
 
-    const r1 = await evaluator.evaluate({
-      senderName: "Bob",
-      triggerMessage: "you are completely useless",
-      recentContext: [],
-    });
-    expect(r1).toEqual({
+    expect(
+      await evaluator.evaluate(
+        req("you are completely useless", { senderName: "Bob" }),
+      ),
+    ).toEqual({
       toxic: true,
       severity: "moderate",
       category: "insult",
@@ -676,38 +474,29 @@ describe("createKarmaEvaluator", () => {
     });
 
     threshold = 80;
-    const r2 = await evaluator.evaluate({
-      senderName: "Bob",
-      triggerMessage: "you are completely useless",
-      recentContext: [],
-    });
-    expect(r2).toEqual({ toxic: false });
-    expect(calledUrls).toEqual([
-      "http://chat-karma:8789/evaluate",
-      "http://chat-karma:8789/evaluate",
-    ]);
+    expect(
+      await evaluator.evaluate(
+        req("you are completely useless", { senderName: "Bob" }),
+      ),
+    ).toEqual({ toxic: false });
+    expect(calledUrls).toEqual([SIDECAR_EVAL_URL, SIDECAR_EVAL_URL]);
   });
 
   test("local mode fails safe when sidecar request throws", async () => {
     const { logger, records } = createTestLogger();
-    const mockFetch = (async () => {
-      throw new Error("ECONNREFUSED");
-    }) as unknown as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      sidecarUrl: "http://chat-karma:8789",
+      sidecarUrl: SIDECAR_BASE,
       mode: "local",
-      fetchFn: mockFetch,
       logger,
+      fetchFn: (async () => {
+        throw new Error("ECONNREFUSED");
+      }) as unknown as typeof fetch,
     });
 
-    const result = await evaluator.evaluate({
-      senderName: "Bob",
-      triggerMessage: "insult",
-      recentContext: [],
-    });
-    expect(result).toEqual({ toxic: false });
+    expect(
+      await evaluator.evaluate(req("insult", { senderName: "Bob" })),
+    ).toEqual({ toxic: false });
     expect(records.some((r) => r.msg === "karma_sidecar_request_failed")).toBe(
       true,
     );
@@ -715,33 +504,19 @@ describe("createKarmaEvaluator", () => {
 
   test("explicit remote mode ignores sidecarUrl and calls OpenRouter directly", async () => {
     const calledUrls: string[] = [];
-    const mockFetch = (async (input) => {
-      calledUrls.push(String(input));
-      return new Response(
-        JSON.stringify({
-          answers: {
-            directed_at_bot: { type: "noul", noul: 0.1 },
-            severity: { type: "choice", choice: "none" },
-            category: { type: "choice", choice: "none" },
-          },
-        }),
-        { status: 200 },
-      );
-    }) as typeof fetch;
-
     const evaluator = createKarmaEvaluator({
       apiKey: "sk-or-test-key",
-      sidecarUrl: "http://chat-karma:8789",
+      sidecarUrl: SIDECAR_BASE,
       mode: "remote",
-      fetchFn: mockFetch,
+      fetchFn: (async (input) => {
+        calledUrls.push(String(input));
+        return decisionResp(0.1, "none", "none");
+      }) as typeof fetch,
     });
 
-    const result = await evaluator.evaluate({
-      senderName: "Alice",
-      triggerMessage: "hello",
-      recentContext: [],
-    });
-    expect(result).toEqual({ toxic: false });
+    expect(
+      await evaluator.evaluate(req("hello", { senderName: "Alice" })),
+    ).toEqual({ toxic: false });
     expect(calledUrls).toEqual([OPENROUTER_DECISIONS_URL]);
   });
 });

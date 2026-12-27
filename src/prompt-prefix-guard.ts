@@ -10,7 +10,7 @@ import type { Logger } from "./log.ts";
 
 export type PromptPrefixGuardMode = "warn" | "throw";
 
-export type PromptPrefixViolationSection =
+type PromptPrefixViolationSection =
   "instructions" | "tools" | "input_length" | "input_message";
 
 export interface PromptPrefixViolation {
@@ -193,6 +193,18 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function clonePrefixEntry(
+  entry: PromptPrefixThreadSnapshot,
+): CommittedThreadPrefix {
+  return {
+    epoch: entry.epoch,
+    scopeKey: entry.scopeKey,
+    instructionsHash: entry.instructionsHash,
+    toolsHash: entry.toolsHash,
+    messageHashes: [...entry.messageHashes],
+  };
+}
+
 export class PromptPrefixGuard {
   private readonly mode: PromptPrefixGuardMode;
   private readonly logger: Logger | undefined;
@@ -230,58 +242,46 @@ export class PromptPrefixGuard {
     if (isSameEpoch) {
       const previousMessageCount = existing.messageHashes.length;
       const currentMessageCount = messageHashes.length;
+      const base = {
+        threadKey: params.threadKey,
+        epoch: params.epoch,
+        scopeKey: params.scopeKey,
+        previousMessageCount,
+        currentMessageCount,
+      };
 
       if (instructionsHash !== existing.instructionsHash) {
         violations.push({
-          threadKey: params.threadKey,
-          epoch: params.epoch,
-          scopeKey: params.scopeKey,
+          ...base,
           section: "instructions",
           expectedHash: existing.instructionsHash,
           actualHash: instructionsHash,
-          previousMessageCount,
-          currentMessageCount,
         });
       }
 
       if (toolsHash !== existing.toolsHash) {
         violations.push({
-          threadKey: params.threadKey,
-          epoch: params.epoch,
-          scopeKey: params.scopeKey,
+          ...base,
           section: "tools",
           expectedHash: existing.toolsHash,
           actualHash: toolsHash,
-          previousMessageCount,
-          currentMessageCount,
         });
       }
 
       const requiredPrefixLen = Math.max(0, previousMessageCount - 1);
       if (currentMessageCount < requiredPrefixLen) {
-        violations.push({
-          threadKey: params.threadKey,
-          epoch: params.epoch,
-          scopeKey: params.scopeKey,
-          section: "input_length",
-          previousMessageCount,
-          currentMessageCount,
-        });
+        violations.push({ ...base, section: "input_length" });
       }
 
       const compareLen = Math.min(requiredPrefixLen, currentMessageCount);
       for (let i = 0; i < compareLen; i += 1) {
         if (messageHashes[i] !== existing.messageHashes[i]) {
           violations.push({
-            threadKey: params.threadKey,
-            epoch: params.epoch,
-            scopeKey: params.scopeKey,
+            ...base,
             section: "input_message",
             messageIndex: i,
             expectedHash: existing.messageHashes[i],
             actualHash: messageHashes[i],
-            previousMessageCount,
-            currentMessageCount,
           });
         }
       }
@@ -293,52 +293,38 @@ export class PromptPrefixGuard {
         throw new PromptPrefixMutationError(violations);
       }
 
-      const sections = Array.from(new Set(violations.map((v) => v.section)));
-      const messageIndices = violations
-        .filter((v) => v.messageIndex !== undefined)
-        .map((v) => v.messageIndex!);
       const payload = {
         threadKey: params.threadKey,
         epoch: params.epoch,
         scopeKey: params.scopeKey,
         violationCount: violations.length,
-        sections,
-        messageIndices,
+        sections: Array.from(new Set(violations.map((v) => v.section))),
+        messageIndices: violations
+          .filter((v) => v.messageIndex !== undefined)
+          .map((v) => v.messageIndex!),
         violations,
       };
-      if (this.logger) {
-        this.logger.warn("prompt_prefix_mutated", payload);
-      } else {
-        console.warn("prompt_prefix_mutated", payload);
-      }
+      (this.logger ?? console).warn("prompt_prefix_mutated", payload);
     }
 
+    const entry: CommittedThreadPrefix = {
+      epoch: params.epoch,
+      scopeKey: params.scopeKey,
+      instructionsHash,
+      toolsHash,
+      messageHashes: [...messageHashes],
+    };
     return {
       violations,
       commit: () => {
-        this.setThreadEntry(params.threadKey, {
-          epoch: params.epoch,
-          scopeKey: params.scopeKey,
-          instructionsHash,
-          toolsHash,
-          messageHashes: [...messageHashes],
-        });
+        this.setThreadEntry(params.threadKey, clonePrefixEntry(entry));
       },
     };
   }
 
   snapshotThread(threadKey: string): PromptPrefixThreadSnapshot | undefined {
     const entry = this.threads.get(threadKey);
-    if (!entry) {
-      return undefined;
-    }
-    return {
-      epoch: entry.epoch,
-      scopeKey: entry.scopeKey,
-      instructionsHash: entry.instructionsHash,
-      toolsHash: entry.toolsHash,
-      messageHashes: [...entry.messageHashes],
-    };
+    return entry ? clonePrefixEntry(entry) : undefined;
   }
 
   restoreThread(
@@ -349,13 +335,7 @@ export class PromptPrefixGuard {
       this.threads.delete(threadKey);
       return;
     }
-    this.setThreadEntry(threadKey, {
-      epoch: snapshot.epoch,
-      scopeKey: snapshot.scopeKey,
-      instructionsHash: snapshot.instructionsHash,
-      toolsHash: snapshot.toolsHash,
-      messageHashes: [...snapshot.messageHashes],
-    });
+    this.setThreadEntry(threadKey, clonePrefixEntry(snapshot));
   }
 
   clearThread(threadKey: string): void {

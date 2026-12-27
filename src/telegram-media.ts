@@ -208,6 +208,16 @@ function comparePhotoSizes(a: PhotoSize, b: PhotoSize): number {
   return Math.max(a.width, a.height) - Math.max(b.width, b.height);
 }
 
+function pickPhoto(
+  photos: readonly PhotoSize[],
+  preferLarger: boolean,
+): PhotoSize {
+  return photos.reduce((best, candidate) => {
+    const cmp = comparePhotoSizes(candidate, best);
+    return (preferLarger ? cmp >= 0 : cmp < 0) ? candidate : best;
+  });
+}
+
 /**
  * Selects the best PhotoSize within `maxDimension` and `maxBytes`,
  * falling back to the smallest variant if all exceed `maxDimension`.
@@ -220,30 +230,16 @@ export function selectPhotoSize(
   if (photos.length === 0) {
     return undefined;
   }
-
-  const fitsBoth = photos.filter(
-    (photo) =>
-      Math.max(photo.width, photo.height) <= maxDimension &&
-      (photo.file_size === undefined || photo.file_size <= maxBytes),
+  const fitsBytes = photos.filter(
+    (p) => p.file_size === undefined || p.file_size <= maxBytes,
+  );
+  const fitsBoth = fitsBytes.filter(
+    (p) => Math.max(p.width, p.height) <= maxDimension,
   );
   if (fitsBoth.length > 0) {
-    return fitsBoth.reduce((best, candidate) =>
-      comparePhotoSizes(candidate, best) >= 0 ? candidate : best,
-    );
+    return pickPhoto(fitsBoth, true);
   }
-
-  const fitsBytes = photos.filter(
-    (photo) => photo.file_size === undefined || photo.file_size <= maxBytes,
-  );
-  if (fitsBytes.length > 0) {
-    return fitsBytes.reduce((smallest, candidate) =>
-      comparePhotoSizes(candidate, smallest) < 0 ? candidate : smallest,
-    );
-  }
-
-  return photos.reduce((smallest, candidate) =>
-    comparePhotoSizes(candidate, smallest) < 0 ? candidate : smallest,
-  );
+  return pickPhoto(fitsBytes.length > 0 ? fitsBytes : photos, false);
 }
 
 function getFileExtension(fileName: string | undefined): string {
@@ -355,36 +351,24 @@ export function extractMessageMedia(
     const fileName = sanitizePromptLabel(document.file_name) || undefined;
     const classification = classifyDocument(document);
 
-    if (classification.kind === "supported_image") {
-      if (document.file_size === undefined || document.file_size <= maxBytes) {
-        attachments.push({
-          kind: "document",
-          fileId: document.file_id,
-          fileUniqueId: document.file_unique_id,
-          mimeType: classification.mimeType,
-          fileName,
-          fileSize: document.file_size,
-          hasSpoiler,
-          mediaGroupId,
-        });
-      } else if (document.thumbnail) {
-        attachments.push(
-          buildThumbnailAttachment(
-            fileName,
-            document.thumbnail,
-            hasSpoiler,
-            mediaGroupId,
-          ),
-        );
-        placeholders.push(
-          fileName ? `[image: ${fileName} (preview)]` : "[image (preview)]",
-        );
-      } else {
-        placeholders.push(
-          fileName ? `[image too large: ${fileName}]` : "[image too large]",
-        );
-      }
-    } else if (classification.kind === "unsupported_image") {
+    if (
+      classification.kind === "supported_image" &&
+      (document.file_size === undefined || document.file_size <= maxBytes)
+    ) {
+      attachments.push({
+        kind: "document",
+        fileId: document.file_id,
+        fileUniqueId: document.file_unique_id,
+        mimeType: classification.mimeType,
+        fileName,
+        fileSize: document.file_size,
+        hasSpoiler,
+        mediaGroupId,
+      });
+    } else if (
+      classification.kind === "supported_image" ||
+      classification.kind === "unsupported_image"
+    ) {
       if (document.thumbnail) {
         attachments.push(
           buildThumbnailAttachment(
@@ -396,6 +380,10 @@ export function extractMessageMedia(
         );
         placeholders.push(
           fileName ? `[image: ${fileName} (preview)]` : "[image (preview)]",
+        );
+      } else if (classification.kind === "supported_image") {
+        placeholders.push(
+          fileName ? `[image too large: ${fileName}]` : "[image too large]",
         );
       } else {
         placeholders.push(
@@ -439,18 +427,21 @@ export function extractMessageMedia(
   }
 
   if (includeNonImagePlaceholder) {
-    if (source.video) {
-      placeholders.push("[video]");
-    } else if (source.animation) {
-      placeholders.push("[GIF]");
-    } else if (source.audio) {
-      placeholders.push("[audio]");
-    } else if (source.voice) {
-      placeholders.push("[voice message]");
-    } else if (source.video_note) {
-      placeholders.push("[video note]");
-    } else if (source.sticker) {
-      placeholders.push("[sticker]");
+    const nonImageLabel = source.video
+      ? "[video]"
+      : source.animation
+        ? "[GIF]"
+        : source.audio
+          ? "[audio]"
+          : source.voice
+            ? "[voice message]"
+            : source.video_note
+              ? "[video note]"
+              : source.sticker
+                ? "[sticker]"
+                : undefined;
+    if (nonImageLabel) {
+      placeholders.push(nonImageLabel);
     }
   }
 
@@ -474,59 +465,48 @@ export function extractReferencedImage(
   });
 }
 
+function hasMagicBytes(
+  bytes: Uint8Array,
+  offset: number,
+  signature: readonly number[],
+): boolean {
+  if (bytes.length < offset + signature.length) {
+    return false;
+  }
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[offset + i] !== signature[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Identifies JPEG, PNG, GIF, and WebP payloads by magic bytes rather than declared headers.
  */
 export function detectImageMimeType(bytes: Uint8Array): string | null {
-  if (
-    bytes.length >= 3 &&
-    bytes[0] === 0xff &&
-    bytes[1] === 0xd8 &&
-    bytes[2] === 0xff
-  ) {
+  if (hasMagicBytes(bytes, 0, [0xff, 0xd8, 0xff])) {
     return "image/jpeg";
   }
-
   if (
-    bytes.length >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
+    hasMagicBytes(bytes, 0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
   ) {
     return "image/png";
   }
-
   if (
     bytes.length >= 6 &&
-    bytes[0] === 0x47 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x38 &&
+    hasMagicBytes(bytes, 0, [0x47, 0x49, 0x46, 0x38]) &&
     (bytes[4] === 0x37 || bytes[4] === 0x39) &&
     bytes[5] === 0x61
   ) {
     return "image/gif";
   }
-
   if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
+    hasMagicBytes(bytes, 0, [0x52, 0x49, 0x46, 0x46]) &&
+    hasMagicBytes(bytes, 8, [0x57, 0x45, 0x42, 0x50])
   ) {
     return "image/webp";
   }
-
   return null;
 }
 
@@ -659,21 +639,62 @@ export function createSemaphore(maxConcurrent: number): {
   };
 }
 
-function getTelegramErrorCode(error: unknown): number | undefined {
+export function getTelegramErrorCode(error: unknown): number | undefined {
   if (typeof error !== "object" || error === null) {
     return undefined;
   }
   const record = error as Record<string, unknown>;
-  if (typeof record.error_code === "number") {
-    return record.error_code;
-  }
-  if (typeof record.status === "number") {
-    return record.status;
-  }
-  if (typeof record.statusCode === "number") {
-    return record.statusCode;
+  for (const key of ["error_code", "status", "statusCode"] as const) {
+    if (typeof record[key] === "number") {
+      return record[key];
+    }
   }
   return undefined;
+}
+
+function touchLruEntry<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const existing = map.get(key);
+  if (existing === undefined) {
+    return undefined;
+  }
+  map.delete(key);
+  map.set(key, existing);
+  return existing;
+}
+
+function evictOldestLruEntry<K, V>(map: Map<K, V>): V | undefined {
+  const oldestKey = map.keys().next().value;
+  if (oldestKey === undefined) {
+    return undefined;
+  }
+  const oldest = map.get(oldestKey);
+  map.delete(oldestKey);
+  return oldest;
+}
+
+function evictLruEntries<K, V>(map: Map<K, V>, maxEntries: number): void {
+  const limit = Math.max(0, maxEntries);
+  while (map.size > limit) {
+    if (evictOldestLruEntry(map) === undefined) {
+      break;
+    }
+  }
+}
+
+function resolveNumberOption(
+  option: number | (() => number) | undefined,
+  fallback: number,
+): number {
+  return typeof option === "function" ? option() : (option ?? fallback);
+}
+
+function getPositiveLimit(
+  option: number | (() => number) | undefined,
+  fallback: number,
+  floor = false,
+): number {
+  const raw = resolveNumberOption(option, fallback);
+  return Number.isFinite(raw) && raw > 0 ? (floor ? Math.floor(raw) : raw) : 0;
 }
 
 /**
@@ -690,47 +711,40 @@ export function createTelegramImageDownloader(
   );
   const isStandardTelegramApi = isStandardTelegramApiRoot(options.apiRoot);
   const fetchImpl = options.fetchImpl ?? fetch;
-  const getMaxImageBytes = (): number =>
-    typeof options.maxImageBytes === "function"
-      ? options.maxImageBytes()
-      : (options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES);
   const getEffectiveMaxImageBytes = (): number => {
-    const configured = getMaxImageBytes();
+    const configured = resolveNumberOption(
+      options.maxImageBytes,
+      DEFAULT_MAX_IMAGE_BYTES,
+    );
     return isStandardTelegramApi
       ? Math.min(configured, TELEGRAM_STANDARD_API_MAX_FILE_BYTES)
       : configured;
   };
-  const getMaxTotalImageBytesPerRequest = (): number => {
-    const raw =
-      typeof options.maxTotalImageBytesPerRequest === "function"
-        ? options.maxTotalImageBytesPerRequest()
-        : (options.maxTotalImageBytesPerRequest ??
-          DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST);
-    return Number.isFinite(raw) && raw > 0 ? raw : 0;
-  };
-  const getMaxImagesPerRequest = (): number => {
-    const raw =
-      typeof options.maxImagesPerRequest === "function"
-        ? options.maxImagesPerRequest()
-        : (options.maxImagesPerRequest ?? DEFAULT_MAX_IMAGES_PER_REQUEST);
-    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
-  };
   const timeoutMs = options.timeoutMs ?? DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS;
   const getCacheMaxEntries = (): number =>
-    options.cacheMaxEntries !== undefined
-      ? options.cacheMaxEntries
-      : Math.max(DEFAULT_IMAGE_CACHE_MAX_ENTRIES, getMaxImagesPerRequest() * 4);
+    options.cacheMaxEntries ??
+    Math.max(
+      DEFAULT_IMAGE_CACHE_MAX_ENTRIES,
+      getPositiveLimit(
+        options.maxImagesPerRequest,
+        DEFAULT_MAX_IMAGES_PER_REQUEST,
+        true,
+      ) * 4,
+    );
   const getCacheMaxBytes = (): number =>
-    options.cacheMaxBytes !== undefined
-      ? options.cacheMaxBytes
-      : Math.min(
-          MAX_AUTO_IMAGE_CACHE_BYTES,
-          Math.max(
-            DEFAULT_IMAGE_CACHE_MAX_BYTES,
-            estimateImageDataUrlHeapBytes(getMaxTotalImageBytesPerRequest()) *
-              2,
+    options.cacheMaxBytes ??
+    Math.min(
+      MAX_AUTO_IMAGE_CACHE_BYTES,
+      Math.max(
+        DEFAULT_IMAGE_CACHE_MAX_BYTES,
+        estimateImageDataUrlHeapBytes(
+          getPositiveLimit(
+            options.maxTotalImageBytesPerRequest,
+            DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST,
           ),
-        );
+        ) * 2,
+      ),
+    );
   const negativeCacheMaxEntries =
     options.negativeCacheMaxEntries ?? DEFAULT_IMAGE_NEGATIVE_CACHE_MAX_ENTRIES;
   const transientFailureTtlMs =
@@ -747,37 +761,24 @@ export function createTelegramImageDownloader(
   const negativeCache = new Map<string, NegativeCacheEntry>();
   const inFlight = new Map<string, Promise<ImageDownloadResult>>();
 
-  const getCached = (fileUniqueId: string): CachedImageEntry | undefined => {
-    const existing = cache.get(fileUniqueId);
-    if (!existing) {
-      return undefined;
-    }
-    cache.delete(fileUniqueId);
-    cache.set(fileUniqueId, existing);
-    return existing;
-  };
-
   const putCached = (fileUniqueId: string, entry: CachedImageEntry): void => {
     const cacheMaxEntries = getCacheMaxEntries();
     const cacheMaxBytes = getCacheMaxBytes();
 
     const evictToFit = (incomingBytes: number, reserveSlot: boolean): void => {
-      const entryLimit = reserveSlot
-        ? Math.max(0, cacheMaxEntries - 1)
-        : Math.max(0, cacheMaxEntries);
+      const entryLimit = Math.max(
+        0,
+        reserveSlot ? cacheMaxEntries - 1 : cacheMaxEntries,
+      );
       while (
         cache.size > 0 &&
         (cache.size > entryLimit || cacheBytes + incomingBytes > cacheMaxBytes)
       ) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey === undefined) {
+        const evicted = evictOldestLruEntry(cache);
+        if (!evicted) {
           break;
         }
-        const oldest = cache.get(oldestKey);
-        cache.delete(oldestKey);
-        if (oldest) {
-          cacheBytes -= oldest.heapBytes;
-        }
+        cacheBytes -= evicted.heapBytes;
       }
     };
 
@@ -793,7 +794,6 @@ export function createTelegramImageDownloader(
     }
 
     evictToFit(entry.heapBytes, true);
-
     cache.set(fileUniqueId, entry);
     cacheBytes += entry.heapBytes;
   };
@@ -825,8 +825,7 @@ export function createTelegramImageDownloader(
         return undefined;
       }
     }
-    negativeCache.delete(fileUniqueId);
-    negativeCache.set(fileUniqueId, existing);
+    touchLruEntry(negativeCache, fileUniqueId);
     return {
       ok: false,
       reason: existing.reason,
@@ -846,13 +845,7 @@ export function createTelegramImageDownloader(
           : permanentFailureTtlMs;
       if (ttlMs > 0) {
         negativeCache.delete(fileUniqueId);
-        while (negativeCache.size >= negativeCacheMaxEntries) {
-          const oldestKey = negativeCache.keys().next().value;
-          if (oldestKey === undefined) {
-            break;
-          }
-          negativeCache.delete(oldestKey);
-        }
+        evictLruEntries(negativeCache, negativeCacheMaxEntries - 1);
         negativeCache.set(fileUniqueId, {
           ...entry,
           expiresAt: nowMs() + ttlMs,
@@ -867,20 +860,48 @@ export function createTelegramImageDownloader(
     };
   };
 
-  const getObservedMaxForTooLarge = (
+  const putTooLarge = (
+    fileUniqueId: string,
     maxImageBytes: number,
-    knownFileSize: number | undefined,
-  ): number =>
-    isStandardTelegramApi &&
-    knownFileSize !== undefined &&
-    knownFileSize > TELEGRAM_STANDARD_API_MAX_FILE_BYTES
-      ? Number.POSITIVE_INFINITY
-      : maxImageBytes;
+    knownFileSize?: number,
+    observedMaxImageBytes?: number,
+  ): Extract<ImageDownloadResult, { ok: false }> => {
+    const resolvedObservedMax =
+      observedMaxImageBytes ??
+      (isStandardTelegramApi &&
+      knownFileSize !== undefined &&
+      knownFileSize > TELEGRAM_STANDARD_API_MAX_FILE_BYTES
+        ? Number.POSITIVE_INFINITY
+        : maxImageBytes);
+    return putNegativeCached(fileUniqueId, {
+      kind: "too_large",
+      reason: "file too large",
+      observedMaxImageBytes: resolvedObservedMax,
+      ...(knownFileSize !== undefined ? { knownFileSize } : {}),
+    });
+  };
+
+  const putTransientIoError = (
+    fileUniqueId: string,
+    action: string,
+    error: unknown,
+  ): Extract<ImageDownloadResult, { ok: false }> => {
+    const { isTimeout, message } = getErrorDetails(error);
+    console.warn(
+      `Failed to ${action} (${fileUniqueId}): ${sanitizeSecret(message, options.token)}`,
+    );
+    return putNegativeCached(fileUniqueId, {
+      kind: "transient",
+      reason: isTimeout ? "timeout" : "download failed",
+    });
+  };
 
   const downloadUncached = async (
     attachment: Pick<StoredAttachment, "fileId" | "fileUniqueId" | "fileSize">,
   ): Promise<ImageDownloadResult> => {
     const maxImageBytes = getEffectiveMaxImageBytes();
+    const fail = (kind: ImageDownloadErrorKind, reason: string) =>
+      putNegativeCached(attachment.fileUniqueId, { kind, reason });
     let filePath: string | undefined;
     let fileSize: number | undefined;
     try {
@@ -895,57 +916,38 @@ export function createTelegramImageDownloader(
         `Failed to resolve Telegram file metadata (${attachment.fileUniqueId}): ${sanitized}`,
       );
       if (errorCode === 400 && /file is too big/i.test(sanitized)) {
-        return putNegativeCached(attachment.fileUniqueId, {
-          kind: "too_large",
-          reason: "file too large",
-          observedMaxImageBytes: Number.POSITIVE_INFINITY,
-          knownFileSize: attachment.fileSize,
-        });
+        return putTooLarge(
+          attachment.fileUniqueId,
+          maxImageBytes,
+          attachment.fileSize,
+          Number.POSITIVE_INFINITY,
+        );
       }
-      const kind: ImageDownloadErrorKind =
-        errorCode === 400 || errorCode === 404 ? "permanent" : "transient";
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind,
-        reason: "download failed",
-      });
+      return fail(
+        errorCode === 400 || errorCode === 404 ? "permanent" : "transient",
+        "download failed",
+      );
     }
 
     if (!filePath) {
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: "permanent",
-        reason: "missing file path",
-      });
+      return fail("permanent", "missing file path");
     }
-
     if (fileSize !== undefined && fileSize > maxImageBytes) {
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: "too_large",
-        reason: "file too large",
-        observedMaxImageBytes: getObservedMaxForTooLarge(
-          maxImageBytes,
-          fileSize,
-        ),
-        knownFileSize: fileSize,
-      });
+      return putTooLarge(attachment.fileUniqueId, maxImageBytes, fileSize);
     }
 
-    const normalizedPath = filePath.replace(/^\/+/, "");
-    const downloadUrl = `${baseApiRoot}/file/bot${options.token}/${normalizedPath}`;
-
+    const downloadUrl = `${baseApiRoot}/file/bot${options.token}/${filePath.replace(/^\/+/, "")}`;
     let response: Response;
     try {
       response = await fetchImpl(downloadUrl, {
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
-      const { isTimeout, message } = getErrorDetails(error);
-      console.warn(
-        `Failed to fetch Telegram image (${attachment.fileUniqueId}): ${sanitizeSecret(message, options.token)}`,
+      return putTransientIoError(
+        attachment.fileUniqueId,
+        "fetch Telegram image",
+        error,
       );
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: "transient",
-        reason: isTimeout ? "timeout" : "download failed",
-      });
     }
 
     if (!response.ok) {
@@ -959,10 +961,10 @@ export function createTelegramImageDownloader(
         response.status === 400 ||
         response.status === 404 ||
         response.status === 410;
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: permanentStatus ? "permanent" : "transient",
-        reason: `HTTP ${response.status}`,
-      });
+      return fail(
+        permanentStatus ? "permanent" : "transient",
+        `HTTP ${response.status}`,
+      );
     }
 
     const contentLengthHeader = response.headers.get("content-length");
@@ -975,15 +977,11 @@ export function createTelegramImageDownloader(
           attachment.fileUniqueId,
           options.token,
         );
-        return putNegativeCached(attachment.fileUniqueId, {
-          kind: "too_large",
-          reason: "file too large",
-          observedMaxImageBytes: getObservedMaxForTooLarge(
-            maxImageBytes,
-            contentLength,
-          ),
-          knownFileSize: contentLength,
-        });
+        return putTooLarge(
+          attachment.fileUniqueId,
+          maxImageBytes,
+          contentLength,
+        );
       }
     }
 
@@ -995,45 +993,36 @@ export function createTelegramImageDownloader(
           maxImageBytes,
         );
         if (!streamed.ok) {
-          return putNegativeCached(attachment.fileUniqueId, {
-            kind: "too_large",
-            reason: "file too large",
-            observedMaxImageBytes: maxImageBytes,
-          });
+          return putTooLarge(
+            attachment.fileUniqueId,
+            maxImageBytes,
+            undefined,
+            maxImageBytes,
+          );
         }
         bytes = streamed.bytes;
       } else {
         const raw = new Uint8Array(await response.arrayBuffer());
         if (raw.byteLength > maxImageBytes) {
-          return putNegativeCached(attachment.fileUniqueId, {
-            kind: "too_large",
-            reason: "file too large",
-            observedMaxImageBytes: getObservedMaxForTooLarge(
-              maxImageBytes,
-              raw.byteLength,
-            ),
-            knownFileSize: raw.byteLength,
-          });
+          return putTooLarge(
+            attachment.fileUniqueId,
+            maxImageBytes,
+            raw.byteLength,
+          );
         }
         bytes = raw;
       }
     } catch (error) {
-      const { isTimeout, message } = getErrorDetails(error);
-      console.warn(
-        `Failed to read Telegram image (${attachment.fileUniqueId}): ${sanitizeSecret(message, options.token)}`,
+      return putTransientIoError(
+        attachment.fileUniqueId,
+        "read Telegram image",
+        error,
       );
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: "transient",
-        reason: isTimeout ? "timeout" : "download failed",
-      });
     }
 
     const mimeType = detectImageMimeType(bytes);
     if (!mimeType) {
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: "permanent",
-        reason: "unsupported format",
-      });
+      return fail("permanent", "unsupported format");
     }
 
     const dataUrl = `data:${mimeType};base64,${Buffer.from(bytes).toString("base64")}`;
@@ -1056,7 +1045,7 @@ export function createTelegramImageDownloader(
 
   return async (attachment) => {
     const maxImageBytes = getEffectiveMaxImageBytes();
-    const cached = getCached(attachment.fileUniqueId);
+    const cached = touchLruEntry(cache, attachment.fileUniqueId);
     if (cached) {
       if (cached.byteLength > maxImageBytes) {
         return {
@@ -1084,15 +1073,11 @@ export function createTelegramImageDownloader(
       attachment.fileSize !== undefined &&
       attachment.fileSize > maxImageBytes
     ) {
-      return putNegativeCached(attachment.fileUniqueId, {
-        kind: "too_large",
-        reason: "file too large",
-        observedMaxImageBytes: getObservedMaxForTooLarge(
-          maxImageBytes,
-          attachment.fileSize,
-        ),
-        knownFileSize: attachment.fileSize,
-      });
+      return putTooLarge(
+        attachment.fileUniqueId,
+        maxImageBytes,
+        attachment.fileSize,
+      );
     }
 
     const pending = inFlight.get(attachment.fileUniqueId);
@@ -1139,21 +1124,17 @@ interface ImagePromptPrefixScope {
 function cloneImagePromptPrefixScope(
   scope: ImagePromptPrefixScope,
 ): ImagePromptPrefixScope {
-  const slots = new Map<string, CommittedImageSlot>();
-  for (const [key, slot] of scope.slots) {
-    slots.set(key, { ...slot });
-  }
-  const tailReattachmentsByMsgIndex = new Map<
-    number,
-    CommittedTailReattachment[]
-  >();
-  for (const [msgIndex, entries] of scope.tailReattachmentsByMsgIndex) {
-    tailReattachmentsByMsgIndex.set(
-      msgIndex,
-      entries.map((entry) => ({ ...entry })),
-    );
-  }
-  return { slots, tailReattachmentsByMsgIndex };
+  return {
+    slots: new Map(
+      Array.from(scope.slots, ([key, slot]) => [key, { ...slot }]),
+    ),
+    tailReattachmentsByMsgIndex: new Map(
+      Array.from(scope.tailReattachmentsByMsgIndex, ([idx, entries]) => [
+        idx,
+        entries.map((entry) => ({ ...entry })),
+      ]),
+    ),
+  };
 }
 
 /**
@@ -1172,38 +1153,8 @@ export class ImagePromptPrefixCache {
     );
   }
 
-  getOrCreateScope(scopeKey: string): ImagePromptPrefixScope {
-    const existing = this.scopes.get(scopeKey);
-    if (existing) {
-      this.scopes.delete(scopeKey);
-      this.scopes.set(scopeKey, existing);
-      return existing;
-    }
-
-    while (this.scopes.size >= this.maxScopes) {
-      const oldestKey = this.scopes.keys().next().value;
-      if (oldestKey === undefined) {
-        break;
-      }
-      this.scopes.delete(oldestKey);
-    }
-
-    const scope: ImagePromptPrefixScope = {
-      slots: new Map(),
-      tailReattachmentsByMsgIndex: new Map(),
-    };
-    this.scopes.set(scopeKey, scope);
-    return scope;
-  }
-
   getScope(scopeKey: string): ImagePromptPrefixScope | undefined {
-    const existing = this.scopes.get(scopeKey);
-    if (!existing) {
-      return undefined;
-    }
-    this.scopes.delete(scopeKey);
-    this.scopes.set(scopeKey, existing);
-    return existing;
+    return touchLruEntry(this.scopes, scopeKey);
   }
 
   snapshotScope(scopeKey: string): ImagePromptPrefixScope | undefined {
@@ -1213,27 +1164,16 @@ export class ImagePromptPrefixCache {
 
   cloneOrCreateScope(scopeKey: string): ImagePromptPrefixScope {
     const existing = this.scopes.get(scopeKey);
-    if (existing) {
-      return cloneImagePromptPrefixScope(existing);
-    }
-    return {
-      slots: new Map(),
-      tailReattachmentsByMsgIndex: new Map(),
-    };
+    return existing
+      ? cloneImagePromptPrefixScope(existing)
+      : { slots: new Map(), tailReattachmentsByMsgIndex: new Map() };
   }
 
   setScope(scopeKey: string, scope: ImagePromptPrefixScope): void {
-    const hadKey = this.scopes.has(scopeKey);
-    if (hadKey) {
+    if (this.scopes.has(scopeKey)) {
       this.scopes.delete(scopeKey);
     } else {
-      while (this.scopes.size >= this.maxScopes) {
-        const oldestKey = this.scopes.keys().next().value;
-        if (oldestKey === undefined) {
-          break;
-        }
-        this.scopes.delete(oldestKey);
-      }
+      evictLruEntries(this.scopes, this.maxScopes - 1);
     }
     this.scopes.set(scopeKey, cloneImagePromptPrefixScope(scope));
   }
@@ -1272,33 +1212,34 @@ export async function resolvePromptMessagesForAgent(
   messages: readonly PromptMessage[],
   options: ResolvePromptMessagesOptions,
 ): Promise<AgentMessage[]> {
+  const toTextOnlyMessages = (): AgentMessage[] =>
+    messages.map(({ role, content }) => ({ role, content }));
+
+  const emitZeroStats = (omittedCount: number): void => {
+    options.onStats?.({
+      activeImageCount: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      negativeCacheHits: 0,
+      failedCount: 0,
+      omittedCount,
+      serializedImageBytes: 0,
+    });
+  };
+
   if (options.imagesEnabled === false) {
     if (options.onStats) {
       let omittedCount = 0;
       for (const message of messages) {
-        if (!message.parts) {
-          continue;
-        }
-        for (const part of message.parts) {
+        for (const part of message.parts ?? []) {
           if (part.type === "image") {
             omittedCount += 1;
           }
         }
       }
-      options.onStats({
-        activeImageCount: 0,
-        cacheHits: 0,
-        cacheMisses: 0,
-        negativeCacheHits: 0,
-        failedCount: 0,
-        omittedCount,
-        serializedImageBytes: 0,
-      });
+      emitZeroStats(omittedCount);
     }
-    return messages.map((message) => ({
-      role: message.role,
-      content: message.content,
-    }));
+    return toTextOnlyMessages();
   }
 
   const rawMaxImages =
@@ -1312,8 +1253,7 @@ export async function resolvePromptMessagesForAgent(
     DEFAULT_MAX_TOTAL_IMAGE_BYTES_PER_REQUEST;
   const imageDetail: AgentImageDetail = options.imageDetail ?? "auto";
   const isIncrementalTail = options.isIncrementalTail === true;
-  const prefixCache = options.prefixCache;
-  const prefixScopeKey = options.prefixScopeKey;
+  const { prefixCache, prefixScopeKey } = options;
   const scope =
     prefixCache && prefixScopeKey
       ? prefixCache.cloneOrCreateScope(prefixScopeKey)
@@ -1332,6 +1272,15 @@ export async function resolvePromptMessagesForAgent(
       prefixCache.setScope(prefixScopeKey, scope);
     }
   };
+
+  const pinnedMessageIds = new Set<number>(options.pinnedTelegramMessageIds);
+  if (options.pinnedTelegramMessageId !== undefined) {
+    pinnedMessageIds.add(options.pinnedTelegramMessageId);
+  }
+  const pinnedEventSeqs = new Set<number>(options.pinnedEventSeqs);
+  if (options.pinnedEventSeq !== undefined) {
+    pinnedEventSeqs.add(options.pinnedEventSeq);
+  }
 
   const allImages: ImagePartRef[] = [];
   const slotOccurrences = new Map<string, number>();
@@ -1354,39 +1303,26 @@ export async function resolvePromptMessagesForAgent(
       if (part.type !== "image") {
         continue;
       }
-      const baseKey = `${part.attachment.id}:${part.attachment.eventSeq}:${part.attachment.fileUniqueId}`;
+      const { attachment } = part;
+      const baseKey = `${attachment.id}:${attachment.eventSeq}:${attachment.fileUniqueId}`;
       const occurrence = slotOccurrences.get(baseKey) ?? 0;
       slotOccurrences.set(baseKey, occurrence + 1);
       const slotKey = `${baseKey}:${occurrence}`;
       currentSlotKeys.add(slotKey);
 
       const isPinned =
-        (options.pinnedTelegramMessageId !== undefined &&
-          (part.attachment.telegramMessageId ===
-            options.pinnedTelegramMessageId ||
-            (part.attachment.sourceRole !== "external_reply" &&
-              part.attachment.originTelegramMessageId ===
-                options.pinnedTelegramMessageId))) ||
-        (options.pinnedTelegramMessageIds !== undefined &&
-          ((part.attachment.telegramMessageId !== undefined &&
-            options.pinnedTelegramMessageIds.has(
-              part.attachment.telegramMessageId,
-            )) ||
-            (part.attachment.sourceRole !== "external_reply" &&
-              part.attachment.originTelegramMessageId !== undefined &&
-              options.pinnedTelegramMessageIds.has(
-                part.attachment.originTelegramMessageId,
-              )))) ||
-        (options.pinnedEventSeq !== undefined &&
-          part.attachment.eventSeq === options.pinnedEventSeq) ||
-        (options.pinnedEventSeqs !== undefined &&
-          options.pinnedEventSeqs.has(part.attachment.eventSeq));
+        pinnedEventSeqs.has(attachment.eventSeq) ||
+        (attachment.telegramMessageId !== undefined &&
+          pinnedMessageIds.has(attachment.telegramMessageId)) ||
+        (attachment.sourceRole !== "external_reply" &&
+          attachment.originTelegramMessageId !== undefined &&
+          pinnedMessageIds.has(attachment.originTelegramMessageId));
 
       const ref: ImagePartRef = {
         slotKey,
         msgIndex,
         partIndex,
-        attachment: part.attachment,
+        attachment,
         isPinned,
       };
       allImages.push(ref);
@@ -1413,19 +1349,8 @@ export async function resolvePromptMessagesForAgent(
     if (pruned) {
       commitScope();
     }
-    options.onStats?.({
-      activeImageCount: 0,
-      cacheHits: 0,
-      cacheMisses: 0,
-      negativeCacheHits: 0,
-      failedCount: 0,
-      omittedCount: 0,
-      serializedImageBytes: 0,
-    });
-    return messages.map((message) => ({
-      role: message.role,
-      content: message.content,
-    }));
+    emitZeroStats(0);
+    return toTextOnlyMessages();
   }
 
   let cacheHits = 0;
@@ -1484,43 +1409,69 @@ export async function resolvePromptMessagesForAgent(
   let usedImages = 0;
   let usedBytes = 0;
 
+  const trackIncluded = (fileUniqueId: string, byteLength: number): void => {
+    usedImages += 1;
+    usedBytes += byteLength;
+    includedFileUniqueIds.add(fileUniqueId);
+  };
+
+  const markOmitted = (slotKey: string): void => {
+    resolvedOutcomes.set(slotKey, {
+      included: false,
+      placeholder: "[image omitted]",
+    });
+    scope?.slots.set(slotKey, { status: "omitted" });
+  };
+
+  const markUnavailable = (slotKey: string, reason: string): void => {
+    resolvedOutcomes.set(slotKey, {
+      included: false,
+      placeholder: `[image unavailable: ${reason}]`,
+    });
+    scope?.slots.set(slotKey, { status: "unavailable", reason });
+  };
+
+  const markIncluded = (
+    ref: ImagePartRef,
+    result: Extract<ImageDownloadResult, { ok: true }>,
+  ): void => {
+    trackIncluded(ref.attachment.fileUniqueId, result.byteLength);
+    resolvedOutcomes.set(ref.slotKey, {
+      included: true,
+      dataUrl: result.dataUrl,
+    });
+    scope?.slots.set(ref.slotKey, {
+      status: "included",
+      byteLength: result.byteLength,
+      fileUniqueId: ref.attachment.fileUniqueId,
+    });
+  };
+
   const uncommittedRefs: ImagePartRef[] = [];
 
   // Phase 1: Replay committed prefix state (when scoped prefix cache is provided).
   if (scope) {
     if (isIncrementalTail) {
       for (const [slotKey, committed] of scope.slots.entries()) {
-        if (currentSlotKeys.has(slotKey) || committed.status !== "included") {
-          continue;
+        if (!currentSlotKeys.has(slotKey) && committed.status === "included") {
+          trackIncluded(committed.fileUniqueId, committed.byteLength);
         }
-        usedImages += 1;
-        usedBytes += committed.byteLength;
-        includedFileUniqueIds.add(committed.fileUniqueId);
       }
       for (const entries of scope.tailReattachmentsByMsgIndex.values()) {
         for (const entry of entries) {
-          if (entry.status !== "included") {
-            continue;
+          if (entry.status === "included") {
+            trackIncluded(entry.attachment.fileUniqueId, entry.byteLength ?? 0);
           }
-          usedImages += 1;
-          usedBytes += entry.byteLength ?? 0;
-          includedFileUniqueIds.add(entry.attachment.fileUniqueId);
         }
       }
     }
 
-    const committedIncludedToReplay: Array<{
-      ref: ImagePartRef;
-      committed: Extract<CommittedImageSlot, { status: "included" }>;
-    }> = [];
-
+    const committedIncludedToReplay: ImagePartRef[] = [];
     for (const ref of allImages) {
       const committed = scope.slots.get(ref.slotKey);
       if (!committed) {
         uncommittedRefs.push(ref);
-        continue;
-      }
-      if (committed.status === "omitted") {
+      } else if (committed.status === "omitted") {
         resolvedOutcomes.set(ref.slotKey, {
           included: false,
           placeholder: "[image omitted]",
@@ -1531,36 +1482,27 @@ export async function resolvePromptMessagesForAgent(
           placeholder: `[image unavailable: ${committed.reason}]`,
         });
       } else {
-        committedIncludedToReplay.push({ ref, committed });
+        committedIncludedToReplay.push(ref);
       }
     }
 
     for (let i = 0; i < committedIncludedToReplay.length; i += concurrency) {
       const batch = committedIncludedToReplay.slice(i, i + concurrency);
       const results = await Promise.all(
-        batch.map(async (item) => ({
-          item,
-          result: await getDownload(item.ref.attachment),
+        batch.map(async (ref) => ({
+          ref,
+          result: await getDownload(ref.attachment),
         })),
       );
-      for (const { item, result } of results) {
+      for (const { ref, result } of results) {
         if (result.ok) {
-          usedImages += 1;
-          usedBytes += result.byteLength;
-          includedFileUniqueIds.add(item.ref.attachment.fileUniqueId);
-          resolvedOutcomes.set(item.ref.slotKey, {
+          trackIncluded(ref.attachment.fileUniqueId, result.byteLength);
+          resolvedOutcomes.set(ref.slotKey, {
             included: true,
             dataUrl: result.dataUrl,
           });
         } else {
-          scope.slots.set(item.ref.slotKey, {
-            status: "unavailable",
-            reason: result.reason,
-          });
-          resolvedOutcomes.set(item.ref.slotKey, {
-            included: false,
-            placeholder: `[image unavailable: ${result.reason}]`,
-          });
+          markUnavailable(ref.slotKey, result.reason);
         }
       }
     }
@@ -1585,9 +1527,7 @@ export async function resolvePromptMessagesForAgent(
           }
           const result = await getDownload(entry.attachment);
           if (result.ok) {
-            usedImages += 1;
-            usedBytes += result.byteLength;
-            includedFileUniqueIds.add(entry.attachment.fileUniqueId);
+            trackIncluded(entry.attachment.fileUniqueId, result.byteLength);
             resolvedList.push({
               label: "[replied photo]",
               dataUrl: result.dataUrl,
@@ -1640,80 +1580,17 @@ export async function resolvePromptMessagesForAgent(
   ];
 
   let cursor = 0;
-  if (maxTotalBytes > 0 && maxImages > 0) {
-    while (
-      cursor < uncommittedQueue.length &&
-      usedImages < maxImages &&
-      usedBytes < maxTotalBytes
-    ) {
-      const batchSize = Math.min(concurrency, maxImages - usedImages);
-      const batch = uncommittedQueue.slice(cursor, cursor + batchSize);
-      cursor += batch.length;
-
-      const results = await Promise.all(
-        batch.map(async (ref) => ({
-          ref,
-          result: await getDownload(ref.attachment),
-        })),
-      );
-
-      for (const { ref, result } of results) {
-        if (!result.ok) {
-          resolvedOutcomes.set(ref.slotKey, {
-            included: false,
-            placeholder: `[image unavailable: ${result.reason}]`,
-          });
-          scope?.slots.set(ref.slotKey, {
-            status: "unavailable",
-            reason: result.reason,
-          });
-          continue;
-        }
-
-        if (
-          usedImages >= maxImages ||
-          usedBytes + result.byteLength > maxTotalBytes
-        ) {
-          resolvedOutcomes.set(ref.slotKey, {
-            included: false,
-            placeholder: "[image omitted]",
-          });
-          scope?.slots.set(ref.slotKey, { status: "omitted" });
-          continue;
-        }
-
-        usedImages += 1;
-        usedBytes += result.byteLength;
-        includedFileUniqueIds.add(ref.attachment.fileUniqueId);
-        resolvedOutcomes.set(ref.slotKey, {
-          included: true,
-          dataUrl: result.dataUrl,
-        });
-        scope?.slots.set(ref.slotKey, {
-          status: "included",
-          byteLength: result.byteLength,
-          fileUniqueId: ref.attachment.fileUniqueId,
-        });
-      }
-    }
-  }
-
-  if (
-    earlierCommittedImages > 0 &&
-    maxTotalBytes > 0 &&
-    maxImages > 0 &&
-    usedImages >= maxImages &&
-    usedBytes < maxTotalBytes
-  ) {
-    while (
-      cursor < tailUncommittedPinned.length &&
-      usedTailBonus < maxTailBonus &&
-      usedBytes < maxTotalBytes
-    ) {
+  const hasByteBudget = (): boolean => usedBytes < maxTotalBytes;
+  const resolveBatchLoop = async (
+    limitCursor: number,
+    getRemainingSlots: () => number,
+    onIncluded?: () => void,
+  ): Promise<void> => {
+    while (cursor < limitCursor && getRemainingSlots() > 0 && hasByteBudget()) {
       const batchSize = Math.min(
         concurrency,
-        maxTailBonus - usedTailBonus,
-        tailUncommittedPinned.length - cursor,
+        getRemainingSlots(),
+        limitCursor - cursor,
       );
       const batch = uncommittedQueue.slice(cursor, cursor + batchSize);
       cursor += batch.length;
@@ -1727,53 +1604,40 @@ export async function resolvePromptMessagesForAgent(
 
       for (const { ref, result } of results) {
         if (!result.ok) {
-          resolvedOutcomes.set(ref.slotKey, {
-            included: false,
-            placeholder: `[image unavailable: ${result.reason}]`,
-          });
-          scope?.slots.set(ref.slotKey, {
-            status: "unavailable",
-            reason: result.reason,
-          });
+          markUnavailable(ref.slotKey, result.reason);
           continue;
         }
-
         if (
-          usedTailBonus >= maxTailBonus ||
+          getRemainingSlots() <= 0 ||
           usedBytes + result.byteLength > maxTotalBytes
         ) {
-          resolvedOutcomes.set(ref.slotKey, {
-            included: false,
-            placeholder: "[image omitted]",
-          });
-          scope?.slots.set(ref.slotKey, { status: "omitted" });
+          markOmitted(ref.slotKey);
           continue;
         }
-
-        usedImages += 1;
-        usedBytes += result.byteLength;
-        usedTailBonus += 1;
-        includedFileUniqueIds.add(ref.attachment.fileUniqueId);
-        resolvedOutcomes.set(ref.slotKey, {
-          included: true,
-          dataUrl: result.dataUrl,
-        });
-        scope?.slots.set(ref.slotKey, {
-          status: "included",
-          byteLength: result.byteLength,
-          fileUniqueId: ref.attachment.fileUniqueId,
-        });
+        markIncluded(ref, result);
+        onIncluded?.();
       }
+    }
+  };
+
+  if (maxTotalBytes > 0 && maxImages > 0) {
+    await resolveBatchLoop(
+      uncommittedQueue.length,
+      () => maxImages - usedImages,
+    );
+    if (earlierCommittedImages > 0 && usedImages >= maxImages) {
+      await resolveBatchLoop(
+        tailUncommittedPinned.length,
+        () => maxTailBonus - usedTailBonus,
+        () => {
+          usedTailBonus += 1;
+        },
+      );
     }
   }
 
   for (let i = cursor; i < uncommittedQueue.length; i += 1) {
-    const ref = uncommittedQueue[i]!;
-    resolvedOutcomes.set(ref.slotKey, {
-      included: false,
-      placeholder: "[image omitted]",
-    });
-    scope?.slots.set(ref.slotKey, { status: "omitted" });
+    markOmitted(uncommittedQueue[i]!.slotKey);
   }
 
   // Phase 3: Re-attach reply-pinned earlier images that were not included at the tail message.
@@ -1813,10 +1677,8 @@ export async function resolvePromptMessagesForAgent(
         list.push({ label: "[replied photo]", dataUrl: result.dataUrl });
         tailReattachments.set(lastUserMsgIndex, list);
 
-        usedImages += 1;
-        usedBytes += result.byteLength;
+        trackIncluded(ref.attachment.fileUniqueId, result.byteLength);
         usedTailBonus += 1;
-        includedFileUniqueIds.add(ref.attachment.fileUniqueId);
 
         if (scope) {
           const persisted =

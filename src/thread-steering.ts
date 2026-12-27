@@ -64,33 +64,11 @@ interface ThreadState<TItem> {
  * unabsorbed passive messages and other authors' triggers.
  */
 export class ThreadSteeringCoordinator<TItem> {
-  private readonly withThreadLock: ThreadLockRunner;
-  private readonly trackTask:
-    ((promise: Promise<void>) => Promise<void>) | undefined;
-  private readonly classify: (
-    threadKey: string,
-    item: TItem,
-  ) => TriggerClassification;
-  private readonly onPassive: (
-    threadKey: string,
-    item: TItem,
-  ) => Promise<void> | void;
-  private readonly onTurn: (
-    threadKey: string,
-    initialBatch: readonly BatchEntry<TItem>[],
-    handle: ThreadTurnHandle<TItem>,
-  ) => Promise<void>;
-  private readonly onDetachedError:
-    ((threadKey: string, error: unknown) => void) | undefined;
+  private readonly options: ThreadSteeringCoordinatorOptions<TItem>;
   private readonly threads = new Map<string, ThreadState<TItem>>();
 
   constructor(options: ThreadSteeringCoordinatorOptions<TItem>) {
-    this.withThreadLock = options.withThreadLock;
-    this.trackTask = options.trackTask;
-    this.classify = options.classify;
-    this.onPassive = options.onPassive;
-    this.onTurn = options.onTurn;
-    this.onDetachedError = options.onDetachedError;
+    this.options = options;
   }
 
   enqueue(threadKey: string, item: TItem): Promise<void> {
@@ -101,31 +79,23 @@ export class ThreadSteeringCoordinator<TItem> {
       reject = rej;
     });
 
-    const node: QueueNode<TItem> = {
-      item,
-      resolve,
-      reject,
-      settled,
-    };
-
     let state = this.threads.get(threadKey);
     if (!state) {
       state = { pending: [], workerPromise: null };
       this.threads.set(threadKey, state);
     }
-    state.pending.push(node);
+    state.pending.push({ item, resolve, reject, settled });
 
     if (state.workerPromise === null) {
       this.startWorker(threadKey, state);
     }
-
     return settled;
   }
 
   enqueueDetached(threadKey: string, item: TItem): void {
     void this.enqueue(threadKey, item).catch((error) => {
-      if (this.onDetachedError) {
-        this.onDetachedError(threadKey, error);
+      if (this.options.onDetachedError) {
+        this.options.onDetachedError(threadKey, error);
       } else {
         console.error(
           `Unhandled error in thread steering worker (${threadKey}):`,
@@ -146,15 +116,10 @@ export class ThreadSteeringCoordinator<TItem> {
 
   async drain(): Promise<void> {
     while (true) {
-      const workers: Promise<void>[] = [];
-      for (const state of this.threads.values()) {
-        if (state.workerPromise !== null) {
-          workers.push(state.workerPromise);
-        }
-      }
-      if (workers.length === 0) {
-        break;
-      }
+      const workers = [...this.threads.values()]
+        .map((s) => s.workerPromise)
+        .filter((p): p is Promise<void> => p !== null);
+      if (workers.length === 0) break;
       await Promise.all(workers);
     }
   }
@@ -164,13 +129,12 @@ export class ThreadSteeringCoordinator<TItem> {
     const run = async (): Promise<void> => {
       try {
         while (state.pending.length > 0) {
-          await this.withThreadLock(threadKey, async () => {
-            await this.processNextUnit(threadKey, state);
-          });
+          await this.options.withThreadLock(threadKey, () =>
+            this.processNextUnit(threadKey, state),
+          );
         }
       } catch (error) {
-        const remaining = state.pending.splice(0);
-        for (const node of remaining) {
+        for (const node of state.pending.splice(0)) {
           node.reject(error);
         }
       } finally {
@@ -185,7 +149,7 @@ export class ThreadSteeringCoordinator<TItem> {
       }
     };
 
-    tracked = this.trackTask ? this.trackTask(run()) : run();
+    tracked = this.options.trackTask ? this.options.trackTask(run()) : run();
     state.workerPromise = tracked;
   }
 
@@ -199,7 +163,7 @@ export class ThreadSteeringCoordinator<TItem> {
       const head = state.pending[0]!;
       let classification: TriggerClassification;
       try {
-        classification = this.classify(threadKey, head.item);
+        classification = this.options.classify(threadKey, head.item);
       } catch (error) {
         state.pending.shift();
         head.reject(error);
@@ -211,7 +175,7 @@ export class ThreadSteeringCoordinator<TItem> {
       }
       state.pending.shift();
       try {
-        await this.onPassive(threadKey, head.item);
+        await this.options.onPassive(threadKey, head.item);
         head.resolve();
       } catch (error) {
         head.reject(error);
@@ -225,80 +189,79 @@ export class ThreadSteeringCoordinator<TItem> {
     const firstNode = state.pending.shift()!;
     const activeSenderId = firstTriggerClass.senderId;
     const turnNodes: QueueNode<TItem>[] = [firstNode];
-    const initialBatch: BatchEntry<TItem>[] = [
-      {
-        item: firstNode.item,
-        isTrigger: true,
-        senderId: activeSenderId,
-      },
-    ];
-
-    if (activeSenderId !== undefined) {
-      const coalesced = this.extractPreLlmBatch(
+    const absorbPreLlm = (): BatchEntry<TItem>[] => {
+      if (activeSenderId === undefined) return [];
+      const extracted = this.extractPreLlmBatch(
         threadKey,
         state,
         activeSenderId,
       );
-      for (const entry of coalesced) {
-        turnNodes.push(entry.node);
-        initialBatch.push({
-          item: entry.node.item,
-          isTrigger: entry.isTrigger,
-          senderId: entry.senderId,
-        });
-      }
-    }
+      return extracted.map(({ node, isTrigger, senderId }) => {
+        turnNodes.push(node);
+        return { item: node.item, isTrigger, senderId };
+      });
+    };
+
+    const initialBatch: BatchEntry<TItem>[] = [
+      { item: firstNode.item, isTrigger: true, senderId: activeSenderId },
+      ...absorbPreLlm(),
+    ];
 
     let turnActive = true;
     const handle: ThreadTurnHandle<TItem> = {
       threadKey,
       activeSenderId,
-      takePreLlmBatch: () => {
-        if (!turnActive || activeSenderId === undefined) {
-          return [];
-        }
-        const extra = this.extractPreLlmBatch(threadKey, state, activeSenderId);
-        const batch: BatchEntry<TItem>[] = [];
-        for (const entry of extra) {
-          turnNodes.push(entry.node);
-          batch.push({
-            item: entry.node.item,
-            isTrigger: entry.isTrigger,
-            senderId: entry.senderId,
-          });
-        }
-        return batch;
-      },
+      takePreLlmBatch: () => (turnActive ? absorbPreLlm() : []),
       takeSteeringTriggers: () => {
-        if (!turnActive || activeSenderId === undefined) {
-          return [];
-        }
+        if (!turnActive || activeSenderId === undefined) return [];
         const extracted = this.extractSteeringTriggers(
           threadKey,
           state,
           activeSenderId,
         );
-        const items: TItem[] = [];
-        for (const node of extracted) {
-          turnNodes.push(node);
-          items.push(node.item);
-        }
-        return items;
+        turnNodes.push(...extracted);
+        return extracted.map((node) => node.item);
       },
     };
 
     try {
-      await this.onTurn(threadKey, initialBatch, handle);
+      await this.options.onTurn(threadKey, initialBatch, handle);
       turnActive = false;
-      for (const node of turnNodes) {
-        node.resolve();
-      }
+      for (const node of turnNodes) node.resolve();
     } catch (error) {
       turnActive = false;
-      for (const node of turnNodes) {
-        node.reject(error);
+      for (const node of turnNodes) node.reject(error);
+    }
+  }
+
+  private scanSameAuthor(
+    threadKey: string,
+    state: ThreadState<TItem>,
+    activeSenderId: number,
+  ): {
+    classifications: TriggerClassification[];
+    matchedTriggerIndices: number[];
+  } {
+    const classifications: TriggerClassification[] = [];
+    const matchedTriggerIndices: number[] = [];
+
+    for (let i = 0; i < state.pending.length; i += 1) {
+      let c: TriggerClassification;
+      try {
+        c = this.options.classify(threadKey, state.pending[i]!.item);
+      } catch {
+        break;
+      }
+      classifications.push(c);
+      if (c.kind === "trigger") {
+        if (c.senderId === activeSenderId) {
+          matchedTriggerIndices.push(i);
+        } else {
+          break;
+        }
       }
     }
+    return { classifications, matchedTriggerIndices };
   }
 
   private extractPreLlmBatch(
@@ -310,38 +273,17 @@ export class ThreadSteeringCoordinator<TItem> {
     isTrigger: boolean;
     senderId?: number | undefined;
   }> {
-    const classifications: TriggerClassification[] = [];
-    let lastSameAuthorTriggerIdx = -1;
+    const { classifications, matchedTriggerIndices } = this.scanSameAuthor(
+      threadKey,
+      state,
+      activeSenderId,
+    );
+    const lastIdx = matchedTriggerIndices.at(-1);
+    if (lastIdx === undefined) return [];
 
-    for (let i = 0; i < state.pending.length; i += 1) {
-      let c: TriggerClassification;
-      try {
-        c = this.classify(threadKey, state.pending[i]!.item);
-      } catch {
-        break;
-      }
-      classifications.push(c);
-      if (c.kind === "trigger") {
-        if (c.senderId === activeSenderId) {
-          lastSameAuthorTriggerIdx = i;
-        } else {
-          break;
-        }
-      }
-    }
-
-    if (lastSameAuthorTriggerIdx < 0) {
-      return [];
-    }
-
-    const spliced = state.pending.splice(0, lastSameAuthorTriggerIdx + 1);
-    return spliced.map((node, index) => {
+    return state.pending.splice(0, lastIdx + 1).map((node, index) => {
       const c = classifications[index]!;
-      return {
-        node,
-        isTrigger: c.kind === "trigger",
-        senderId: c.senderId,
-      };
+      return { node, isTrigger: c.kind === "trigger", senderId: c.senderId };
     });
   }
 
@@ -350,38 +292,18 @@ export class ThreadSteeringCoordinator<TItem> {
     state: ThreadState<TItem>,
     activeSenderId: number,
   ): QueueNode<TItem>[] {
-    const matchedIndices: number[] = [];
+    const { matchedTriggerIndices } = this.scanSameAuthor(
+      threadKey,
+      state,
+      activeSenderId,
+    );
+    if (matchedTriggerIndices.length === 0) return [];
 
-    for (let i = 0; i < state.pending.length; i += 1) {
-      let c: TriggerClassification;
-      try {
-        c = this.classify(threadKey, state.pending[i]!.item);
-      } catch {
-        break;
-      }
-      if (c.kind === "trigger") {
-        if (c.senderId === activeSenderId) {
-          matchedIndices.push(i);
-        } else {
-          break;
-        }
-      }
-    }
-
-    if (matchedIndices.length === 0) {
-      return [];
-    }
-
-    const matchedSet = new Set(matchedIndices);
+    const matchedSet = new Set(matchedTriggerIndices);
     const extracted: QueueNode<TItem>[] = [];
     const remaining: QueueNode<TItem>[] = [];
     for (let i = 0; i < state.pending.length; i += 1) {
-      const node = state.pending[i]!;
-      if (matchedSet.has(i)) {
-        extracted.push(node);
-      } else {
-        remaining.push(node);
-      }
+      (matchedSet.has(i) ? extracted : remaining).push(state.pending[i]!);
     }
     state.pending = remaining;
     return extracted;

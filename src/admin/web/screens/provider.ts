@@ -1,6 +1,9 @@
 import type { AdminModelEndpointInfo } from "../../types.ts";
 import {
   createActionRow,
+  createAddRow,
+  createEmptyRow,
+  createHeaderRefreshButton,
   createRadioRow,
   createSection,
   createToggleRow,
@@ -516,24 +519,12 @@ export function renderProviderScreen(
   );
 
   // Section 2: Available OpenRouter Endpoints
-  const refreshBtn = el(
-    "button",
-    "tg-text-btn",
-    status === "loading" ? "Refreshing…" : "Refresh",
-  );
-  refreshBtn.type = "button";
-  refreshBtn.disabled = status === "loading";
-  refreshBtn.addEventListener("click", () => {
-    haptics.impactLight();
-    void ctx.loadModelEndpoints(modelId, { force: true });
-  });
-
-  const endpointsHeader =
-    endpoints.length > 0 ? `Endpoints (${endpoints.length})` : "Endpoints";
-
   const endpointsSection = createSection({
-    header: endpointsHeader,
-    headerAction: refreshBtn,
+    header:
+      endpoints.length > 0 ? `Endpoints (${endpoints.length})` : "Endpoints",
+    headerAction: createHeaderRefreshButton(status === "loading", () => {
+      void ctx.loadModelEndpoints(modelId, { force: true });
+    }),
     rows: [],
   });
   const endpointsCard = endpointsSection.querySelector(
@@ -549,17 +540,11 @@ export function renderProviderScreen(
       selectProvider,
     );
   } else if (status === "loading") {
-    const loadingRow = el("div", "tg-row tg-row--empty");
-    loadingRow.appendChild(
-      el("span", "tg-row-subtitle", "Loading OpenRouter endpoints…"),
-    );
-    endpointsCard.appendChild(loadingRow);
+    endpointsCard.appendChild(createEmptyRow("Loading OpenRouter endpoints…"));
   } else if (status === "unavailable") {
-    const unavailableRow = el("div", "tg-row tg-row--empty");
-    unavailableRow.appendChild(
-      el("span", "tg-row-subtitle", "OpenRouter endpoints are unavailable."),
+    endpointsCard.appendChild(
+      createEmptyRow("OpenRouter endpoints are unavailable."),
     );
-    endpointsCard.appendChild(unavailableRow);
 
     const retryRow = el("div", "tg-section-footer-row");
     retryRow.appendChild(
@@ -577,81 +562,49 @@ export function renderProviderScreen(
     retryRow.appendChild(retryBtn);
     endpointsSection.appendChild(retryRow);
   } else {
-    const emptyRow = el("div", "tg-row tg-row--empty");
-    emptyRow.appendChild(
-      el(
-        "span",
-        "tg-row-subtitle",
-        "No selectable endpoints reported for this model.",
-      ),
+    endpointsCard.appendChild(
+      createEmptyRow("No selectable endpoints reported for this model."),
     );
-    endpointsCard.appendChild(emptyRow);
   }
 
   container.appendChild(endpointsSection);
 
   // Section 3: Manual / Base Provider Slug
-  const manualRow = el("div", "tg-row tg-add-row");
-  const slugInput = el(
-    "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-      customSlugError || ctx.errors[providerKey]
-        ? " tg-inline-input--error"
-        : ""
-    }`,
-  );
-  slugInput.type = "text";
-  slugInput.value = customSlugDraft;
-  slugInput.placeholder = "modelrun or deepinfra/fp8";
-  slugInput.autocomplete = "off";
-  slugInput.autocapitalize = "off";
-  slugInput.spellcheck = false;
-  slugInput.dataset.fieldKey = providerKey;
-
-  const pinBtn = el("button", "tg-primary-btn-sm", "Pin");
-  pinBtn.type = "button";
-  pinBtn.disabled = customSlugDraft.trim().length === 0;
-
-  const submitCustomSlug = (): void => {
-    const trimmed = slugInput.value.trim();
-    if (!trimmed) {
-      customSlugError = "Enter a provider slug.";
-      ctx.rerender();
-      return;
-    }
-    if (trimmed.length > 120 || /\s/.test(trimmed)) {
-      customSlugError = "Provider slug must not contain spaces.";
-      ctx.rerender();
-      return;
-    }
-    customSlugDraft = "";
-    customSlugError = null;
-    haptics.selection();
-    ctx.updateDraft(providerKey, trimmed, {
-      rerender: true,
-      save: "immediate",
-    });
-  };
-
-  slugInput.addEventListener("input", () => {
-    customSlugDraft = slugInput.value;
-    pinBtn.disabled = customSlugDraft.trim().length === 0;
-    if (customSlugError) {
+  const { row: manualRow } = createAddRow({
+    value: customSlugDraft,
+    placeholder: "modelrun or deepinfra/fp8",
+    buttonLabel: "Pin",
+    fieldKey: providerKey,
+    error: Boolean(customSlugError || ctx.errors[providerKey]),
+    disableSubmitWhenEmpty: true,
+    onInput: (value) => {
+      customSlugDraft = value;
+      if (customSlugError) {
+        customSlugError = null;
+        ctx.rerender();
+      }
+    },
+    onSubmit: (value) => {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        customSlugError = "Enter a provider slug.";
+        ctx.rerender();
+        return;
+      }
+      if (trimmed.length > 120 || /\s/.test(trimmed)) {
+        customSlugError = "Provider slug must not contain spaces.";
+        ctx.rerender();
+        return;
+      }
+      customSlugDraft = "";
       customSlugError = null;
-      ctx.rerender();
-    }
+      haptics.selection();
+      ctx.updateDraft(providerKey, trimmed, {
+        rerender: true,
+        save: "immediate",
+      });
+    },
   });
-
-  slugInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
-      event.preventDefault();
-      submitCustomSlug();
-    }
-  });
-
-  pinBtn.addEventListener("click", submitCustomSlug);
-
-  manualRow.append(slugInput, pinBtn);
 
   container.appendChild(
     createSection({

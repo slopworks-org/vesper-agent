@@ -1,5 +1,6 @@
-import type { Database, Statement } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { isPlainRecord, normalizeOptionalText } from "./sqlite-helpers.ts";
 
 export type McpToolAccessMode = "all" | "allowlist" | "blocklist";
 type McpServerStatus = "unknown" | "ok" | "error";
@@ -39,16 +40,7 @@ export interface CreateMcpServerInput {
   toolList?: readonly string[] | undefined;
 }
 
-export interface UpdateMcpServerInput {
-  name?: string | undefined;
-  url?: string | undefined;
-  authHeaderName?: string | null | undefined;
-  authHeaderValue?: string | null | undefined;
-  enabled?: boolean | undefined;
-  timeoutMs?: number | undefined;
-  toolAccessMode?: McpToolAccessMode | undefined;
-  toolList?: readonly string[] | undefined;
-}
+export type UpdateMcpServerInput = Partial<CreateMcpServerInput>;
 
 export type McpDiscoveryResult =
   { ok: true; tools: readonly McpCachedTool[] } | { ok: false; error: string };
@@ -86,6 +78,32 @@ interface McpServerRow {
   updated_at: number;
 }
 
+type InsertMcpParams = [
+  string,
+  string,
+  string,
+  string | null,
+  string | null,
+  number,
+  number,
+  McpToolAccessMode,
+  string,
+  number,
+];
+type UpdateMcpParams = [
+  string,
+  string,
+  string | null,
+  string | null,
+  number,
+  number,
+  McpToolAccessMode,
+  string,
+  number,
+  number,
+  string,
+];
+
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 60_000;
@@ -109,13 +127,8 @@ const VALID_ACCESS_MODES = new Set<McpToolAccessMode>([
 ]);
 
 export function maskSecret(value: string | null): string | null {
-  if (value === null || value.length === 0) {
-    return null;
-  }
-  if (value.length <= 6) {
-    return "••••";
-  }
-  return `••••${value.slice(-4)}`;
+  if (!value) return null;
+  return value.length <= 6 ? "••••" : `••••${value.slice(-4)}`;
 }
 
 function validateName(raw: string): string {
@@ -129,10 +142,9 @@ function validateName(raw: string): string {
 }
 
 function validateUrl(raw: string): string {
-  const trimmed = raw.trim();
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(raw.trim());
   } catch {
     throw new McpValidationError(`Invalid MCP server URL: "${raw}".`);
   }
@@ -164,13 +176,8 @@ function validateTimeoutMs(value: number | undefined): number {
 }
 
 function validateAuthHeaderName(raw: string | null | undefined): string | null {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
+  const trimmed = normalizeOptionalText(raw);
+  if (trimmed === null) return null;
   if (trimmed.length > 128 || !HEADER_NAME_REGEX.test(trimmed)) {
     throw new McpValidationError(
       `Invalid authHeaderName "${raw}": only letters, digits, and hyphens are allowed.`,
@@ -187,13 +194,8 @@ function validateAuthHeaderName(raw: string | null | undefined): string | null {
 function validateAuthHeaderValue(
   raw: string | null | undefined,
 ): string | null {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
+  const trimmed = normalizeOptionalText(raw);
+  if (trimmed === null) return null;
   if (/[\r\n]/.test(trimmed)) {
     throw new McpValidationError(
       "authHeaderValue must not contain CR or LF characters.",
@@ -215,16 +217,12 @@ function validateToolAccessMode(
 }
 
 function validateToolList(list: readonly string[] | undefined): string[] {
-  if (!list) {
-    return [];
-  }
+  if (!list) return [];
   const seen = new Set<string>();
   const result: string[] = [];
   for (const rawItem of list) {
     const item = rawItem.trim();
-    if (item.length === 0 || seen.has(item)) {
-      continue;
-    }
+    if (item.length === 0 || seen.has(item)) continue;
     seen.add(item);
     result.push(item);
     if (result.length > MAX_TOOL_LIST_ITEMS) {
@@ -242,72 +240,70 @@ function generateServerId(name: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 32);
-  const prefix = slug.length > 0 ? slug : "mcp";
-  const suffix = randomBytes(3).toString("hex");
-  return `${prefix}-${suffix}`;
+  return `${slug || "mcp"}-${randomBytes(3).toString("hex")}`;
 }
 
 function parseJsonStringArray(raw: string): string[] {
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    return parsed.filter((item): item is string => typeof item === "string");
-  } catch {
-    return [];
-  }
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseCachedTools(raw: string): McpCachedTool[] {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-    const tools: McpCachedTool[] = [];
-    for (const item of parsed) {
-      if (!isPlainRecord(item) || typeof item.name !== "string") {
-        continue;
-      }
-      const entry: McpCachedTool = { name: item.name };
-      if (typeof item.description === "string") {
-        entry.description = item.description;
-      }
-      if (isPlainRecord(item.inputSchema)) {
-        entry.inputSchema = item.inputSchema;
-      }
-      tools.push(entry);
-    }
-    return tools;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : [];
   } catch {
     return [];
   }
 }
 
 function normalizeCachedTools(
-  tools: readonly McpCachedTool[],
+  items: readonly unknown[],
+  trimName = true,
 ): McpCachedTool[] {
-  const normalized: McpCachedTool[] = [];
-  for (const item of tools) {
-    const name = item.name.trim();
-    if (name.length === 0) {
-      continue;
-    }
+  const tools: McpCachedTool[] = [];
+  for (const item of items) {
+    if (!isPlainRecord(item) || typeof item.name !== "string") continue;
+    const name = trimName ? item.name.trim() : item.name;
+    if (trimName && name.length === 0) continue;
     const entry: McpCachedTool = { name };
-    if (item.description !== undefined) {
+    if (typeof item.description === "string") {
       entry.description = item.description;
     }
-    if (item.inputSchema !== undefined && isPlainRecord(item.inputSchema)) {
+    if (isPlainRecord(item.inputSchema)) {
       entry.inputSchema = item.inputSchema;
     }
-    normalized.push(entry);
+    tools.push(entry);
   }
-  return normalized;
+  return tools;
+}
+
+function parseCachedTools(raw: string): McpCachedTool[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? normalizeCachedTools(parsed, false) : [];
+  } catch {
+    return [];
+  }
+}
+
+function validateServerFields(fields: CreateMcpServerInput) {
+  const name = validateName(fields.name);
+  const url = validateUrl(fields.url);
+  const authHeaderName = validateAuthHeaderName(fields.authHeaderName);
+  const authHeaderValue = validateAuthHeaderValue(fields.authHeaderValue);
+  if (authHeaderValue !== null && authHeaderName === null) {
+    throw new McpValidationError(
+      "authHeaderName is required when authHeaderValue is provided.",
+    );
+  }
+  return {
+    name,
+    url,
+    authHeaderName,
+    authHeaderValue,
+    enabled: (fields.enabled ?? true) ? 1 : 0,
+    timeoutMs: validateTimeoutMs(fields.timeoutMs),
+    toolAccessMode: validateToolAccessMode(fields.toolAccessMode),
+    toolListJson: JSON.stringify(validateToolList(fields.toolList)),
+  };
 }
 
 function mapServerRow(row: McpServerRow): StoredMcpServer {
@@ -333,64 +329,7 @@ function mapServerRow(row: McpServerRow): StoredMcpServer {
 export class McpServerStore {
   private readonly db: Database;
   private readonly getNowMs: () => number;
-
-  private readonly selectAllStmt: Statement<McpServerRow, []>;
-  private readonly selectByIdStmt: Statement<McpServerRow, [string]>;
-  private readonly insertStmt: Statement<
-    never,
-    [
-      string,
-      string,
-      string,
-      string | null,
-      string | null,
-      number,
-      number,
-      McpToolAccessMode,
-      string,
-      number,
-      number,
-    ]
-  >;
-  private readonly updateStmt: Statement<
-    never,
-    [
-      string,
-      string,
-      string | null,
-      string | null,
-      number,
-      number,
-      McpToolAccessMode,
-      string,
-      number,
-      string,
-    ]
-  >;
-  private readonly updateResetDiscoveryStmt: Statement<
-    never,
-    [
-      string,
-      string,
-      string | null,
-      string | null,
-      number,
-      number,
-      McpToolAccessMode,
-      string,
-      number,
-      string,
-    ]
-  >;
-  private readonly deleteStmt: Statement<never, [string]>;
-  private readonly recordDiscoveryOkStmt: Statement<
-    never,
-    [string, number, number, string]
-  >;
-  private readonly recordDiscoveryErrStmt: Statement<
-    never,
-    [string, number, number, string]
-  >;
+  private readonly stmts: ReturnType<McpServerStore["prepareStatements"]>;
 
   constructor(db: Database, getNowMs: () => number = () => Date.now()) {
     this.db = db;
@@ -416,209 +355,139 @@ export class McpServerStore {
       );
     `);
 
-    this.selectAllStmt = this.db.prepare(
-      "SELECT * FROM mcp_servers ORDER BY created_at ASC, id ASC",
-    );
-    this.selectByIdStmt = this.db.prepare(
-      "SELECT * FROM mcp_servers WHERE id = ?",
-    );
-    this.insertStmt = this.db.prepare(`
-      INSERT INTO mcp_servers (
-        id,
-        name,
-        url,
-        auth_header_name,
-        auth_header_value,
-        enabled,
-        timeout_ms,
-        tool_access_mode,
-        tool_list_json,
-        cached_tools_json,
-        last_status,
-        last_error,
-        last_checked_at,
-        created_at,
-        updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', NULL, NULL, ?, ?)
-    `);
-    this.updateStmt = this.db.prepare(`
-      UPDATE mcp_servers
-      SET
-        name = ?,
-        url = ?,
-        auth_header_name = ?,
-        auth_header_value = ?,
-        enabled = ?,
-        timeout_ms = ?,
-        tool_access_mode = ?,
-        tool_list_json = ?,
-        updated_at = ?
-      WHERE id = ?
-    `);
-    this.updateResetDiscoveryStmt = this.db.prepare(`
-      UPDATE mcp_servers
-      SET
-        name = ?,
-        url = ?,
-        auth_header_name = ?,
-        auth_header_value = ?,
-        enabled = ?,
-        timeout_ms = ?,
-        tool_access_mode = ?,
-        tool_list_json = ?,
-        cached_tools_json = '[]',
-        last_status = 'unknown',
-        last_error = NULL,
-        last_checked_at = NULL,
-        updated_at = ?
-      WHERE id = ?
-    `);
-    this.deleteStmt = this.db.prepare("DELETE FROM mcp_servers WHERE id = ?");
-    this.recordDiscoveryOkStmt = this.db.prepare(`
-      UPDATE mcp_servers
-      SET
-        cached_tools_json = ?,
-        last_status = 'ok',
-        last_error = NULL,
-        last_checked_at = ?,
-        updated_at = ?
-      WHERE id = ?
-    `);
-    this.recordDiscoveryErrStmt = this.db.prepare(`
-      UPDATE mcp_servers
-      SET
-        last_status = 'error',
-        last_error = ?,
-        last_checked_at = ?,
-        updated_at = ?
-      WHERE id = ?
-    `);
+    this.stmts = this.prepareStatements(db);
+  }
+
+  private prepareStatements(db: Database) {
+    return {
+      selectAll: db.prepare<McpServerRow, []>(
+        "SELECT * FROM mcp_servers ORDER BY created_at ASC, id ASC",
+      ),
+      selectById: db.prepare<McpServerRow, [string]>(
+        "SELECT * FROM mcp_servers WHERE id = ?",
+      ),
+      insert: db.prepare<McpServerRow, InsertMcpParams>(`
+        INSERT INTO mcp_servers (
+          id, name, url, auth_header_name, auth_header_value,
+          enabled, timeout_ms, tool_access_mode, tool_list_json,
+          cached_tools_json, last_status, last_error, last_checked_at,
+          created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '[]', 'unknown', NULL, NULL, ?10, ?10)
+        RETURNING *
+      `),
+      update: db.prepare<McpServerRow, UpdateMcpParams>(`
+        UPDATE mcp_servers
+        SET
+          name = ?1, url = ?2, auth_header_name = ?3, auth_header_value = ?4,
+          enabled = ?5, timeout_ms = ?6, tool_access_mode = ?7, tool_list_json = ?8,
+          cached_tools_json = CASE WHEN ?9 = 1 THEN '[]' ELSE cached_tools_json END,
+          last_status = CASE WHEN ?9 = 1 THEN 'unknown' ELSE last_status END,
+          last_error = CASE WHEN ?9 = 1 THEN NULL ELSE last_error END,
+          last_checked_at = CASE WHEN ?9 = 1 THEN NULL ELSE last_checked_at END,
+          updated_at = ?10
+        WHERE id = ?11
+        RETURNING *
+      `),
+      delete: db.prepare<never, [string]>(
+        "DELETE FROM mcp_servers WHERE id = ?",
+      ),
+      recordDiscoveryOk: db.prepare<McpServerRow, [string, number, string]>(`
+        UPDATE mcp_servers
+        SET cached_tools_json = ?1, last_status = 'ok', last_error = NULL,
+            last_checked_at = ?2, updated_at = ?2
+        WHERE id = ?3 RETURNING *
+      `),
+      recordDiscoveryErr: db.prepare<McpServerRow, [string, number, string]>(`
+        UPDATE mcp_servers
+        SET last_status = 'error', last_error = ?1,
+            last_checked_at = ?2, updated_at = ?2
+        WHERE id = ?3 RETURNING *
+      `),
+    };
   }
 
   list(): StoredMcpServer[] {
-    return this.selectAllStmt.all().map(mapServerRow);
+    return this.stmts.selectAll.all().map(mapServerRow);
   }
 
   getById(id: string): StoredMcpServer | null {
-    const row = this.selectByIdStmt.get(id);
+    const row = this.stmts.selectById.get(id);
     return row ? mapServerRow(row) : null;
   }
 
   create(input: CreateMcpServerInput): StoredMcpServer {
-    const name = validateName(input.name);
-    const url = validateUrl(input.url);
-    const authHeaderName = validateAuthHeaderName(input.authHeaderName);
-    const authHeaderValue = validateAuthHeaderValue(input.authHeaderValue);
-    if (authHeaderValue !== null && authHeaderName === null) {
-      throw new McpValidationError(
-        "authHeaderName is required when authHeaderValue is provided.",
-      );
-    }
-    const enabled = input.enabled ?? true;
-    const timeoutMs = validateTimeoutMs(input.timeoutMs);
-    const toolAccessMode = validateToolAccessMode(input.toolAccessMode);
-    const toolList = validateToolList(input.toolList);
+    const v = validateServerFields(input);
     const now = this.getNowMs();
 
     return this.db.transaction(() => {
-      let id = generateServerId(name);
-      while (this.selectByIdStmt.get(id) !== null) {
-        id = generateServerId(name);
+      let id = generateServerId(v.name);
+      while (this.stmts.selectById.get(id) !== null) {
+        id = generateServerId(v.name);
       }
 
-      this.insertStmt.run(
+      const created = this.stmts.insert.get(
         id,
-        name,
-        url,
-        authHeaderName,
-        authHeaderValue,
-        enabled ? 1 : 0,
-        timeoutMs,
-        toolAccessMode,
-        JSON.stringify(toolList),
-        now,
+        v.name,
+        v.url,
+        v.authHeaderName,
+        v.authHeaderValue,
+        v.enabled,
+        v.timeoutMs,
+        v.toolAccessMode,
+        v.toolListJson,
         now,
       );
-
-      const created = this.selectByIdStmt.get(id);
-      if (!created) {
-        throw new Error("Failed to read created MCP server.");
-      }
+      if (!created) throw new Error("Failed to read created MCP server.");
       return mapServerRow(created);
     })();
   }
 
   update(id: string, patch: UpdateMcpServerInput): StoredMcpServer | null {
     const now = this.getNowMs();
-
     return this.db.transaction(() => {
-      const existing = this.selectByIdStmt.get(id);
-      if (!existing) {
-        return null;
-      }
+      const existing = this.stmts.selectById.get(id);
+      if (!existing) return null;
 
-      const name =
-        patch.name !== undefined ? validateName(patch.name) : existing.name;
-      const url =
-        patch.url !== undefined ? validateUrl(patch.url) : existing.url;
-      const authHeaderName =
+      const resolvedHeaderName =
         patch.authHeaderName !== undefined
-          ? validateAuthHeaderName(patch.authHeaderName)
+          ? patch.authHeaderName
           : existing.auth_header_name;
+      const v = validateServerFields({
+        name: patch.name ?? existing.name,
+        url: patch.url ?? existing.url,
+        authHeaderName: resolvedHeaderName,
+        authHeaderValue:
+          patch.authHeaderValue !== undefined
+            ? patch.authHeaderValue
+            : normalizeOptionalText(resolvedHeaderName) === null
+              ? null
+              : existing.auth_header_value,
+        enabled: patch.enabled ?? existing.enabled === 1,
+        timeoutMs: patch.timeoutMs ?? existing.timeout_ms,
+        toolAccessMode: patch.toolAccessMode ?? existing.tool_access_mode,
+        toolList:
+          patch.toolList ?? parseJsonStringArray(existing.tool_list_json),
+      });
 
-      let authHeaderValue: string | null;
-      if (patch.authHeaderValue === undefined) {
-        authHeaderValue =
-          authHeaderName === null ? null : existing.auth_header_value;
-      } else {
-        authHeaderValue = validateAuthHeaderValue(patch.authHeaderValue);
-      }
-
-      if (authHeaderValue !== null && authHeaderName === null) {
-        throw new McpValidationError(
-          "authHeaderName is required when authHeaderValue is provided.",
-        );
-      }
-
-      const enabled =
-        patch.enabled !== undefined ? patch.enabled : existing.enabled === 1;
-      const timeoutMs =
-        patch.timeoutMs !== undefined
-          ? validateTimeoutMs(patch.timeoutMs)
-          : existing.timeout_ms;
-      const toolAccessMode =
-        patch.toolAccessMode !== undefined
-          ? validateToolAccessMode(patch.toolAccessMode)
-          : existing.tool_access_mode;
-      const toolList =
-        patch.toolList !== undefined
-          ? validateToolList(patch.toolList)
-          : parseJsonStringArray(existing.tool_list_json);
-
-      const stmt =
-        url !== existing.url ? this.updateResetDiscoveryStmt : this.updateStmt;
-      stmt.run(
-        name,
-        url,
-        authHeaderName,
-        authHeaderValue,
-        enabled ? 1 : 0,
-        timeoutMs,
-        toolAccessMode,
-        JSON.stringify(toolList),
+      const updated = this.stmts.update.get(
+        v.name,
+        v.url,
+        v.authHeaderName,
+        v.authHeaderValue,
+        v.enabled,
+        v.timeoutMs,
+        v.toolAccessMode,
+        v.toolListJson,
+        v.url !== existing.url ? 1 : 0,
         now,
         id,
       );
-
-      const updated = this.selectByIdStmt.get(id);
       return updated ? mapServerRow(updated) : null;
     })();
   }
 
   delete(id: string): boolean {
-    const result = this.deleteStmt.run(id);
-    return result.changes > 0;
+    return this.stmts.delete.run(id).changes > 0;
   }
 
   recordDiscoveryResult(
@@ -626,29 +495,18 @@ export class McpServerStore {
     result: McpDiscoveryResult,
   ): StoredMcpServer | null {
     const now = this.getNowMs();
-
-    return this.db.transaction(() => {
-      const existing = this.selectByIdStmt.get(id);
-      if (!existing) {
-        return null;
-      }
-
-      if (result.ok) {
-        const normalized = normalizeCachedTools(result.tools);
-        this.recordDiscoveryOkStmt.run(
-          JSON.stringify(normalized),
+    const updated = result.ok
+      ? this.stmts.recordDiscoveryOk.get(
+          JSON.stringify(normalizeCachedTools(result.tools)),
           now,
+          id,
+        )
+      : this.stmts.recordDiscoveryErr.get(
+          normalizeOptionalText(result.error) ?? "Unknown MCP discovery error.",
           now,
           id,
         );
-      } else {
-        const message = result.error.trim() || "Unknown MCP discovery error.";
-        this.recordDiscoveryErrStmt.run(message, now, now, id);
-      }
-
-      const updated = this.selectByIdStmt.get(id);
-      return updated ? mapServerRow(updated) : null;
-    })();
+    return updated ? mapServerRow(updated) : null;
   }
 
   getSummary(): McpServerSummary {
@@ -657,19 +515,12 @@ export class McpServerStore {
     let healthyCount = 0;
     let errorCount = 0;
     let cachedToolCount = 0;
-
-    for (const server of servers) {
-      if (server.enabled) {
-        enabledCount++;
-      }
-      if (server.lastStatus === "ok") {
-        healthyCount++;
-      } else if (server.lastStatus === "error") {
-        errorCount++;
-      }
-      cachedToolCount += server.cachedTools.length;
+    for (const s of servers) {
+      if (s.enabled) enabledCount++;
+      if (s.lastStatus === "ok") healthyCount++;
+      else if (s.lastStatus === "error") errorCount++;
+      cachedToolCount += s.cachedTools.length;
     }
-
     return {
       totalCount: servers.length,
       enabledCount,

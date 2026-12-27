@@ -5,6 +5,7 @@ import {
   DEFAULT_TELEGRAM_API_ROOT,
   type FetchLike,
   getErrorDetails,
+  getTelegramErrorCode,
   isStandardTelegramApiRoot,
   readStreamWithLimit,
   sanitizeSecret,
@@ -80,6 +81,12 @@ const MP4_AUDIO_BRANDS = new Set([
   "MP4A",
 ]);
 
+function toNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : undefined;
+}
+
 /**
  * Extracts voice note metadata from a Telegram message (`message.voice` only).
  * Never matches `audio`, `video`, `video_note`, or `document`.
@@ -88,10 +95,8 @@ export function extractVoiceMetadata(
   source: { voice?: Voice | undefined } | undefined,
 ): ExtractedVoiceMetadata | null {
   const voice = source?.voice;
-  if (!voice) {
-    return null;
-  }
   if (
+    !voice ||
     typeof voice.file_id !== "string" ||
     voice.file_id.length === 0 ||
     typeof voice.file_unique_id !== "string" ||
@@ -100,29 +105,42 @@ export function extractVoiceMetadata(
     return null;
   }
 
-  const duration =
-    typeof voice.duration === "number" &&
-    Number.isFinite(voice.duration) &&
-    voice.duration >= 0
-      ? Math.floor(voice.duration)
-      : 0;
-
   return {
     fileId: voice.file_id,
     fileUniqueId: voice.file_unique_id,
-    duration,
-    fileSize:
-      typeof voice.file_size === "number" &&
-      Number.isFinite(voice.file_size) &&
-      voice.file_size >= 0
-        ? Math.floor(voice.file_size)
-        : undefined,
+    duration: toNonNegativeInt(voice.duration) ?? 0,
+    fileSize: toNonNegativeInt(voice.file_size),
     mimeType:
       typeof voice.mime_type === "string" && voice.mime_type.trim().length > 0
         ? voice.mime_type.trim()
         : undefined,
   };
 }
+
+function hasBytesAt(
+  bytes: Uint8Array,
+  offset: number,
+  signature: readonly number[],
+): boolean {
+  if (bytes.length < offset + signature.length) {
+    return false;
+  }
+  for (let i = 0; i < signature.length; i += 1) {
+    if (bytes[offset + i] !== signature[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const AUDIO_FORMATS: Record<SupportedAudioFormat, DetectedAudioFormat> = {
+  ogg: { format: "ogg", mimeType: "audio/ogg", fileName: "voice.ogg" },
+  wav: { format: "wav", mimeType: "audio/wav", fileName: "voice.wav" },
+  flac: { format: "flac", mimeType: "audio/flac", fileName: "voice.flac" },
+  mp3: { format: "mp3", mimeType: "audio/mpeg", fileName: "voice.mp3" },
+  m4a: { format: "m4a", mimeType: "audio/mp4", fileName: "voice.m4a" },
+  webm: { format: "webm", mimeType: "audio/webm", fileName: "voice.webm" },
+};
 
 /**
  * Detects supported audio formats strictly by container magic bytes.
@@ -132,89 +150,33 @@ export function detectAudioFormat(
   bytes: Uint8Array,
 ): DetectedAudioFormat | null {
   // OGG ("OggS")
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x4f &&
-    bytes[1] === 0x67 &&
-    bytes[2] === 0x67 &&
-    bytes[3] === 0x53
-  ) {
-    return {
-      format: "ogg",
-      mimeType: "audio/ogg",
-      fileName: "voice.ogg",
-    };
+  if (hasBytesAt(bytes, 0, [0x4f, 0x67, 0x67, 0x53])) {
+    return { ...AUDIO_FORMATS.ogg };
   }
-
   // WAV ("RIFF....WAVE")
   if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x41 &&
-    bytes[10] === 0x56 &&
-    bytes[11] === 0x45
+    hasBytesAt(bytes, 0, [0x52, 0x49, 0x46, 0x46]) &&
+    hasBytesAt(bytes, 8, [0x57, 0x41, 0x56, 0x45])
   ) {
-    return {
-      format: "wav",
-      mimeType: "audio/wav",
-      fileName: "voice.wav",
-    };
+    return { ...AUDIO_FORMATS.wav };
   }
-
   // FLAC ("fLaC")
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x66 &&
-    bytes[1] === 0x4c &&
-    bytes[2] === 0x61 &&
-    bytes[3] === 0x43
-  ) {
-    return {
-      format: "flac",
-      mimeType: "audio/flac",
-      fileName: "voice.flac",
-    };
+  if (hasBytesAt(bytes, 0, [0x66, 0x4c, 0x61, 0x43])) {
+    return { ...AUDIO_FORMATS.flac };
   }
-
   // MP3 (ID3v2 tag or MPEG audio frame sync header)
   if (
-    bytes.length >= 3 &&
-    bytes[0] === 0x49 &&
-    bytes[1] === 0x44 &&
-    bytes[2] === 0x33
+    hasBytesAt(bytes, 0, [0x49, 0x44, 0x33]) ||
+    (bytes.length >= 2 &&
+      bytes[0] === 0xff &&
+      (bytes[1]! & 0xe0) === 0xe0 &&
+      (bytes[1]! & 0x18) !== 0x08 &&
+      (bytes[1]! & 0x06) !== 0x00)
   ) {
-    return {
-      format: "mp3",
-      mimeType: "audio/mpeg",
-      fileName: "voice.mp3",
-    };
+    return { ...AUDIO_FORMATS.mp3 };
   }
-  if (
-    bytes.length >= 2 &&
-    bytes[0] === 0xff &&
-    (bytes[1]! & 0xe0) === 0xe0 &&
-    (bytes[1]! & 0x18) !== 0x08 &&
-    (bytes[1]! & 0x06) !== 0x00
-  ) {
-    return {
-      format: "mp3",
-      mimeType: "audio/mpeg",
-      fileName: "voice.mp3",
-    };
-  }
-
   // M4A / MP4 ISO Base Media ("....ftyp<brand>")
-  if (
-    bytes.length >= 12 &&
-    bytes[4] === 0x66 &&
-    bytes[5] === 0x74 &&
-    bytes[6] === 0x79 &&
-    bytes[7] === 0x70
-  ) {
+  if (bytes.length >= 12 && hasBytesAt(bytes, 4, [0x66, 0x74, 0x79, 0x70])) {
     const brand = String.fromCharCode(
       bytes[8]!,
       bytes[9]!,
@@ -222,48 +184,21 @@ export function detectAudioFormat(
       bytes[11]!,
     );
     if (MP4_AUDIO_BRANDS.has(brand)) {
-      return {
-        format: "m4a",
-        mimeType: "audio/mp4",
-        fileName: "voice.m4a",
-      };
+      return { ...AUDIO_FORMATS.m4a };
     }
   }
-
   // WebM / Matroska EBML header
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === 0x1a &&
-    bytes[1] === 0x45 &&
-    bytes[2] === 0xdf &&
-    bytes[3] === 0xa3
-  ) {
-    return {
-      format: "webm",
-      mimeType: "audio/webm",
-      fileName: "voice.webm",
-    };
+  if (hasBytesAt(bytes, 0, [0x1a, 0x45, 0xdf, 0xa3])) {
+    return { ...AUDIO_FORMATS.webm };
   }
-
   return null;
 }
 
-function getTelegramErrorCode(error: unknown): number | undefined {
-  if (typeof error !== "object" || error === null) {
-    return undefined;
-  }
-  const record = error as Record<string, unknown>;
-  if (typeof record.error_code === "number") {
-    return record.error_code;
-  }
-  if (typeof record.status === "number") {
-    return record.status;
-  }
-  if (typeof record.statusCode === "number") {
-    return record.statusCode;
-  }
-  return undefined;
-}
+const TOO_LARGE_AUDIO_RESULT: AudioDownloadResult = {
+  ok: false,
+  kind: "too_large",
+  reason: "too_large",
+};
 
 /**
  * Creates a lazy Telegram voice downloader with size/timeout guardrails,
@@ -278,12 +213,11 @@ export function createTelegramAudioDownloader(
   );
   const isStandardTelegramApi = isStandardTelegramApiRoot(options.apiRoot);
   const fetchImpl = options.fetchImpl ?? fetch;
-  const getMaxAudioBytes = (): number =>
-    typeof options.maxAudioBytes === "function"
-      ? options.maxAudioBytes()
-      : (options.maxAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES);
   const getEffectiveMaxAudioBytes = (): number => {
-    const configured = getMaxAudioBytes();
+    const configured =
+      typeof options.maxAudioBytes === "function"
+        ? options.maxAudioBytes()
+        : (options.maxAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES);
     return isStandardTelegramApi
       ? Math.min(configured, TELEGRAM_STANDARD_API_MAX_FILE_BYTES)
       : configured;
@@ -293,17 +227,35 @@ export function createTelegramAudioDownloader(
     options.maxConcurrentDownloads ?? DEFAULT_AUDIO_DOWNLOAD_CONCURRENCY,
   );
 
+  const isExceedingLimit = (
+    size: number | undefined,
+    maxAudioBytes: number,
+  ): boolean =>
+    size !== undefined &&
+    (size > maxAudioBytes ||
+      (isStandardTelegramApi && size > TELEGRAM_STANDARD_API_MAX_FILE_BYTES));
+
+  const handleIoError = (
+    error: unknown,
+    action: string,
+    fileUniqueId: string,
+  ): AudioDownloadResult => {
+    const { isTimeout, message } = getErrorDetails(error);
+    const sanitized = sanitizeSecret(message, options.token);
+    console.warn(`Failed to ${action} (${fileUniqueId}): ${sanitized}`);
+    return {
+      ok: false,
+      kind: "transient",
+      reason: isTimeout ? "download timeout" : sanitized || "download failed",
+    };
+  };
+
   const downloadVoice = async (
     voice: Pick<StoredVoice, "fileId" | "fileUniqueId" | "fileSize">,
   ): Promise<AudioDownloadResult> => {
     const maxAudioBytes = getEffectiveMaxAudioBytes();
-    if (
-      voice.fileSize !== undefined &&
-      (voice.fileSize > maxAudioBytes ||
-        (isStandardTelegramApi &&
-          voice.fileSize > TELEGRAM_STANDARD_API_MAX_FILE_BYTES))
-    ) {
-      return { ok: false, kind: "too_large", reason: "too_large" };
+    if (isExceedingLimit(voice.fileSize, maxAudioBytes)) {
+      return { ...TOO_LARGE_AUDIO_RESULT };
     }
 
     let filePath: string | undefined;
@@ -320,7 +272,7 @@ export function createTelegramAudioDownloader(
         `Failed to resolve Telegram voice metadata (${voice.fileUniqueId}): ${sanitized}`,
       );
       if (errorCode === 400 && /file is too big/i.test(sanitized)) {
-        return { ok: false, kind: "too_large", reason: "too_large" };
+        return { ...TOO_LARGE_AUDIO_RESULT };
       }
       if (errorCode === 400 || errorCode === 404) {
         return {
@@ -339,18 +291,11 @@ export function createTelegramAudioDownloader(
     if (!filePath) {
       return { ok: false, kind: "permanent", reason: "missing file path" };
     }
-
-    if (
-      fileSize !== undefined &&
-      (fileSize > maxAudioBytes ||
-        (isStandardTelegramApi &&
-          fileSize > TELEGRAM_STANDARD_API_MAX_FILE_BYTES))
-    ) {
-      return { ok: false, kind: "too_large", reason: "too_large" };
+    if (isExceedingLimit(fileSize, maxAudioBytes)) {
+      return { ...TOO_LARGE_AUDIO_RESULT };
     }
 
-    const normalizedPath = filePath.replace(/^\/+/, "");
-    const downloadUrl = `${baseApiRoot}/file/bot${options.token}/${normalizedPath}`;
+    const downloadUrl = `${baseApiRoot}/file/bot${options.token}/${filePath.replace(/^\/+/, "")}`;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort(new DOMException("Download timed out", "TimeoutError"));
@@ -359,22 +304,9 @@ export function createTelegramAudioDownloader(
     try {
       let response: Response;
       try {
-        response = await fetchImpl(downloadUrl, {
-          signal: controller.signal,
-        });
+        response = await fetchImpl(downloadUrl, { signal: controller.signal });
       } catch (error) {
-        const { isTimeout, message } = getErrorDetails(error);
-        const sanitized = sanitizeSecret(message, options.token);
-        console.warn(
-          `Failed to fetch Telegram voice (${voice.fileUniqueId}): ${sanitized}`,
-        );
-        return {
-          ok: false,
-          kind: "transient",
-          reason: isTimeout
-            ? "download timeout"
-            : sanitized || "download failed",
-        };
+        return handleIoError(error, "fetch Telegram voice", voice.fileUniqueId);
       }
 
       if (!response.ok) {
@@ -405,7 +337,7 @@ export function createTelegramAudioDownloader(
             voice.fileUniqueId,
             options.token,
           );
-          return { ok: false, kind: "too_large", reason: "too_large" };
+          return { ...TOO_LARGE_AUDIO_RESULT };
         }
       }
 
@@ -417,29 +349,18 @@ export function createTelegramAudioDownloader(
             maxAudioBytes,
           );
           if (!streamed.ok) {
-            return { ok: false, kind: "too_large", reason: "too_large" };
+            return { ...TOO_LARGE_AUDIO_RESULT };
           }
           bytes = streamed.bytes;
         } else {
           const raw = new Uint8Array(await response.arrayBuffer());
           if (raw.byteLength > maxAudioBytes) {
-            return { ok: false, kind: "too_large", reason: "too_large" };
+            return { ...TOO_LARGE_AUDIO_RESULT };
           }
           bytes = raw;
         }
       } catch (error) {
-        const { isTimeout, message } = getErrorDetails(error);
-        const sanitized = sanitizeSecret(message, options.token);
-        console.warn(
-          `Failed to read Telegram voice (${voice.fileUniqueId}): ${sanitized}`,
-        );
-        return {
-          ok: false,
-          kind: "transient",
-          reason: isTimeout
-            ? "download timeout"
-            : sanitized || "download failed",
-        };
+        return handleIoError(error, "read Telegram voice", voice.fileUniqueId);
       }
 
       const detected = detectAudioFormat(bytes);

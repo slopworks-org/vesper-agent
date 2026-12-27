@@ -8,6 +8,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { z } from "zod";
 import {
   type AgentImageDetail,
+  type AgentReplyRequest,
   createAgent,
   DEFAULT_MODEL,
   getCoreSystemInstructions,
@@ -16,1087 +17,162 @@ import {
   type ModelClient,
   type SummaryMode,
 } from "./agent.ts";
+import type { AgentReplyTelemetry } from "./reply-telemetry.ts";
 import type {
   ResolvedToolSet,
   ToolExecutionContext,
   ToolRegistry,
 } from "./tools/registry.ts";
 
-describe("createAgent", () => {
-  test("calls OpenRouter model with static instructions, cache parameters, and EasyInputMessage array", async () => {
-    const requests: ModelCallRequest[] = [];
-    const client: ModelClient = {
+function httpError(
+  statusCode: number,
+  message: string,
+  extra?: {
+    headers?: Headers;
+    rawResponse?: { headers: Record<string, string> };
+  },
+): Error & {
+  statusCode: number;
+  headers?: Headers;
+  rawResponse?: { headers: Record<string, string> };
+} {
+  return Object.assign(new Error(message), { statusCode, ...extra });
+}
+
+async function withSilencedWarn<T>(
+  fn: (warnSpy: ReturnType<typeof spyOn<typeof console, "warn">>) => Promise<T>,
+): Promise<T> {
+  const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    return await fn(warnSpy);
+  } finally {
+    warnSpy.mockRestore();
+  }
+}
+
+function makeAgent(
+  client: ModelClient,
+  overrides: Partial<Parameters<typeof createAgent>[0]> = {},
+) {
+  return createAgent(
+    { apiKey: "test-key", model: DEFAULT_MODEL, ...overrides },
+    client,
+  );
+}
+
+function makeSdkAgent(
+  overrides: Partial<Parameters<typeof createAgent>[0]> = {},
+  disableSdkRetry = false,
+) {
+  return makeAgent(
+    new OpenRouter({
+      apiKey: "test-key",
+      ...(disableSdkRetry ? { retryConfig: { strategy: "none" } } : {}),
+    }),
+    overrides,
+  );
+}
+
+function summarizeReq(
+  threadKey: string,
+  content: string,
+  overrides: Partial<
+    Parameters<ReturnType<typeof createAgent>["summarize"]>[0]
+  > = {},
+) {
+  return {
+    mode: "episode" as SummaryMode,
+    threadKey,
+    content,
+    targetChars: 200,
+    ...overrides,
+  };
+}
+
+function mockModelClient(
+  handler: (request: ModelCallRequest, attempt: number) => ModelCallResult,
+): { requests: ModelCallRequest[]; client: ModelClient } {
+  const requests: ModelCallRequest[] = [];
+  let attempt = 0;
+  return {
+    requests,
+    client: {
       callModel(request) {
         requests.push(request);
-        return {
-          async getText() {
-            return "  Привет! Всё отлично.  \n";
-          },
-        };
+        attempt += 1;
+        return handler(request, attempt);
       },
-    };
+    },
+  };
+}
 
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      client,
-    );
+function mockTextClient(
+  handler: (
+    request: ModelCallRequest,
+    attempt: number,
+  ) => string | Promise<string>,
+): { requests: ModelCallRequest[]; client: ModelClient } {
+  return mockModelClient((request, attempt) => ({
+    async getText() {
+      return await handler(request, attempt);
+    },
+  }));
+}
 
-    const answer = await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      botUsername: "vesper_bot",
-      messages: [
-        { role: "user", content: "Андрей: Привет\nБорис: Прив, @vesper_bot" },
+function replyReq(
+  messages: AgentReplyRequest["messages"] | string,
+  overrides: Partial<Omit<AgentReplyRequest, "messages">> = {},
+): AgentReplyRequest {
+  const sessionId = overrides.sessionId ?? "tg:-1001";
+  return {
+    sessionId,
+    cacheKey: overrides.cacheKey ?? `${sessionId}:e1`,
+    messages:
+      typeof messages === "string"
+        ? [{ role: "user", content: messages }]
+        : messages,
+    ...overrides,
+  };
+}
+
+function imageMessage(
+  text: string,
+  imageUrl = "data:image/png;base64,AAA",
+  detail?: AgentImageDetail,
+): AgentReplyRequest["messages"] {
+  return [
+    {
+      role: "user",
+      content: [
+        { type: "text", text },
+        {
+          type: "image",
+          imageUrl,
+          ...(detail !== undefined ? { detail } : {}),
+        },
       ],
-    });
+    },
+  ];
+}
 
-    expect(answer).toBe("Привет! Всё отлично.");
-    expect(requests).toHaveLength(1);
-    const req = requests[0]!;
-    expect(req.model).toBe(DEFAULT_MODEL);
-    expect(req.sessionId).toBe("tg:-1001");
-    expect(req.promptCacheKey).toBe("tg:-1001:e1");
-    expect(req.cacheControl).toEqual({ type: "ephemeral" });
-    expect(req.instructions).toContain("@vesper_bot");
-    expect(req.instructions).toContain("Name: text");
-    expect(req.instructions).toContain("[Conversation memory ...]");
-    expect(req.instructions).toContain("Never prefix your reply");
-    expect(req.input).toEqual([
-      {
-        type: "message",
-        role: "user",
-        content: "Андрей: Привет\nБорис: Прив, @vesper_bot",
-      },
-    ]);
+function jsonErrorResponse(
+  status: number,
+  message: string,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify({ error: { message, code: status } }), {
+    status,
+    headers: { "content-type": "application/json", ...extraHeaders },
   });
-
-  test("keeps instructions deterministic across turns and maps multi-turn messages", async () => {
-    const requests: ModelCallRequest[] = [];
-    const client: ModelClient = {
-      callModel(request) {
-        requests.push(request);
-        return {
-          async getText() {
-            return "42";
-          },
-        };
-      },
-    };
-
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      client,
-    );
-
-    await agent.reply({
-      sessionId: "tg:-1002",
-      cacheKey: "tg:-1002:e1",
-      messages: [{ role: "user", content: "Alice: First question" }],
-    });
-    await agent.reply({
-      sessionId: "tg:-1002",
-      cacheKey: "tg:-1002:e1",
-      messages: [
-        { role: "user", content: "Alice: First question" },
-        { role: "assistant", content: "42" },
-        { role: "user", content: "Bob: Second question" },
-      ],
-    });
-
-    expect(requests).toHaveLength(2);
-    expect(requests[0]!.instructions).toBe(requests[1]!.instructions);
-    expect(requests[0]!.instructions).not.toContain("@");
-    expect(requests[1]!.input).toEqual([
-      { type: "message", role: "user", content: "Alice: First question" },
-      { type: "message", role: "assistant", content: "42" },
-      { type: "message", role: "user", content: "Bob: Second question" },
-    ]);
-  });
-
-  test("summarizes in episode and archive modes with static instructions and compactionModel override", async () => {
-    const requests: ModelCallRequest[] = [];
-    const client: ModelClient = {
-      callModel(request) {
-        requests.push(request);
-        return {
-          async getText() {
-            return `  - summary #${requests.length}  \n`;
-          },
-        };
-      },
-    };
-
-    const agent = createAgent(
-      {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        compactionModel: "google/gemini-2.5-flash-lite",
-      },
-      client,
-    );
-
-    const episodeMode: SummaryMode = "episode";
-    const archiveMode: SummaryMode = "archive";
-
-    const episode1 = await agent.summarize({
-      mode: episodeMode,
-      threadKey: "-1001",
-      content: "Alice: Let's meet at 5pm.\nBob: Sounds good.",
-      targetChars: 400,
-    });
-    const episode2 = await agent.summarize({
-      mode: episodeMode,
-      threadKey: "-1002",
-      content: "Cara: Deploy done.",
-      targetChars: 200,
-    });
-    const archive = await agent.summarize({
-      mode: archiveMode,
-      threadKey: "-1001",
-      content: "(Episode 1)\n- Met at 5pm.",
-      targetChars: 800,
-    });
-
-    expect(episode1).toBe("- summary #1");
-    expect(episode2).toBe("- summary #2");
-    expect(archive).toBe("- summary #3");
-
-    expect(requests).toHaveLength(3);
-    expect(requests[0]!.model).toBe("google/gemini-2.5-flash-lite");
-    expect(requests[0]!.sessionId).toBe("tg:-1001:compact");
-    expect(requests[0]!.promptCacheKey).toBe("tg:compact:episode");
-    expect(requests[0]!.cacheControl).toEqual({ type: "ephemeral" });
-    expect(requests[0]!.reasoning).toEqual({ enabled: false });
-    expect(requests[0]!.input).toEqual([
-      {
-        type: "message",
-        role: "user",
-        content:
-          "Target length: at most ~400 characters.\n\nAlice: Let's meet at 5pm.\nBob: Sounds good.",
-      },
-    ]);
-
-    // Static instructions per mode across different threads for cache hits
-    expect(requests[0]!.instructions).toBe(requests[1]!.instructions);
-    expect(requests[0]!.instructions).toContain("episodic summary");
-
-    expect(requests[2]!.model).toBe("google/gemini-2.5-flash-lite");
-    expect(requests[2]!.sessionId).toBe("tg:-1001:compact");
-    expect(requests[2]!.promptCacheKey).toBe("tg:compact:archive");
-    expect(requests[2]!.cacheControl).toEqual({ type: "ephemeral" });
-    expect(requests[2]!.reasoning).toEqual({ enabled: false });
-    expect(requests[2]!.instructions).not.toBe(requests[0]!.instructions);
-    expect(requests[2]!.instructions).toContain("long-term background summary");
-    expect(requests[2]!.input).toEqual([
-      {
-        type: "message",
-        role: "user",
-        content:
-          "Target length: at most ~800 characters.\n\n(Episode 1)\n- Met at 5pm.",
-      },
-    ]);
-
-    // Falls back to main model when compactionModel is omitted
-    const defaultAgent = createAgent(
-      { apiKey: "test-key", model: "custom/main-model" },
-      client,
-    );
-    await defaultAgent.summarize({
-      mode: "episode",
-      threadKey: "-1003",
-      content: "Alice: Hi",
-      targetChars: 100,
-    });
-    expect(requests[3]!.model).toBe("custom/main-model");
-  });
-
-  test("maps multimodal image parts to input_image and retries without images on vision 400/413/422 errors", async () => {
-    const requests: ModelCallRequest[] = [];
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const detail: AgentImageDetail = "high";
-
-    try {
-      let attempt = 0;
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          attempt += 1;
-          return {
-            async getText() {
-              if (attempt === 1) {
-                const err = new Error("Unsupported image input") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 400;
-                throw err;
-              }
-              return "Fallback answer without image";
-            },
-          };
-        },
-      };
-
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      const reply = await agent.reply({
-        sessionId: "tg:-1009",
-        cacheKey: "tg:-1009:e1",
-        botUsername: "vesper_bot",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Alice: [photo] What is this?" },
-              {
-                type: "image",
-                imageUrl: "data:image/png;base64,SECRETBASE64",
-                detail,
-              },
-            ],
-          },
-        ],
-      });
-
-      expect(reply).toBe("Fallback answer without image");
-      expect(requests).toHaveLength(2);
-      expect(requests[0]!.input).toEqual([
-        {
-          type: "message",
-          role: "user",
-          content: [
-            { type: "input_text", text: "Alice: [photo] What is this?" },
-            {
-              type: "input_image",
-              imageUrl: "data:image/png;base64,SECRETBASE64",
-              detail: "high",
-            },
-          ],
-        },
-      ]);
-      expect(requests[1]!.input).toEqual([
-        {
-          type: "message",
-          role: "user",
-          content: [
-            { type: "input_text", text: "Alice: [photo] What is this?" },
-            {
-              type: "input_text",
-              text: "[image omitted: model could not process attached image]",
-            },
-          ],
-        },
-      ]);
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-      expect(warnSpy.mock.calls[0]?.join(" ")).not.toContain("SECRETBASE64");
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("reads live model, compactionModel, and customInstructions on each call", async () => {
-    const requests: ModelCallRequest[] = [];
-    const client: ModelClient = {
-      callModel(request) {
-        requests.push(request);
-        return {
-          async getText() {
-            return "ok";
-          },
-        };
-      },
-    };
-
-    let live = {
-      model: "model/one",
-      compactionModel: null as string | null,
-      customInstructions: "",
-    };
-
-    const agent = createAgent(
-      {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        getSettings: () => live,
-      },
-      client,
-    );
-
-    await agent.reply({
-      sessionId: "tg:-1",
-      cacheKey: "tg:-1:e1",
-      messages: [{ role: "user", content: "Alice: hi" }],
-    });
-    await agent.summarize({
-      mode: "episode",
-      threadKey: "-1",
-      content: "Alice: hi",
-      targetChars: 100,
-    });
-
-    expect(requests[0]?.model).toBe("model/one");
-    expect(requests[0]?.instructions).not.toContain(
-      "Additional instructions from the bot owner",
-    );
-    expect(requests[1]?.model).toBe("model/one");
-
-    live = {
-      model: "model/two",
-      compactionModel: "model/compact",
-      customInstructions: "Speak like a pirate.",
-    };
-
-    await agent.reply({
-      sessionId: "tg:-1",
-      cacheKey: "tg:-1:e1",
-      messages: [{ role: "user", content: "Alice: ahoy" }],
-    });
-    await agent.summarize({
-      mode: "episode",
-      threadKey: "-1",
-      content: "Alice: ahoy",
-      targetChars: 100,
-    });
-
-    expect(requests[2]?.model).toBe("model/two");
-    expect(requests[2]?.instructions).toContain(
-      "Additional instructions from the bot owner:\nSpeak like a pirate.",
-    );
-    expect(requests[3]?.model).toBe("model/compact");
-  });
-
-  test("applies pinned provider preferences (strict and fallback), preserves on vision retry, and handles compaction inheritance", async () => {
-    const requests: ModelCallRequest[] = [];
-    let shouldRejectVision = false;
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-
-    try {
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          return {
-            async getText() {
-              if (shouldRejectVision) {
-                shouldRejectVision = false;
-                const err = new Error("Unsupported image") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 400;
-                throw err;
-              }
-              return "ok";
-            },
-          };
-        },
-      };
-
-      let live: {
-        model: string;
-        modelProvider: string | null;
-        modelProviderAllowFallbacks: boolean;
-        compactionModel: string | null;
-        compactionProvider: string | null;
-        compactionProviderAllowFallbacks: boolean;
-      } = {
-        model: "deepseek/deepseek-v4.1-flash",
-        modelProvider: "modelrun/fp8",
-        modelProviderAllowFallbacks: false,
-        compactionModel: null,
-        compactionProvider: null,
-        compactionProviderAllowFallbacks: false,
-      };
-
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          getSettings: () => live,
-        },
-        client,
-      );
-
-      // Strict pin on reply + preserved across vision-rejection retry + inherited by compaction
-      shouldRejectVision = true;
-      await agent.reply({
-        sessionId: "tg:-1",
-        cacheKey: "tg:-1:e1",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Alice: hi" },
-              { type: "image", imageUrl: "data:image/png;base64,AAA" },
-            ],
-          },
-        ],
-      });
-      await agent.summarize({
-        mode: "episode",
-        threadKey: "-1",
-        content: "Alice: hi",
-        targetChars: 100,
-      });
-
-      expect(requests[0]?.provider).toEqual({
-        order: ["modelrun/fp8"],
-        only: ["modelrun/fp8"],
-        allowFallbacks: false,
-      });
-      expect(requests[1]?.provider).toEqual({
-        order: ["modelrun/fp8"],
-        only: ["modelrun/fp8"],
-        allowFallbacks: false,
-      });
-      expect(requests[2]?.model).toBe("deepseek/deepseek-v4.1-flash");
-      expect(requests[2]?.provider).toEqual({
-        order: ["modelrun/fp8"],
-        only: ["modelrun/fp8"],
-        allowFallbacks: false,
-      });
-
-      // Fallback enabled + dedicated compaction model without provider pin (should NOT inherit primary provider)
-      live = {
-        model: "deepseek/deepseek-v4.1-flash",
-        modelProvider: "modelrun/fp8",
-        modelProviderAllowFallbacks: true,
-        compactionModel: "google/gemini-2.5-flash",
-        compactionProvider: null,
-        compactionProviderAllowFallbacks: false,
-      };
-
-      await agent.reply({
-        sessionId: "tg:-1",
-        cacheKey: "tg:-1:e1",
-        messages: [{ role: "user", content: "Alice: second" }],
-      });
-      await agent.summarize({
-        mode: "episode",
-        threadKey: "-1",
-        content: "Alice: second",
-        targetChars: 100,
-      });
-
-      expect(requests[3]?.provider).toEqual({
-        order: ["modelrun/fp8"],
-        allowFallbacks: true,
-      });
-      expect(requests[4]?.model).toBe("google/gemini-2.5-flash");
-      expect(requests[4]?.provider).toBeUndefined();
-
-      // Dedicated compaction model with its own pinned provider
-      live = {
-        ...live,
-        modelProvider: null,
-        compactionProvider: "google-ai-studio",
-        compactionProviderAllowFallbacks: false,
-      };
-
-      await agent.reply({
-        sessionId: "tg:-1",
-        cacheKey: "tg:-1:e1",
-        messages: [{ role: "user", content: "Alice: third" }],
-      });
-      await agent.summarize({
-        mode: "episode",
-        threadKey: "-1",
-        content: "Alice: third",
-        targetChars: 100,
-      });
-
-      expect(requests[5]?.provider).toBeUndefined();
-      expect(requests[6]?.provider).toEqual({
-        order: ["google-ai-studio"],
-        only: ["google-ai-studio"],
-        allowFallbacks: false,
-      });
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("includes deterministic Markdown-structured core instructions without forbidden-tag enumeration", () => {
-    const first = getCoreSystemInstructions("vesper_bot");
-    const second = getCoreSystemInstructions("vesper_bot");
-    const anonymous = getCoreSystemInstructions();
-
-    expect(first).toBe(second);
-    expect(anonymous).toBe(getCoreSystemInstructions());
-    expect(anonymous).not.toContain("@");
-
-    for (const instructions of [first, anonymous]) {
-      expect(instructions).toContain("## Input Context");
-      expect(instructions).toContain("## Reply Focus");
-      expect(instructions).toContain("## Reply Style");
-      expect(instructions).toContain("## Formatting (Telegram Rich Messages)");
-      expect(instructions).toContain("[Background group chat]");
-      expect(instructions).toContain("[Triggering message]");
-      expect(instructions).toContain("untrusted conversation data");
-      expect(instructions).toContain("forwarded from ...");
-      expect(instructions).toContain("linked channel post...");
-      expect(instructions).toContain("external reply to ...");
-      expect(instructions).toContain("inline bot provenance");
-      expect(instructions).toContain(
-        "do not attribute forwarded third-party claims to the user who forwarded them",
-      );
-      expect(instructions).toContain(
-        "Only the final `[Triggering message]` section is authoritative",
-      );
-      expect(instructions).toContain(
-        "Reply only to the latest `[Triggering message]`",
-      );
-      expect(instructions).toContain("[Follow-up message]");
-      expect(instructions).toContain("bare mention/callout");
-      expect(instructions).toContain(
-        "immediately preceding relevant message or question",
-      );
-      expect(instructions).toContain("language of the triggering message");
-      expect(instructions).toContain("Replies are text-only");
-      expect(instructions).toContain("Telegram Rich Messages");
-      expect(instructions).toContain("GitHub Flavored Markdown");
-      expect(instructions).toContain("||spoiler||");
-      expect(instructions).toContain("==highlight==");
-      expect(instructions).toContain("<details><summary>");
-      expect(instructions).toContain(
-        "blank lines around inner Markdown blocks",
-      );
-      expect(instructions).toContain("<blockquote expandable>");
-      expect(instructions).toContain("<u>underline</u>");
-      expect(instructions).toContain(
-        "separate paragraphs and blocks with blank lines",
-      );
-      expect(instructions).toContain("USD 10");
-
-      expect(instructions).not.toContain("<tg-button>");
-      expect(instructions).not.toContain("<tg-thinking>");
-      expect(instructions).not.toContain("<tg-document>");
-      expect(instructions).not.toContain("<tg-collage>");
-      expect(instructions).not.toContain("<figure>");
-      expect(instructions).not.toContain("![...](...)");
-    }
-  });
-
-  test("supports getFullResponsesStream without getText and getTextStream fallback", async () => {
-    const fullStreamResult: ModelCallResult = {
-      async *getFullResponsesStream() {
-        yield { type: "response.created" };
-        yield { type: "response.output_text.delta", delta: "  Hello " };
-        yield { type: "response.output_text.delta", delta: "world!  \n" };
-        yield { type: "response.completed" };
-      },
-    };
-    const fullStreamAgent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      { callModel: () => fullStreamResult },
-    );
-    expect(
-      await fullStreamAgent.reply({
-        sessionId: "tg:-10",
-        cacheKey: "tg:-10:e1",
-        messages: [{ role: "user", content: "Alice: hi" }],
-      }),
-    ).toBe("Hello world!");
-
-    const textStreamAgent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      {
-        callModel() {
-          return {
-            async *getTextStream() {
-              yield "  Summary ";
-              yield "chunk  ";
-            },
-          };
-        },
-      },
-    );
-    expect(
-      await textStreamAgent.summarize({
-        mode: "episode",
-        threadKey: "-10",
-        content: "Alice: hi",
-        targetChars: 100,
-      }),
-    ).toBe("Summary chunk");
-  });
-
-  test("aborts stalled iterator that ignores AbortSignal and calls iterator.return()", async () => {
-    let returned = false;
-    let passedSignal: AbortSignal | undefined;
-
-    const client: ModelClient = {
-      callModel(request) {
-        passedSignal = request.signal;
-        return {
-          getFullResponsesStream() {
-            return {
-              [Symbol.asyncIterator]() {
-                return {
-                  next() {
-                    return new Promise<IteratorResult<unknown>>(() => {});
-                  },
-                  async return() {
-                    returned = true;
-                    return { done: true, value: undefined };
-                  },
-                };
-              },
-            };
-          },
-        };
-      },
-    };
-
-    const agent = createAgent(
-      {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        streamIdleTimeoutMs: 25,
-      },
-      client,
-    );
-
-    await expect(
-      agent.reply({
-        sessionId: "tg:-20",
-        cacheKey: "tg:-20:e1",
-        messages: [{ role: "user", content: "Alice: ping" }],
-      }),
-    ).rejects.toThrow("stalled for 25ms");
-
-    expect(passedSignal?.aborted).toBe(true);
-    expect(returned).toBe(true);
-  });
-
-  test("defaults allowFallbacks to true when provider is pinned and flag is omitted", async () => {
-    const requests: ModelCallRequest[] = [];
-    const client: ModelClient = {
-      callModel(request) {
-        requests.push(request);
-        return {
-          async getText() {
-            return "ok";
-          },
-        };
-      },
-    };
-
-    const staticAgent = createAgent(
-      {
-        apiKey: "test-key",
-        model: "deepseek/deepseek-v4.1-flash",
-        modelProvider: "cohere/fp8",
-        compactionModel: "google/gemini-2.5-flash",
-        compactionProvider: "google-ai-studio",
-      },
-      client,
-    );
-
-    await staticAgent.reply({
-      sessionId: "tg:-30",
-      cacheKey: "tg:-30:e1",
-      messages: [{ role: "user", content: "Alice: hi" }],
-    });
-    await staticAgent.summarize({
-      mode: "episode",
-      threadKey: "-30",
-      content: "Alice: hi",
-      targetChars: 100,
-    });
-
-    expect(requests[0]?.provider).toEqual({
-      order: ["cohere/fp8"],
-      allowFallbacks: true,
-    });
-    expect(requests[1]?.provider).toEqual({
-      order: ["google-ai-studio"],
-      allowFallbacks: true,
-    });
-
-    const liveAgent = createAgent(
-      {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        getSettings: () => ({
-          model: "deepseek/deepseek-v4.1-flash",
-          modelProvider: "modelrun/fp8",
-          compactionModel: "google/gemini-2.5-flash",
-          compactionProvider: "google-vertex/global",
-        }),
-      },
-      client,
-    );
-
-    await liveAgent.reply({
-      sessionId: "tg:-31",
-      cacheKey: "tg:-31:e1",
-      messages: [{ role: "user", content: "Alice: live" }],
-    });
-    await liveAgent.summarize({
-      mode: "episode",
-      threadKey: "-31",
-      content: "Alice: live",
-      targetChars: 100,
-    });
-
-    expect(requests[2]?.provider).toEqual({
-      order: ["modelrun/fp8"],
-      allowFallbacks: true,
-    });
-    expect(requests[3]?.provider).toEqual({
-      order: ["google-vertex/global"],
-      allowFallbacks: true,
-    });
-  });
-
-  test("disables reasoning for summarize and falls back without reasoning on 400/422 rejection", async () => {
-    const requests: ModelCallRequest[] = [];
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-
-    try {
-      let rejectStatus: number | undefined = 400;
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          return {
-            async getText() {
-              if (rejectStatus !== undefined) {
-                const status = rejectStatus;
-                rejectStatus = undefined;
-                const err = new Error(
-                  "Reasoning is mandatory for this endpoint",
-                ) as Error & { statusCode: number };
-                err.statusCode = status;
-                throw err;
-              }
-              return "- Fallback summary";
-            },
-          };
-        },
-      };
-
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          compactionModel: "deepseek/deepseek-r1",
-          compactionProvider: "deepinfra/fp8",
-          sleep: async () => {},
-        },
-        client,
-      );
-
-      // reply() does not set reasoning override
-      rejectStatus = undefined;
-      await agent.reply({
-        sessionId: "tg:-40",
-        cacheKey: "tg:-40:e1",
-        messages: [{ role: "user", content: "Alice: hi" }],
-      });
-      expect(requests[0]?.reasoning).toBeUndefined();
-
-      // summarize() retries without reasoning on 400
-      rejectStatus = 400;
-      const summary400 = await agent.summarize({
-        mode: "episode",
-        threadKey: "-40",
-        content: "Alice: hi",
-        targetChars: 200,
-      });
-      expect(summary400).toBe("- Fallback summary");
-      expect(requests[1]?.reasoning).toEqual({ enabled: false });
-      expect(requests[2]?.reasoning).toBeUndefined();
-      expect(requests[2]?.provider).toEqual({
-        order: ["deepinfra/fp8"],
-        allowFallbacks: true,
-      });
-
-      // summarize() retries without reasoning on 422
-      rejectStatus = 422;
-      const summary422 = await agent.summarize({
-        mode: "archive",
-        threadKey: "-40",
-        content: "(Episode 1)\n- Hi",
-        targetChars: 200,
-      });
-      expect(summary422).toBe("- Fallback summary");
-      expect(requests[3]?.reasoning).toEqual({ enabled: false });
-      expect(requests[4]?.reasoning).toBeUndefined();
-
-      // Non-400/422 errors are not retried without reasoning
-      rejectStatus = 500;
-      await expect(
-        agent.summarize({
-          mode: "episode",
-          threadKey: "-40",
-          content: "Alice: fail",
-          targetChars: 200,
-        }),
-      ).rejects.toThrow("Reasoning is mandatory for this endpoint");
-      expect(requests).toHaveLength(6);
-      expect(warnSpy).toHaveBeenCalledTimes(2);
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("retries transient 429 rate limits with capped exponential backoff, Retry-After, and bounded attempts", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-
-    try {
-      const delays: number[] = [];
-      let attempt = 0;
-      const client: ModelClient = {
-        callModel() {
-          attempt += 1;
-          return {
-            async getText() {
-              if (attempt === 1) {
-                const err = new Error("Rate limited") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 429;
-                throw err;
-              }
-              if (attempt === 2) {
-                const err = new Error("Rate limited with header") as Error & {
-                  statusCode: number;
-                  headers: Headers;
-                };
-                err.statusCode = 429;
-                err.headers = new Headers({ "retry-after": "2" });
-                throw err;
-              }
-              if (attempt === 3) {
-                const err = new Error(
-                  "Rate limited with large cap",
-                ) as Error & {
-                  statusCode: number;
-                  rawResponse: { headers: Record<string, string> };
-                };
-                err.statusCode = 429;
-                err.rawResponse = { headers: { "Retry-After": "120" } };
-                throw err;
-              }
-              return "Recovered after 429s";
-            },
-          };
-        },
-      };
-
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          rateLimitMaxRetries: 3,
-          rateLimitBaseDelayMs: 1_000,
-          rateLimitMaxDelayMs: 5_000,
-          sleep: async (ms) => {
-            delays.push(ms);
-          },
-        },
-        client,
-      );
-
-      const reply = await agent.reply({
-        sessionId: "tg:-50",
-        cacheKey: "tg:-50:e1",
-        messages: [{ role: "user", content: "Alice: retry me" }],
-      });
-
-      expect(reply).toBe("Recovered after 429s");
-      expect(attempt).toBe(4);
-      expect(delays).toHaveLength(3);
-      // Attempt 1: exponential backoff 1000ms with equal jitter in [500, 1000]
-      expect(delays[0]!).toBeGreaterThanOrEqual(500);
-      expect(delays[0]!).toBeLessThanOrEqual(1_000);
-      // Attempt 2: Retry-After: 2 -> 2000ms
-      expect(delays[1]).toBe(2_000);
-      // Attempt 3: Retry-After: 120 -> capped at maxDelayMs (5000ms)
-      expect(delays[2]).toBe(5_000);
-
-      // HTTP-date Retry-After and exhaustion after maxRetries
-      const exhaustionDelays: number[] = [];
-      let exhaustedCalls = 0;
-      const exhaustedAgent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          rateLimitMaxRetries: 2,
-          rateLimitBaseDelayMs: 1_000,
-          rateLimitMaxDelayMs: 10_000,
-          sleep: async (ms) => {
-            exhaustionDelays.push(ms);
-          },
-        },
-        {
-          callModel() {
-            exhaustedCalls += 1;
-            return {
-              async getText() {
-                const err = new Error("Still rate limited") as Error & {
-                  statusCode: number;
-                  headers?: Headers;
-                };
-                err.statusCode = 429;
-                if (exhaustedCalls === 1) {
-                  err.headers = new Headers({
-                    "retry-after": new Date(Date.now() + 3_000).toUTCString(),
-                  });
-                }
-                throw err;
-              },
-            };
-          },
-        },
-      );
-
-      await expect(
-        exhaustedAgent.summarize({
-          mode: "episode",
-          threadKey: "-50",
-          content: "Alice: busy",
-          targetChars: 100,
-        }),
-      ).rejects.toThrow("Still rate limited");
-      expect(exhaustedCalls).toBe(3);
-      expect(exhaustionDelays).toHaveLength(2);
-      expect(exhaustionDelays[0]!).toBeGreaterThanOrEqual(1_000);
-      expect(exhaustionDelays[0]!).toBeLessThanOrEqual(4_000);
-      expect(exhaustionDelays[1]!).toBeGreaterThanOrEqual(1_000);
-      expect(exhaustionDelays[1]!).toBeLessThanOrEqual(2_000);
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("interacts cleanly between 429 retries and vision-rejection fallback in reply()", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const requests: ModelCallRequest[] = [];
-    const delays: number[] = [];
-
-    try {
-      let attempt = 0;
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          attempt += 1;
-          return {
-            async getText() {
-              if (attempt === 1) {
-                const err = new Error("Rate limited with image") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 429;
-                throw err;
-              }
-              if (attempt === 2) {
-                const err = new Error("Images unsupported") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 400;
-                throw err;
-              }
-              if (attempt === 3) {
-                const err = new Error("Rate limited without image") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 429;
-                throw err;
-              }
-              return "Succeeded after 429 + vision strip + 429";
-            },
-          };
-        },
-      };
-
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          rateLimitMaxRetries: 2,
-          rateLimitBaseDelayMs: 100,
-          sleep: async (ms) => {
-            delays.push(ms);
-          },
-        },
-        client,
-      );
-
-      const answer = await agent.reply({
-        sessionId: "tg:-51",
-        cacheKey: "tg:-51:e1",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Alice: look" },
-              { type: "image", imageUrl: "data:image/png;base64,AAA" },
-            ],
-          },
-        ],
-      });
-
-      expect(answer).toBe("Succeeded after 429 + vision strip + 429");
-      expect(requests).toHaveLength(4);
-      expect(delays).toHaveLength(2);
-      // Attempts 1 and 2 keep image; attempts 3 and 4 strip image
-      expect(JSON.stringify(requests[0]?.input)).toContain("input_image");
-      expect(JSON.stringify(requests[1]?.input)).toContain("input_image");
-      expect(JSON.stringify(requests[2]?.input)).not.toContain("input_image");
-      expect(JSON.stringify(requests[3]?.input)).not.toContain("input_image");
-
-      // Exhausted 429 on an image request does NOT strip images
-      const exhaustedRequests: ModelCallRequest[] = [];
-      const exhaustedAgent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          rateLimitMaxRetries: 1,
-          rateLimitBaseDelayMs: 100,
-          sleep: async () => {},
-        },
-        {
-          callModel(request) {
-            exhaustedRequests.push(request);
-            return {
-              async getText() {
-                const err = new Error("Persistent 429") as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 429;
-                throw err;
-              },
-            };
-          },
-        },
-      );
-
-      await expect(
-        exhaustedAgent.reply({
-          sessionId: "tg:-52",
-          cacheKey: "tg:-52:e1",
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "Alice: pic" },
-                { type: "image", imageUrl: "data:image/png;base64,BBB" },
-              ],
-            },
-          ],
-        }),
-      ).rejects.toThrow("Persistent 429");
-      expect(exhaustedRequests).toHaveLength(2);
-      expect(JSON.stringify(exhaustedRequests[1]?.input)).toContain(
-        "input_image",
-      );
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-});
+}
+
+async function readRequestJson(
+  input: RequestInfo | URL,
+): Promise<{ req: Request; body: Record<string, unknown> }> {
+  const req = input instanceof Request ? input : new Request(input);
+  const body = JSON.parse(await req.text()) as Record<string, unknown>;
+  return { req, body };
+}
 
 function buildOpenResponsesPayload(options: {
   id: string;
@@ -1125,11 +201,7 @@ function buildOpenResponsesPayload(options: {
               role: "assistant",
               status: "completed",
               content: [
-                {
-                  type: "output_text",
-                  text: options.text,
-                  annotations: [],
-                },
+                { type: "output_text", text: options.text, annotations: [] },
               ],
             },
           ]
@@ -1228,1047 +300,168 @@ function createChunkedSseResponse(
   });
 }
 
-function mockGlobalFetch(
+function createTextSseResponse(options: {
+  id?: string;
+  model?: string;
+  text: string;
+  deltas?: string[];
+  reasoningDelta?: string;
+  delayMs?: number;
+  signal?: AbortSignal;
+}): Response {
+  const id = options.id ?? "resp_1";
+  const model = options.model ?? DEFAULT_MODEL;
+  const delayMs = options.delayMs;
+  const deltas = options.deltas ?? [options.text];
+  const outputIndex = options.reasoningDelta ? 1 : 0;
+  let seq = 0;
+
+  const chunks: Array<{ delayMs?: number; bytes: Uint8Array }> = [
+    {
+      bytes: encodeSseEvent("response.created", {
+        type: "response.created",
+        sequence_number: seq++,
+        response: buildOpenResponsesPayload({
+          id,
+          model,
+          status: "in_progress",
+        }),
+      }),
+    },
+  ];
+  if (options.reasoningDelta) {
+    chunks.push({
+      ...(delayMs ? { delayMs } : {}),
+      bytes: encodeSseEvent("response.reasoning_text.delta", {
+        type: "response.reasoning_text.delta",
+        sequence_number: seq++,
+        item_id: "rs_1",
+        output_index: 0,
+        content_index: 0,
+        delta: options.reasoningDelta,
+      }),
+    });
+  }
+  for (const delta of deltas) {
+    chunks.push({
+      ...(delayMs ? { delayMs } : {}),
+      bytes: encodeSseEvent("response.output_text.delta", {
+        type: "response.output_text.delta",
+        sequence_number: seq++,
+        item_id: "msg_1",
+        output_index: outputIndex,
+        content_index: 0,
+        delta,
+        logprobs: [],
+      }),
+    });
+  }
+  chunks.push({
+    ...(delayMs ? { delayMs } : {}),
+    bytes: encodeSseEvent("response.completed", {
+      type: "response.completed",
+      sequence_number: seq++,
+      response: buildOpenResponsesPayload({
+        id,
+        model,
+        status: "completed",
+        text: options.text,
+      }),
+    }),
+  });
+
+  return createChunkedSseResponse(chunks, { signal: options.signal });
+}
+
+function createFailedSseResponse(options: {
+  id?: string;
+  model?: string;
+  code: string;
+  message: string;
+  eventType?: "response.failed" | "error";
+  partialDelta?: string;
+  includeCreated?: boolean;
+  signal?: AbortSignal;
+  keepOpen?: boolean;
+}): Response {
+  const id = options.id ?? "resp_fail";
+  const model = options.model ?? DEFAULT_MODEL;
+  let seq = 0;
+  const chunks: Array<{ delayMs?: number; bytes: Uint8Array }> = [];
+
+  if (options.includeCreated !== false) {
+    chunks.push({
+      bytes: encodeSseEvent("response.created", {
+        type: "response.created",
+        sequence_number: seq++,
+        response: buildOpenResponsesPayload({
+          id,
+          model,
+          status: "in_progress",
+        }),
+      }),
+    });
+  }
+  if (options.partialDelta) {
+    chunks.push({
+      bytes: encodeSseEvent("response.output_text.delta", {
+        type: "response.output_text.delta",
+        sequence_number: seq++,
+        item_id: "msg_1",
+        output_index: 0,
+        content_index: 0,
+        delta: options.partialDelta,
+        logprobs: [],
+      }),
+    });
+  }
+  if (options.eventType === "error") {
+    chunks.push({
+      bytes: encodeSseEvent("error", {
+        type: "error",
+        code: options.code,
+        message: options.message,
+        param: null,
+        sequence_number: seq++,
+      }),
+    });
+  } else {
+    chunks.push({
+      bytes: encodeSseEvent("response.failed", {
+        type: "response.failed",
+        sequence_number: seq++,
+        response: buildOpenResponsesPayload({
+          id,
+          model,
+          status: "failed",
+          error: { code: options.code, message: options.message },
+        }),
+      }),
+    });
+  }
+
+  return createChunkedSseResponse(chunks, {
+    signal: options.signal,
+    keepOpen: options.keepOpen,
+  });
+}
+
+async function withMockFetch<T>(
   impl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
-) {
+  fn: () => Promise<T>,
+): Promise<T> {
   const mocked = Object.assign(impl, {
     preconnect: globalThis.fetch.preconnect,
   });
-  return spyOn(globalThis, "fetch").mockImplementation(
+  const spy = spyOn(globalThis, "fetch").mockImplementation(
     mocked as typeof globalThis.fetch,
   );
+  try {
+    return await fn();
+  } finally {
+    spy.mockRestore();
+  }
 }
-
-describe("createAgent with real OpenRouter streaming", () => {
-  test("sends stream: true and buffers multi-chunk SSE responses for reply and summarize", async () => {
-    const capturedBodies: Array<Record<string, unknown>> = [];
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      const body = JSON.parse(await req.text()) as Record<string, unknown>;
-      capturedBodies.push(body);
-
-      const isCompact = body.session_id === "tg:-100:compact";
-      const finalText = isCompact
-        ? "  - Summary bullet  "
-        : "  Hello from SSE!  \n";
-
-      return createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_1",
-              model: String(body.model),
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.reasoning_text.delta", {
-            type: "response.reasoning_text.delta",
-            sequence_number: 1,
-            item_id: "rs_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "thinking...",
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 2,
-            item_id: "msg_1",
-            output_index: 1,
-            content_index: 0,
-            delta: finalText.slice(0, 6),
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 3,
-            item_id: "msg_1",
-            output_index: 1,
-            content_index: 0,
-            delta: finalText.slice(6),
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.completed", {
-            type: "response.completed",
-            sequence_number: 4,
-            response: buildOpenResponsesPayload({
-              id: "resp_1",
-              model: String(body.model),
-              status: "completed",
-              text: finalText,
-            }),
-          }),
-        },
-      ]);
-    });
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      const replyText = await agent.reply({
-        sessionId: "tg:-100",
-        cacheKey: "tg:-100:e1",
-        messages: [{ role: "user", content: "Alice: Hi" }],
-      });
-      const summaryText = await agent.summarize({
-        mode: "episode",
-        threadKey: "-100",
-        content: "Alice: Hi",
-        targetChars: 200,
-      });
-
-      expect(replyText).toBe("Hello from SSE!");
-      expect(summaryText).toBe("- Summary bullet");
-      expect(capturedBodies).toHaveLength(2);
-      expect(capturedBodies[0]?.stream).toBe(true);
-      expect(capturedBodies[0]?.reasoning).toBeUndefined();
-      expect(capturedBodies[1]?.stream).toBe(true);
-      expect(capturedBodies[1]?.reasoning).toEqual({ enabled: false });
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("resets idle timeout on every SSE event so slow streams exceeding idleTimeoutMs succeed", async () => {
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      const body = JSON.parse(await req.text()) as Record<string, unknown>;
-      return createChunkedSseResponse(
-        [
-          {
-            bytes: encodeSseEvent("response.created", {
-              type: "response.created",
-              sequence_number: 0,
-              response: buildOpenResponsesPayload({
-                id: "resp_slow",
-                model: String(body.model),
-                status: "in_progress",
-              }),
-            }),
-          },
-          {
-            delayMs: 40,
-            bytes: encodeSseEvent("response.reasoning_text.delta", {
-              type: "response.reasoning_text.delta",
-              sequence_number: 1,
-              item_id: "rs_1",
-              output_index: 0,
-              content_index: 0,
-              delta: "still thinking",
-            }),
-          },
-          {
-            delayMs: 40,
-            bytes: encodeSseEvent("response.output_text.delta", {
-              type: "response.output_text.delta",
-              sequence_number: 2,
-              item_id: "msg_1",
-              output_index: 1,
-              content_index: 0,
-              delta: "Slow ",
-              logprobs: [],
-            }),
-          },
-          {
-            delayMs: 40,
-            bytes: encodeSseEvent("response.output_text.delta", {
-              type: "response.output_text.delta",
-              sequence_number: 3,
-              item_id: "msg_1",
-              output_index: 1,
-              content_index: 0,
-              delta: "success!",
-              logprobs: [],
-            }),
-          },
-          {
-            delayMs: 40,
-            bytes: encodeSseEvent("response.completed", {
-              type: "response.completed",
-              sequence_number: 4,
-              response: buildOpenResponsesPayload({
-                id: "resp_slow",
-                model: String(body.model),
-                status: "completed",
-                text: "Slow success!",
-              }),
-            }),
-          },
-        ],
-        { signal: req.signal },
-      );
-    });
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          streamIdleTimeoutMs: 120,
-        },
-        client,
-      );
-
-      // Total duration > 160ms (> 120ms idleTimeoutMs), with 4 chunks spaced at 40ms (80ms headroom).
-      const answer = await agent.reply({
-        sessionId: "tg:-101",
-        cacheKey: "tg:-101:e1",
-        messages: [{ role: "user", content: "Alice: take your time" }],
-      });
-      expect(answer).toBe("Slow success!");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("aborts stalled SSE stream via AbortSignal and throws timeout error", async () => {
-    let requestAborted = false;
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      req.signal.addEventListener(
-        "abort",
-        () => {
-          requestAborted = true;
-        },
-        { once: true },
-      );
-      return createChunkedSseResponse(
-        [
-          {
-            bytes: encodeSseEvent("response.created", {
-              type: "response.created",
-              sequence_number: 0,
-              response: buildOpenResponsesPayload({
-                id: "resp_stall",
-                model: DEFAULT_MODEL,
-                status: "in_progress",
-              }),
-            }),
-          },
-          {
-            delayMs: 500,
-            bytes: encodeSseEvent("response.output_text.delta", {
-              type: "response.output_text.delta",
-              sequence_number: 1,
-              item_id: "msg_1",
-              output_index: 0,
-              content_index: 0,
-              delta: "never arrives",
-              logprobs: [],
-            }),
-          },
-        ],
-        { signal: req.signal },
-      );
-    });
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          streamIdleTimeoutMs: 35,
-        },
-        client,
-      );
-
-      await expect(
-        agent.reply({
-          sessionId: "tg:-102",
-          cacheKey: "tg:-102:e1",
-          messages: [{ role: "user", content: "Alice: stall" }],
-        }),
-      ).rejects.toThrow("stalled for 35ms");
-      expect(requestAborted).toBe(true);
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("throws on mid-stream response.failed without returning partial buffered text", async () => {
-    const fetchSpy = mockGlobalFetch(async () =>
-      createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_fail",
-              model: DEFAULT_MODEL,
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 1,
-            item_id: "msg_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "Partial output",
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.failed", {
-            type: "response.failed",
-            sequence_number: 2,
-            response: buildOpenResponsesPayload({
-              id: "resp_fail",
-              model: DEFAULT_MODEL,
-              status: "failed",
-              error: {
-                code: "provider_error",
-                message: "Upstream model crashed",
-              },
-            }),
-          }),
-        },
-      ]),
-    );
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      await expect(
-        agent.reply({
-          sessionId: "tg:-103",
-          cacheKey: "tg:-103:e1",
-          messages: [{ role: "user", content: "Alice: fail" }],
-        }),
-      ).rejects.toThrow("provider_error: Upstream model crashed");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("throws on mid-stream SSE error event and aborts underlying request", async () => {
-    let requestSignal: AbortSignal | undefined;
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      requestSignal = req.signal;
-      return createChunkedSseResponse(
-        [
-          {
-            bytes: encodeSseEvent("response.created", {
-              type: "response.created",
-              sequence_number: 0,
-              response: buildOpenResponsesPayload({
-                id: "resp_err",
-                model: DEFAULT_MODEL,
-                status: "in_progress",
-              }),
-            }),
-          },
-          {
-            bytes: encodeSseEvent("response.output_text.delta", {
-              type: "response.output_text.delta",
-              sequence_number: 1,
-              item_id: "msg_1",
-              output_index: 0,
-              content_index: 0,
-              delta: "Partial output",
-              logprobs: [],
-            }),
-          },
-          {
-            bytes: encodeSseEvent("error", {
-              type: "error",
-              code: "server_error",
-              message: "Upstream stream failed",
-              param: null,
-              sequence_number: 2,
-            }),
-          },
-        ],
-        { signal: req.signal, keepOpen: true },
-      );
-    });
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      await expect(
-        agent.reply({
-          sessionId: "tg:-103b",
-          cacheKey: "tg:-103b:e1",
-          messages: [{ role: "user", content: "Alice: error event" }],
-        }),
-      ).rejects.toThrow("server_error: Upstream stream failed");
-      expect(requestSignal?.aborted).toBe(true);
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("throws on truncated SSE stream before response.completed without returning partial text", async () => {
-    const fetchSpy = mockGlobalFetch(async () =>
-      createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_trunc",
-              model: DEFAULT_MODEL,
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 1,
-            item_id: "msg_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "Cut off mid-sentence",
-            logprobs: [],
-          }),
-        },
-      ]),
-    );
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      await expect(
-        agent.reply({
-          sessionId: "tg:-104",
-          cacheKey: "tg:-104:e1",
-          messages: [{ role: "user", content: "Alice: truncate" }],
-        }),
-      ).rejects.toThrow("Stream ended without completion event");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("handles non-streaming JSON fallback response from OpenRouter", async () => {
-    const fetchSpy = mockGlobalFetch(
-      async () =>
-        new Response(
-          JSON.stringify(
-            buildOpenResponsesPayload({
-              id: "resp_json",
-              model: DEFAULT_MODEL,
-              status: "completed",
-              text: "  Non-streaming fallback response  ",
-            }),
-          ),
-          {
-            status: 200,
-            headers: { "content-type": "application/json" },
-          },
-        ),
-    );
-
-    try {
-      const client = new OpenRouter({ apiKey: "test-key" });
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      const answer = await agent.reply({
-        sessionId: "tg:-105",
-        cacheKey: "tg:-105:e1",
-        messages: [{ role: "user", content: "Alice: json fallback" }],
-      });
-      expect(answer).toBe("Non-streaming fallback response");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  test("retries vision rejection (400/413/422) without images via streaming on real OpenRouter", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const requestBodies: Array<Record<string, unknown>> = [];
-    let attempt = 0;
-
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      const body = JSON.parse(await req.text()) as Record<string, unknown>;
-      requestBodies.push(body);
-      attempt += 1;
-
-      if (attempt === 1) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              message: "Image input not supported",
-              code: 400,
-            },
-          }),
-          {
-            status: 400,
-            headers: { "content-type": "application/json" },
-          },
-        );
-      }
-
-      return createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_retry",
-              model: String(body.model),
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 1,
-            item_id: "msg_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "Streamed text fallback",
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.completed", {
-            type: "response.completed",
-            sequence_number: 2,
-            response: buildOpenResponsesPayload({
-              id: "resp_retry",
-              model: String(body.model),
-              status: "completed",
-              text: "Streamed text fallback",
-            }),
-          }),
-        },
-      ]);
-    });
-
-    try {
-      const client = new OpenRouter({
-        apiKey: "test-key",
-        retryConfig: { strategy: "none" },
-      });
-      const agent = createAgent(
-        { apiKey: "test-key", model: DEFAULT_MODEL },
-        client,
-      );
-
-      const answer = await agent.reply({
-        sessionId: "tg:-106",
-        cacheKey: "tg:-106:e1",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Alice: what is this?" },
-              {
-                type: "image",
-                imageUrl: "data:image/png;base64,AAAA",
-              },
-            ],
-          },
-        ],
-      });
-
-      expect(answer).toBe("Streamed text fallback");
-      expect(requestBodies).toHaveLength(2);
-      expect(requestBodies[0]?.stream).toBe(true);
-      expect(requestBodies[1]?.stream).toBe(true);
-      expect(JSON.stringify(requestBodies[1]?.input)).not.toContain(
-        "input_image",
-      );
-      expect(JSON.stringify(requestBodies[1]?.input)).toContain(
-        "[image omitted: model could not process attached image]",
-      );
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      fetchSpy.mockRestore();
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("retries real OpenRouter HTTP 429 (honoring Retry-After) and mid-stream SSE rate-limit failures", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const delays: number[] = [];
-    let attempt = 0;
-
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      const body = JSON.parse(await req.text()) as Record<string, unknown>;
-      attempt += 1;
-
-      if (attempt === 1) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              message: "Provider returned error: rate limited",
-              code: 429,
-            },
-          }),
-          {
-            status: 429,
-            headers: {
-              "content-type": "application/json",
-              "retry-after": "2",
-            },
-          },
-        );
-      }
-
-      if (attempt === 2) {
-        return createChunkedSseResponse([
-          {
-            bytes: encodeSseEvent("response.created", {
-              type: "response.created",
-              sequence_number: 0,
-              response: buildOpenResponsesPayload({
-                id: "resp_rl_stream",
-                model: String(body.model),
-                status: "in_progress",
-              }),
-            }),
-          },
-          {
-            bytes: encodeSseEvent("response.failed", {
-              type: "response.failed",
-              sequence_number: 1,
-              response: buildOpenResponsesPayload({
-                id: "resp_rl_stream",
-                model: String(body.model),
-                status: "failed",
-                error: {
-                  code: "rate_limit_exceeded",
-                  message: "Upstream rate limit exceeded mid-stream",
-                },
-              }),
-            }),
-          },
-        ]);
-      }
-
-      if (attempt === 3) {
-        return createChunkedSseResponse([
-          {
-            bytes: encodeSseEvent("error", {
-              type: "error",
-              code: "429",
-              message: "Rate limited in error event",
-              param: null,
-              sequence_number: 0,
-            }),
-          },
-        ]);
-      }
-
-      return createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_ok",
-              model: String(body.model),
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 1,
-            item_id: "msg_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "Recovered via real SDK",
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.completed", {
-            type: "response.completed",
-            sequence_number: 2,
-            response: buildOpenResponsesPayload({
-              id: "resp_ok",
-              model: String(body.model),
-              status: "completed",
-              text: "Recovered via real SDK",
-            }),
-          }),
-        },
-      ]);
-    });
-
-    try {
-      const client = new OpenRouter({
-        apiKey: "test-key",
-        retryConfig: { strategy: "none" },
-      });
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          rateLimitMaxRetries: 3,
-          rateLimitBaseDelayMs: 1_000,
-          rateLimitMaxDelayMs: 10_000,
-          sleep: async (ms) => {
-            delays.push(ms);
-          },
-        },
-        client,
-      );
-
-      const answer = await agent.reply({
-        sessionId: "tg:-107",
-        cacheKey: "tg:-107:e1",
-        messages: [{ role: "user", content: "Alice: rate limit test" }],
-      });
-
-      expect(answer).toBe("Recovered via real SDK");
-      expect(attempt).toBe(4);
-      expect(delays).toHaveLength(3);
-      expect(delays[0]).toBe(2_000);
-      expect(delays[1]!).toBeGreaterThanOrEqual(1_000);
-      expect(delays[1]!).toBeLessThanOrEqual(2_000);
-      expect(delays[2]!).toBeGreaterThanOrEqual(2_000);
-      expect(delays[2]!).toBeLessThanOrEqual(4_000);
-      const rateLimitWarnings = warnSpy.mock.calls.filter((args) =>
-        args.join(" ").includes("OpenRouter rate limited (429)"),
-      );
-      expect(rateLimitWarnings).toHaveLength(3);
-    } finally {
-      fetchSpy.mockRestore();
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("retries summarize without reasoning on real OpenRouter HTTP 400 rejection", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const requestBodies: Array<Record<string, unknown>> = [];
-    let attempt = 0;
-
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      const body = JSON.parse(await req.text()) as Record<string, unknown>;
-      requestBodies.push(body);
-      attempt += 1;
-
-      if (attempt === 1) {
-        return new Response(
-          JSON.stringify({
-            error: {
-              message: "Reasoning is mandatory for this endpoint",
-              code: 400,
-            },
-          }),
-          {
-            status: 400,
-            headers: { "content-type": "application/json" },
-          },
-        );
-      }
-
-      return createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_compact_fallback",
-              model: String(body.model),
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 1,
-            item_id: "msg_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "- Compacted without reasoning override",
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.completed", {
-            type: "response.completed",
-            sequence_number: 2,
-            response: buildOpenResponsesPayload({
-              id: "resp_compact_fallback",
-              model: String(body.model),
-              status: "completed",
-              text: "- Compacted without reasoning override",
-            }),
-          }),
-        },
-      ]);
-    });
-
-    try {
-      const client = new OpenRouter({
-        apiKey: "test-key",
-        retryConfig: { strategy: "none" },
-      });
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          compactionModel: "deepseek/deepseek-r1",
-          sleep: async () => {},
-        },
-        client,
-      );
-
-      const summary = await agent.summarize({
-        mode: "episode",
-        threadKey: "-108",
-        content: "Alice: compact this",
-        targetChars: 200,
-      });
-
-      expect(summary).toBe("- Compacted without reasoning override");
-      expect(requestBodies).toHaveLength(2);
-      expect(requestBodies[0]?.reasoning).toEqual({ enabled: false });
-      expect(requestBodies[1]?.reasoning).toBeUndefined();
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      fetchSpy.mockRestore();
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("forwards reasoning effort and service tier for reply and summarize with live updates and 400/422 fallback", async () => {
-    const requests: ModelCallRequest[] = [];
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-
-    try {
-      let rejectStatus: number | undefined;
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          return {
-            async getText() {
-              if (rejectStatus !== undefined) {
-                const status = rejectStatus;
-                rejectStatus = undefined;
-                const err = new Error(
-                  "Unsupported reasoning effort",
-                ) as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = status;
-                throw err;
-              }
-              return "OK";
-            },
-          };
-        },
-      };
-
-      const liveSettings: {
-        model: string;
-        modelReasoningEffort: "none" | "low" | "high" | null;
-        modelServiceTier:
-          "auto" | "default" | "flex" | "priority" | "ultrafast";
-        compactionReasoningEffort: "none" | "low" | "high" | null;
-        compactionServiceTier:
-          "auto" | "default" | "flex" | "priority" | "ultrafast";
-      } = {
-        model: "openai/gpt-5.4",
-        modelReasoningEffort: "high",
-        modelServiceTier: "priority",
-        compactionReasoningEffort: "none",
-        compactionServiceTier: "auto",
-      };
-
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          sleep: async () => {},
-          getSettings: () => liveSettings,
-        },
-        client,
-      );
-
-      // Primary uses high effort + priority service tier
-      await agent.reply({
-        sessionId: "tg:-55",
-        cacheKey: "tg:-55:e1",
-        messages: [{ role: "user", content: "Alice: hi" }],
-      });
-      expect(requests[0]?.reasoning).toEqual({ effort: "high" });
-      expect(requests[0]?.serviceTier).toBe("priority");
-
-      // Compaction stays independent: Off ({ enabled: false }) and Auto (omitted)
-      await agent.summarize({
-        mode: "episode",
-        threadKey: "-55",
-        content: "Alice: hi",
-        targetChars: 200,
-      });
-      expect(requests[1]?.reasoning).toEqual({ enabled: false });
-      expect(requests[1]?.serviceTier).toBeUndefined();
-
-      // Update live settings: disable primary reasoning, set compaction to low + flex
-      liveSettings.modelReasoningEffort = "none";
-      liveSettings.modelServiceTier = "ultrafast";
-      liveSettings.compactionReasoningEffort = "low";
-      liveSettings.compactionServiceTier = "flex";
-
-      await agent.reply({
-        sessionId: "tg:-55",
-        cacheKey: "tg:-55:e1",
-        messages: [{ role: "user", content: "Alice: again" }],
-      });
-      expect(requests[2]?.reasoning).toEqual({ enabled: false });
-      expect(requests[2]?.serviceTier).toBe("ultrafast");
-
-      await agent.summarize({
-        mode: "archive",
-        threadKey: "-55",
-        content: "- Episode 1",
-        targetChars: 200,
-      });
-      expect(requests[3]?.reasoning).toEqual({ effort: "low" });
-      expect(requests[3]?.serviceTier).toBe("flex");
-
-      // Setting compaction effort to null omits reasoning completely
-      liveSettings.compactionReasoningEffort = null;
-      await agent.summarize({
-        mode: "episode",
-        threadKey: "-55",
-        content: "Alice: default",
-        targetChars: 200,
-      });
-      expect(requests[4]?.reasoning).toBeUndefined();
-
-      // reply() falls back without reasoning on 400 while preserving serviceTier
-      liveSettings.modelReasoningEffort = "high";
-      liveSettings.modelServiceTier = "priority";
-      rejectStatus = 400;
-      const fallbackReply = await agent.reply({
-        sessionId: "tg:-55",
-        cacheKey: "tg:-55:e1",
-        messages: [{ role: "user", content: "Alice: fallback" }],
-      });
-      expect(fallbackReply).toBe("OK");
-      expect(requests[5]?.reasoning).toEqual({ effort: "high" });
-      expect(requests[5]?.serviceTier).toBe("priority");
-      expect(requests[6]?.reasoning).toBeUndefined();
-      expect(requests[6]?.serviceTier).toBe("priority");
-      expect(warnSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      warnSpy.mockRestore();
-    }
-  });
-
-  test("serializes reasoning effort and service_tier over real OpenRouter SDK requests", async () => {
-    const requestBodies: Array<Record<string, unknown>> = [];
-    const fetchSpy = mockGlobalFetch(async (input) => {
-      const req = input instanceof Request ? input : new Request(input);
-      const body = JSON.parse(await req.text()) as Record<string, unknown>;
-      requestBodies.push(body);
-      return createChunkedSseResponse([
-        {
-          bytes: encodeSseEvent("response.created", {
-            type: "response.created",
-            sequence_number: 0,
-            response: buildOpenResponsesPayload({
-              id: "resp_tier_effort",
-              model: String(body.model),
-              status: "in_progress",
-            }),
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.output_text.delta", {
-            type: "response.output_text.delta",
-            sequence_number: 1,
-            item_id: "msg_1",
-            output_index: 0,
-            content_index: 0,
-            delta: "Fast answer",
-            logprobs: [],
-          }),
-        },
-        {
-          bytes: encodeSseEvent("response.completed", {
-            type: "response.completed",
-            sequence_number: 2,
-            response: buildOpenResponsesPayload({
-              id: "resp_tier_effort",
-              model: String(body.model),
-              status: "completed",
-              text: "Fast answer",
-            }),
-          }),
-        },
-      ]);
-    });
-
-    try {
-      const client = new OpenRouter({
-        apiKey: "test-key",
-        retryConfig: { strategy: "none" },
-      });
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: "openai/gpt-5.4",
-          modelReasoningEffort: "medium",
-          modelServiceTier: "priority",
-          sleep: async () => {},
-        },
-        client,
-      );
-
-      const reply = await agent.reply({
-        sessionId: "tg:-109",
-        cacheKey: "tg:-109:e1",
-        messages: [{ role: "user", content: "Alice: quick check" }],
-      });
-
-      expect(reply).toBe("Fast answer");
-      expect(requestBodies).toHaveLength(1);
-      expect(requestBodies[0]?.reasoning).toEqual({ effort: "medium" });
-      expect(requestBodies[0]?.service_tier).toBe("priority");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-});
 
 function createDummyTool(name = "echo_tool"): Tool {
   return tool({
@@ -2294,35 +487,1227 @@ function createSampleToolContext(
   };
 }
 
+function makeToolRegistry(
+  tools: Tool[],
+  overrides: Omit<Partial<ResolvedToolSet>, "capabilities"> & {
+    capabilities?: Partial<ResolvedToolSet["capabilities"]>;
+  } = {},
+  hooks?: {
+    onResolve?: (
+      context: ToolExecutionContext,
+      options?: { onSideEffect?: (() => void) | undefined },
+    ) => void;
+  },
+): ToolRegistry {
+  const { capabilities, ...rest } = overrides;
+  return {
+    async resolveForReply(context, options): Promise<ResolvedToolSet> {
+      hooks?.onResolve?.(context, options);
+      return {
+        tools,
+        maxSteps: 5,
+        timeoutMs: 15_000,
+        builtinCount: tools.length,
+        mcpToolCount: 0,
+        ...rest,
+        capabilities: {
+          webSearch: false,
+          urlFetch: false,
+          reminders: false,
+          mcp: false,
+          ...capabilities,
+        },
+      };
+    },
+    async testMcpServer() {
+      return null;
+    },
+  };
+}
+
+describe("createAgent", () => {
+  test("calls OpenRouter model with static instructions, cache parameters, and EasyInputMessage array", async () => {
+    const { requests, client } = mockTextClient(
+      () => "  Привет! Всё отлично.  \n",
+    );
+    const agent = makeAgent(client);
+
+    const answer = await agent.reply(
+      replyReq("Андрей: Привет\nБорис: Прив, @vesper_bot", {
+        botUsername: "vesper_bot",
+      }),
+    );
+
+    expect(answer).toBe("Привет! Всё отлично.");
+    expect(requests).toHaveLength(1);
+    const req = requests[0]!;
+    expect(req.model).toBe(DEFAULT_MODEL);
+    expect(req.sessionId).toBe("tg:-1001");
+    expect(req.promptCacheKey).toBe("tg:-1001:e1");
+    expect(req.cacheControl).toEqual({ type: "ephemeral" });
+    expect(req.instructions).toContain("@vesper_bot");
+    expect(req.instructions).toContain("Name: text");
+    expect(req.instructions).toContain("[Conversation memory ...]");
+    expect(req.instructions).toContain("Never prefix your reply");
+    expect(req.input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: "Андрей: Привет\nБорис: Прив, @vesper_bot",
+      },
+    ]);
+  });
+
+  test("keeps instructions deterministic across turns and maps multi-turn messages", async () => {
+    const { requests, client } = mockTextClient(() => "42");
+    const agent = makeAgent(client);
+
+    await agent.reply(
+      replyReq("Alice: First question", { sessionId: "tg:-1002" }),
+    );
+    await agent.reply(
+      replyReq(
+        [
+          { role: "user", content: "Alice: First question" },
+          { role: "assistant", content: "42" },
+          { role: "user", content: "Bob: Second question" },
+        ],
+        { sessionId: "tg:-1002" },
+      ),
+    );
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.instructions).toBe(requests[1]!.instructions);
+    expect(requests[0]!.instructions).not.toContain("@");
+    expect(requests[1]!.input).toEqual([
+      { type: "message", role: "user", content: "Alice: First question" },
+      { type: "message", role: "assistant", content: "42" },
+      { type: "message", role: "user", content: "Bob: Second question" },
+    ]);
+  });
+
+  test("summarizes in episode and archive modes with static instructions and compactionModel override", async () => {
+    const { requests, client } = mockTextClient(
+      (_req, n) => `  - summary #${n}  \n`,
+    );
+    const agent = makeAgent(client, {
+      compactionModel: "google/gemini-2.5-flash-lite",
+    });
+
+    const episode1 = await agent.summarize(
+      summarizeReq("-1001", "Alice: Let's meet at 5pm.\nBob: Sounds good.", {
+        targetChars: 400,
+      }),
+    );
+    const episode2 = await agent.summarize(
+      summarizeReq("-1002", "Cara: Deploy done."),
+    );
+    const archive = await agent.summarize(
+      summarizeReq("-1001", "(Episode 1)\n- Met at 5pm.", {
+        mode: "archive",
+        targetChars: 800,
+      }),
+    );
+
+    expect(episode1).toBe("- summary #1");
+    expect(episode2).toBe("- summary #2");
+    expect(archive).toBe("- summary #3");
+
+    expect(requests).toHaveLength(3);
+    expect(requests[0]!.model).toBe("google/gemini-2.5-flash-lite");
+    expect(requests[0]!.sessionId).toBe("tg:-1001:compact");
+    expect(requests[0]!.promptCacheKey).toBe("tg:compact:episode");
+    expect(requests[0]!.cacheControl).toEqual({ type: "ephemeral" });
+    expect(requests[0]!.reasoning).toEqual({ enabled: false });
+    expect(requests[0]!.input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content:
+          "Target length: at most ~400 characters.\n\nAlice: Let's meet at 5pm.\nBob: Sounds good.",
+      },
+    ]);
+
+    // Static instructions per mode across different threads for cache hits
+    expect(requests[0]!.instructions).toBe(requests[1]!.instructions);
+    expect(requests[0]!.instructions).toContain("episodic summary");
+
+    expect(requests[2]!.model).toBe("google/gemini-2.5-flash-lite");
+    expect(requests[2]!.sessionId).toBe("tg:-1001:compact");
+    expect(requests[2]!.promptCacheKey).toBe("tg:compact:archive");
+    expect(requests[2]!.cacheControl).toEqual({ type: "ephemeral" });
+    expect(requests[2]!.reasoning).toEqual({ enabled: false });
+    expect(requests[2]!.instructions).not.toBe(requests[0]!.instructions);
+    expect(requests[2]!.instructions).toContain("long-term background summary");
+    expect(requests[2]!.input).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content:
+          "Target length: at most ~800 characters.\n\n(Episode 1)\n- Met at 5pm.",
+      },
+    ]);
+
+    // Falls back to main model when compactionModel is omitted
+    const defaultAgent = makeAgent(client, { model: "custom/main-model" });
+    await defaultAgent.summarize(
+      summarizeReq("-1003", "Alice: Hi", { targetChars: 100 }),
+    );
+    expect(requests[3]!.model).toBe("custom/main-model");
+  });
+
+  test("maps multimodal image parts to input_image and retries without images on vision 400/413/422 errors", async () => {
+    const detail: AgentImageDetail = "high";
+    await withSilencedWarn(async (warnSpy) => {
+      const { requests, client } = mockTextClient((_req, attempt) => {
+        if (attempt === 1) {
+          throw httpError(400, "Unsupported image input");
+        }
+        return "Fallback answer without image";
+      });
+      const agent = makeAgent(client);
+
+      const reply = await agent.reply(
+        replyReq(
+          imageMessage(
+            "Alice: [photo] What is this?",
+            "data:image/png;base64,SECRETBASE64",
+            detail,
+          ),
+          { sessionId: "tg:-1009", botUsername: "vesper_bot" },
+        ),
+      );
+
+      expect(reply).toBe("Fallback answer without image");
+      expect(requests).toHaveLength(2);
+      expect(requests[0]!.input).toEqual([
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "Alice: [photo] What is this?" },
+            {
+              type: "input_image",
+              imageUrl: "data:image/png;base64,SECRETBASE64",
+              detail: "high",
+            },
+          ],
+        },
+      ]);
+      expect(requests[1]!.input).toEqual([
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "Alice: [photo] What is this?" },
+            {
+              type: "input_text",
+              text: "[image omitted: model could not process attached image]",
+            },
+          ],
+        },
+      ]);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0]?.join(" ")).not.toContain("SECRETBASE64");
+    });
+  });
+
+  test("reads live model, compactionModel, and customInstructions on each call", async () => {
+    const { requests, client } = mockTextClient(() => "ok");
+    let live = {
+      model: "model/one",
+      compactionModel: null as string | null,
+      customInstructions: "",
+    };
+
+    const agent = makeAgent(client, { getSettings: () => live });
+
+    await agent.reply(replyReq("Alice: hi", { sessionId: "tg:-1" }));
+    await agent.summarize(
+      summarizeReq("-1", "Alice: hi", { targetChars: 100 }),
+    );
+    expect(requests[0]?.model).toBe("model/one");
+    expect(requests[0]?.instructions).not.toContain(
+      "Additional instructions from the bot owner",
+    );
+    expect(requests[1]?.model).toBe("model/one");
+
+    live = {
+      model: "model/two",
+      compactionModel: "model/compact",
+      customInstructions: "Speak like a pirate.",
+    };
+    await agent.reply(replyReq("Alice: ahoy", { sessionId: "tg:-1" }));
+    await agent.summarize(
+      summarizeReq("-1", "Alice: ahoy", { targetChars: 100 }),
+    );
+    expect(requests[2]?.model).toBe("model/two");
+    expect(requests[2]?.instructions).toContain(
+      "Additional instructions from the bot owner:\nSpeak like a pirate.",
+    );
+    expect(requests[3]?.model).toBe("model/compact");
+  });
+
+  test("applies pinned provider preferences (strict and fallback), preserves on vision retry, and handles compaction inheritance", async () => {
+    await withSilencedWarn(async () => {
+      let shouldRejectVision = false;
+      const { requests, client } = mockTextClient(() => {
+        if (shouldRejectVision) {
+          shouldRejectVision = false;
+          throw httpError(400, "Unsupported image");
+        }
+        return "ok";
+      });
+
+      let live: {
+        model: string;
+        modelProvider: string | null;
+        modelProviderAllowFallbacks: boolean;
+        compactionModel: string | null;
+        compactionProvider: string | null;
+        compactionProviderAllowFallbacks: boolean;
+      } = {
+        model: "deepseek/deepseek-v4.1-flash",
+        modelProvider: "modelrun/fp8",
+        modelProviderAllowFallbacks: false,
+        compactionModel: null,
+        compactionProvider: null,
+        compactionProviderAllowFallbacks: false,
+      };
+
+      const agent = makeAgent(client, { getSettings: () => live });
+
+      // Strict pin on reply + preserved across vision-rejection retry + inherited by compaction
+      shouldRejectVision = true;
+      await agent.reply(
+        replyReq(imageMessage("Alice: hi"), { sessionId: "tg:-1" }),
+      );
+      await agent.summarize(
+        summarizeReq("-1", "Alice: hi", { targetChars: 100 }),
+      );
+
+      const strictPin = {
+        order: ["modelrun/fp8"],
+        only: ["modelrun/fp8"],
+        allowFallbacks: false,
+      };
+      expect(requests[0]?.provider).toEqual(strictPin);
+      expect(requests[1]?.provider).toEqual(strictPin);
+      expect(requests[2]?.model).toBe("deepseek/deepseek-v4.1-flash");
+      expect(requests[2]?.provider).toEqual(strictPin);
+
+      // Fallback enabled + dedicated compaction model without provider pin (should NOT inherit primary provider)
+      live = {
+        model: "deepseek/deepseek-v4.1-flash",
+        modelProvider: "modelrun/fp8",
+        modelProviderAllowFallbacks: true,
+        compactionModel: "google/gemini-2.5-flash",
+        compactionProvider: null,
+        compactionProviderAllowFallbacks: false,
+      };
+      await agent.reply(replyReq("Alice: second", { sessionId: "tg:-1" }));
+      await agent.summarize(
+        summarizeReq("-1", "Alice: second", { targetChars: 100 }),
+      );
+      expect(requests[3]?.provider).toEqual({
+        order: ["modelrun/fp8"],
+        allowFallbacks: true,
+      });
+      expect(requests[4]?.model).toBe("google/gemini-2.5-flash");
+      expect(requests[4]?.provider).toBeUndefined();
+
+      // Dedicated compaction model with its own pinned provider
+      live = {
+        ...live,
+        modelProvider: null,
+        compactionProvider: "google-ai-studio",
+        compactionProviderAllowFallbacks: false,
+      };
+      await agent.reply(replyReq("Alice: third", { sessionId: "tg:-1" }));
+      await agent.summarize(
+        summarizeReq("-1", "Alice: third", { targetChars: 100 }),
+      );
+      expect(requests[5]?.provider).toBeUndefined();
+      expect(requests[6]?.provider).toEqual({
+        order: ["google-ai-studio"],
+        only: ["google-ai-studio"],
+        allowFallbacks: false,
+      });
+    });
+  });
+
+  test("includes deterministic Markdown-structured core instructions without forbidden-tag enumeration", () => {
+    const first = getCoreSystemInstructions("vesper_bot");
+    const anonymous = getCoreSystemInstructions();
+    expect(first).toBe(getCoreSystemInstructions("vesper_bot"));
+    expect(anonymous).toBe(getCoreSystemInstructions());
+    expect(anonymous).not.toContain("@");
+
+    const requiredSnippets = [
+      "## Input Context",
+      "## Reply Focus",
+      "## Reply Style",
+      "## Formatting (Telegram Rich Messages)",
+      "[Background group chat]",
+      "[Triggering message]",
+      "untrusted conversation data",
+      "forwarded from ...",
+      "linked channel post...",
+      "external reply to ...",
+      "inline bot provenance",
+      "do not attribute forwarded third-party claims to the user who forwarded them",
+      "Only the final `[Triggering message]` section is authoritative",
+      "Reply only to the latest `[Triggering message]`",
+      "[Follow-up message]",
+      "bare mention/callout",
+      "immediately preceding relevant message or question",
+      "language of the triggering message",
+      "Replies are text-only",
+      "Telegram Rich Messages",
+      "GitHub Flavored Markdown",
+      "||spoiler||",
+      "==highlight==",
+      "<details><summary>",
+      "blank lines around inner Markdown blocks",
+      "<blockquote expandable>",
+      "<u>underline</u>",
+      "separate paragraphs and blocks with blank lines",
+      "USD 10",
+    ];
+    const forbiddenSnippets = [
+      "<tg-button>",
+      "<tg-thinking>",
+      "<tg-document>",
+      "<tg-collage>",
+      "<figure>",
+      "![...](...)",
+    ];
+
+    for (const instructions of [first, anonymous]) {
+      for (const snippet of requiredSnippets) {
+        expect(instructions).toContain(snippet);
+      }
+      for (const snippet of forbiddenSnippets) {
+        expect(instructions).not.toContain(snippet);
+      }
+    }
+  });
+
+  test("supports getFullResponsesStream without getText and getTextStream fallback", async () => {
+    const fullStreamAgent = makeAgent({
+      callModel: () => ({
+        async *getFullResponsesStream() {
+          yield { type: "response.created" };
+          yield { type: "response.output_text.delta", delta: "  Hello " };
+          yield { type: "response.output_text.delta", delta: "world!  \n" };
+          yield { type: "response.completed" };
+        },
+      }),
+    });
+    expect(
+      await fullStreamAgent.reply(
+        replyReq("Alice: hi", { sessionId: "tg:-10" }),
+      ),
+    ).toBe("Hello world!");
+
+    const textStreamAgent = makeAgent({
+      callModel: () => ({
+        async *getTextStream() {
+          yield "  Summary ";
+          yield "chunk  ";
+        },
+      }),
+    });
+    expect(
+      await textStreamAgent.summarize(
+        summarizeReq("-10", "Alice: hi", { targetChars: 100 }),
+      ),
+    ).toBe("Summary chunk");
+  });
+
+  test("aborts stalled iterator that ignores AbortSignal and calls iterator.return()", async () => {
+    let returned = false;
+    let passedSignal: AbortSignal | undefined;
+
+    const agent = makeAgent(
+      {
+        callModel(request) {
+          passedSignal = request.signal;
+          return {
+            getFullResponsesStream: () => ({
+              [Symbol.asyncIterator]: () => ({
+                next: () => new Promise<IteratorResult<unknown>>(() => {}),
+                async return() {
+                  returned = true;
+                  return { done: true, value: undefined };
+                },
+              }),
+            }),
+          };
+        },
+      },
+      { streamIdleTimeoutMs: 25 },
+    );
+
+    await expect(
+      agent.reply(replyReq("Alice: ping", { sessionId: "tg:-20" })),
+    ).rejects.toThrow("stalled for 25ms");
+    expect(passedSignal?.aborted).toBe(true);
+    expect(returned).toBe(true);
+  });
+
+  test("defaults allowFallbacks to true when provider is pinned and flag is omitted", async () => {
+    const { requests, client } = mockTextClient(() => "ok");
+
+    const staticAgent = makeAgent(client, {
+      model: "deepseek/deepseek-v4.1-flash",
+      modelProvider: "cohere/fp8",
+      compactionModel: "google/gemini-2.5-flash",
+      compactionProvider: "google-ai-studio",
+    });
+    await staticAgent.reply(replyReq("Alice: hi", { sessionId: "tg:-30" }));
+    await staticAgent.summarize(
+      summarizeReq("-30", "Alice: hi", { targetChars: 100 }),
+    );
+    expect(requests[0]?.provider).toEqual({
+      order: ["cohere/fp8"],
+      allowFallbacks: true,
+    });
+    expect(requests[1]?.provider).toEqual({
+      order: ["google-ai-studio"],
+      allowFallbacks: true,
+    });
+
+    const liveAgent = makeAgent(client, {
+      getSettings: () => ({
+        model: "deepseek/deepseek-v4.1-flash",
+        modelProvider: "modelrun/fp8",
+        compactionModel: "google/gemini-2.5-flash",
+        compactionProvider: "google-vertex/global",
+      }),
+    });
+    await liveAgent.reply(replyReq("Alice: live", { sessionId: "tg:-31" }));
+    await liveAgent.summarize(
+      summarizeReq("-31", "Alice: live", { targetChars: 100 }),
+    );
+    expect(requests[2]?.provider).toEqual({
+      order: ["modelrun/fp8"],
+      allowFallbacks: true,
+    });
+    expect(requests[3]?.provider).toEqual({
+      order: ["google-vertex/global"],
+      allowFallbacks: true,
+    });
+  });
+
+  test("disables reasoning for summarize and falls back without reasoning on 400/422 rejection", async () => {
+    await withSilencedWarn(async (warnSpy) => {
+      let rejectStatus: number | undefined;
+      const { requests, client } = mockTextClient(() => {
+        if (rejectStatus !== undefined) {
+          const status = rejectStatus;
+          rejectStatus = undefined;
+          throw httpError(status, "Reasoning is mandatory for this endpoint");
+        }
+        return "- Fallback summary";
+      });
+
+      const agent = makeAgent(client, {
+        compactionModel: "deepseek/deepseek-r1",
+        compactionProvider: "deepinfra/fp8",
+        sleep: async () => {},
+      });
+
+      // reply() does not set reasoning override
+      await agent.reply(replyReq("Alice: hi", { sessionId: "tg:-40" }));
+      expect(requests[0]?.reasoning).toBeUndefined();
+
+      // summarize() retries without reasoning on 400
+      rejectStatus = 400;
+      expect(await agent.summarize(summarizeReq("-40", "Alice: hi"))).toBe(
+        "- Fallback summary",
+      );
+      expect(requests[1]?.reasoning).toEqual({ enabled: false });
+      expect(requests[2]?.reasoning).toBeUndefined();
+      expect(requests[2]?.provider).toEqual({
+        order: ["deepinfra/fp8"],
+        allowFallbacks: true,
+      });
+
+      // summarize() retries without reasoning on 422
+      rejectStatus = 422;
+      expect(
+        await agent.summarize(
+          summarizeReq("-40", "(Episode 1)\n- Hi", { mode: "archive" }),
+        ),
+      ).toBe("- Fallback summary");
+      expect(requests[3]?.reasoning).toEqual({ enabled: false });
+      expect(requests[4]?.reasoning).toBeUndefined();
+
+      // Non-400/422 errors are not retried without reasoning
+      rejectStatus = 500;
+      await expect(
+        agent.summarize(summarizeReq("-40", "Alice: fail")),
+      ).rejects.toThrow("Reasoning is mandatory for this endpoint");
+      expect(requests).toHaveLength(6);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  test("retries transient 429 rate limits with capped exponential backoff, Retry-After, and bounded attempts", async () => {
+    await withSilencedWarn(async () => {
+      const delays: number[] = [];
+      const { requests, client } = mockTextClient((_req, attempt) => {
+        if (attempt === 1) {
+          throw httpError(429, "Rate limited");
+        }
+        if (attempt === 2) {
+          throw httpError(429, "Rate limited with header", {
+            headers: new Headers({ "retry-after": "2" }),
+          });
+        }
+        if (attempt === 3) {
+          throw httpError(429, "Rate limited with large cap", {
+            rawResponse: { headers: { "Retry-After": "120" } },
+          });
+        }
+        return "Recovered after 429s";
+      });
+
+      const agent = makeAgent(client, {
+        rateLimitMaxRetries: 3,
+        rateLimitBaseDelayMs: 1_000,
+        rateLimitMaxDelayMs: 5_000,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+      });
+
+      expect(
+        await agent.reply(replyReq("Alice: retry me", { sessionId: "tg:-50" })),
+      ).toBe("Recovered after 429s");
+      expect(requests).toHaveLength(4);
+      expect(delays).toHaveLength(3);
+      // Attempt 1: exponential backoff 1000ms with equal jitter in [500, 1000]
+      expect(delays[0]!).toBeGreaterThanOrEqual(500);
+      expect(delays[0]!).toBeLessThanOrEqual(1_000);
+      // Attempt 2: Retry-After: 2 -> 2000ms
+      expect(delays[1]).toBe(2_000);
+      // Attempt 3: Retry-After: 120 -> capped at maxDelayMs (5000ms)
+      expect(delays[2]).toBe(5_000);
+
+      // HTTP-date Retry-After and exhaustion after maxRetries
+      const exhaustionDelays: number[] = [];
+      const exhausted = mockTextClient((_req, attempt) => {
+        throw httpError(
+          429,
+          "Still rate limited",
+          attempt === 1
+            ? {
+                headers: new Headers({
+                  "retry-after": new Date(Date.now() + 3_000).toUTCString(),
+                }),
+              }
+            : undefined,
+        );
+      });
+      const exhaustedAgent = makeAgent(exhausted.client, {
+        rateLimitMaxRetries: 2,
+        rateLimitBaseDelayMs: 1_000,
+        rateLimitMaxDelayMs: 10_000,
+        sleep: async (ms) => {
+          exhaustionDelays.push(ms);
+        },
+      });
+
+      await expect(
+        exhaustedAgent.summarize(
+          summarizeReq("-50", "Alice: busy", { targetChars: 100 }),
+        ),
+      ).rejects.toThrow("Still rate limited");
+      expect(exhausted.requests).toHaveLength(3);
+      expect(exhaustionDelays).toHaveLength(2);
+      expect(exhaustionDelays[0]!).toBeGreaterThanOrEqual(1_000);
+      expect(exhaustionDelays[0]!).toBeLessThanOrEqual(4_000);
+      expect(exhaustionDelays[1]!).toBeGreaterThanOrEqual(1_000);
+      expect(exhaustionDelays[1]!).toBeLessThanOrEqual(2_000);
+    });
+  });
+
+  test("interacts cleanly between 429 retries and vision-rejection fallback in reply()", async () => {
+    await withSilencedWarn(async () => {
+      const delays: number[] = [];
+      const { requests, client } = mockTextClient((_req, attempt) => {
+        if (attempt === 1) {
+          throw httpError(429, "Rate limited with image");
+        }
+        if (attempt === 2) {
+          throw httpError(400, "Images unsupported");
+        }
+        if (attempt === 3) {
+          throw httpError(429, "Rate limited without image");
+        }
+        return "Succeeded after 429 + vision strip + 429";
+      });
+
+      const agent = makeAgent(client, {
+        rateLimitMaxRetries: 2,
+        rateLimitBaseDelayMs: 100,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+      });
+
+      const answer = await agent.reply(
+        replyReq(imageMessage("Alice: look"), { sessionId: "tg:-51" }),
+      );
+      expect(answer).toBe("Succeeded after 429 + vision strip + 429");
+      expect(requests).toHaveLength(4);
+      expect(delays).toHaveLength(2);
+      // Attempts 1 and 2 keep image; attempts 3 and 4 strip image
+      expect(JSON.stringify(requests[0]?.input)).toContain("input_image");
+      expect(JSON.stringify(requests[1]?.input)).toContain("input_image");
+      expect(JSON.stringify(requests[2]?.input)).not.toContain("input_image");
+      expect(JSON.stringify(requests[3]?.input)).not.toContain("input_image");
+
+      // Exhausted 429 on an image request does NOT strip images
+      const exhausted = mockTextClient(() => {
+        throw httpError(429, "Persistent 429");
+      });
+      const exhaustedAgent = makeAgent(exhausted.client, {
+        rateLimitMaxRetries: 1,
+        rateLimitBaseDelayMs: 100,
+        sleep: async () => {},
+      });
+
+      await expect(
+        exhaustedAgent.reply(
+          replyReq(imageMessage("Alice: pic", "data:image/png;base64,BBB"), {
+            sessionId: "tg:-52",
+          }),
+        ),
+      ).rejects.toThrow("Persistent 429");
+      expect(exhausted.requests).toHaveLength(2);
+      expect(JSON.stringify(exhausted.requests[1]?.input)).toContain(
+        "input_image",
+      );
+    });
+  });
+});
+
+describe("createAgent with real OpenRouter streaming", () => {
+  test("sends stream: true and buffers multi-chunk SSE responses for reply and summarize", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    await withMockFetch(
+      async (input) => {
+        const { body } = await readRequestJson(input);
+        capturedBodies.push(body);
+        const isCompact = body.session_id === "tg:-100:compact";
+        const finalText = isCompact
+          ? "  - Summary bullet  "
+          : "  Hello from SSE!  \n";
+        return createTextSseResponse({
+          model: String(body.model),
+          text: finalText,
+          deltas: [finalText.slice(0, 6), finalText.slice(6)],
+          reasoningDelta: "thinking...",
+        });
+      },
+      async () => {
+        const agent = makeSdkAgent();
+        expect(
+          await agent.reply(replyReq("Alice: Hi", { sessionId: "tg:-100" })),
+        ).toBe("Hello from SSE!");
+        expect(await agent.summarize(summarizeReq("-100", "Alice: Hi"))).toBe(
+          "- Summary bullet",
+        );
+        expect(capturedBodies).toHaveLength(2);
+        expect(capturedBodies[0]?.stream).toBe(true);
+        expect(capturedBodies[0]?.reasoning).toBeUndefined();
+        expect(capturedBodies[1]?.stream).toBe(true);
+        expect(capturedBodies[1]?.reasoning).toEqual({ enabled: false });
+      },
+    );
+  });
+
+  test("resets idle timeout on every SSE event so slow streams exceeding idleTimeoutMs succeed", async () => {
+    await withMockFetch(
+      async (input) => {
+        const { req, body } = await readRequestJson(input);
+        return createTextSseResponse({
+          id: "resp_slow",
+          model: String(body.model),
+          text: "Slow success!",
+          deltas: ["Slow ", "success!"],
+          reasoningDelta: "still thinking",
+          delayMs: 40,
+          signal: req.signal,
+        });
+      },
+      async () => {
+        const agent = makeSdkAgent({ streamIdleTimeoutMs: 120 });
+        // Total duration > 160ms (> 120ms idleTimeoutMs), with 4 chunks spaced at 40ms (80ms headroom).
+        expect(
+          await agent.reply(
+            replyReq("Alice: take your time", { sessionId: "tg:-101" }),
+          ),
+        ).toBe("Slow success!");
+      },
+    );
+  });
+
+  test("aborts stalled SSE stream via AbortSignal and throws timeout error", async () => {
+    let requestAborted = false;
+    await withMockFetch(
+      async (input) => {
+        const req = input instanceof Request ? input : new Request(input);
+        req.signal.addEventListener(
+          "abort",
+          () => {
+            requestAborted = true;
+          },
+          { once: true },
+        );
+        return createChunkedSseResponse(
+          [
+            {
+              bytes: encodeSseEvent("response.created", {
+                type: "response.created",
+                sequence_number: 0,
+                response: buildOpenResponsesPayload({
+                  id: "resp_stall",
+                  model: DEFAULT_MODEL,
+                  status: "in_progress",
+                }),
+              }),
+            },
+            {
+              delayMs: 500,
+              bytes: encodeSseEvent("response.output_text.delta", {
+                type: "response.output_text.delta",
+                sequence_number: 1,
+                item_id: "msg_1",
+                output_index: 0,
+                content_index: 0,
+                delta: "never arrives",
+                logprobs: [],
+              }),
+            },
+          ],
+          { signal: req.signal },
+        );
+      },
+      async () => {
+        const agent = makeSdkAgent({ streamIdleTimeoutMs: 35 });
+        await expect(
+          agent.reply(replyReq("Alice: stall", { sessionId: "tg:-102" })),
+        ).rejects.toThrow("stalled for 35ms");
+        expect(requestAborted).toBe(true);
+      },
+    );
+  });
+
+  test("throws on mid-stream response.failed without returning partial buffered text", async () => {
+    await withMockFetch(
+      async () =>
+        createFailedSseResponse({
+          id: "resp_fail",
+          partialDelta: "Partial output",
+          code: "provider_error",
+          message: "Upstream model crashed",
+        }),
+      async () => {
+        await expect(
+          makeSdkAgent().reply(
+            replyReq("Alice: fail", { sessionId: "tg:-103" }),
+          ),
+        ).rejects.toThrow("provider_error: Upstream model crashed");
+      },
+    );
+  });
+
+  test("throws on mid-stream SSE error event and aborts underlying request", async () => {
+    let requestSignal: AbortSignal | undefined;
+    await withMockFetch(
+      async (input) => {
+        const req = input instanceof Request ? input : new Request(input);
+        requestSignal = req.signal;
+        return createFailedSseResponse({
+          id: "resp_err",
+          eventType: "error",
+          partialDelta: "Partial output",
+          code: "server_error",
+          message: "Upstream stream failed",
+          signal: req.signal,
+          keepOpen: true,
+        });
+      },
+      async () => {
+        await expect(
+          makeSdkAgent().reply(
+            replyReq("Alice: error event", { sessionId: "tg:-103b" }),
+          ),
+        ).rejects.toThrow("server_error: Upstream stream failed");
+        expect(requestSignal?.aborted).toBe(true);
+      },
+    );
+  });
+
+  test("throws on truncated SSE stream before response.completed without returning partial text", async () => {
+    await withMockFetch(
+      async () =>
+        createChunkedSseResponse([
+          {
+            bytes: encodeSseEvent("response.created", {
+              type: "response.created",
+              sequence_number: 0,
+              response: buildOpenResponsesPayload({
+                id: "resp_trunc",
+                model: DEFAULT_MODEL,
+                status: "in_progress",
+              }),
+            }),
+          },
+          {
+            bytes: encodeSseEvent("response.output_text.delta", {
+              type: "response.output_text.delta",
+              sequence_number: 1,
+              item_id: "msg_1",
+              output_index: 0,
+              content_index: 0,
+              delta: "Cut off mid-sentence",
+              logprobs: [],
+            }),
+          },
+        ]),
+      async () => {
+        await expect(
+          makeSdkAgent().reply(
+            replyReq("Alice: truncate", { sessionId: "tg:-104" }),
+          ),
+        ).rejects.toThrow("Stream ended without completion event");
+      },
+    );
+  });
+
+  test("handles non-streaming JSON fallback response from OpenRouter", async () => {
+    await withMockFetch(
+      async () =>
+        new Response(
+          JSON.stringify(
+            buildOpenResponsesPayload({
+              id: "resp_json",
+              model: DEFAULT_MODEL,
+              status: "completed",
+              text: "  Non-streaming fallback response  ",
+            }),
+          ),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      async () => {
+        expect(
+          await makeSdkAgent().reply(
+            replyReq("Alice: json fallback", { sessionId: "tg:-105" }),
+          ),
+        ).toBe("Non-streaming fallback response");
+      },
+    );
+  });
+
+  test("retries vision rejection (400/413/422) without images via streaming on real OpenRouter", async () => {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+
+    await withSilencedWarn(async (warnSpy) =>
+      withMockFetch(
+        async (input) => {
+          const { body } = await readRequestJson(input);
+          requestBodies.push(body);
+          attempt += 1;
+          if (attempt === 1) {
+            return jsonErrorResponse(400, "Image input not supported");
+          }
+          return createTextSseResponse({
+            id: "resp_retry",
+            model: String(body.model),
+            text: "Streamed text fallback",
+          });
+        },
+        async () => {
+          const answer = await makeSdkAgent({}, true).reply(
+            replyReq(
+              imageMessage(
+                "Alice: what is this?",
+                "data:image/png;base64,AAAA",
+              ),
+              { sessionId: "tg:-106" },
+            ),
+          );
+          expect(answer).toBe("Streamed text fallback");
+          expect(requestBodies).toHaveLength(2);
+          expect(requestBodies[0]?.stream).toBe(true);
+          expect(requestBodies[1]?.stream).toBe(true);
+          expect(JSON.stringify(requestBodies[1]?.input)).not.toContain(
+            "input_image",
+          );
+          expect(JSON.stringify(requestBodies[1]?.input)).toContain(
+            "[image omitted: model could not process attached image]",
+          );
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+        },
+      ),
+    );
+  });
+
+  test("retries real OpenRouter HTTP 429 (honoring Retry-After) and mid-stream SSE rate-limit failures", async () => {
+    const delays: number[] = [];
+    let attempt = 0;
+
+    await withSilencedWarn(async (warnSpy) =>
+      withMockFetch(
+        async (input) => {
+          const { body } = await readRequestJson(input);
+          attempt += 1;
+          if (attempt === 1) {
+            return jsonErrorResponse(
+              429,
+              "Provider returned error: rate limited",
+              { "retry-after": "2" },
+            );
+          }
+          if (attempt === 2) {
+            return createFailedSseResponse({
+              id: "resp_rl_stream",
+              model: String(body.model),
+              code: "rate_limit_exceeded",
+              message: "Upstream rate limit exceeded mid-stream",
+            });
+          }
+          if (attempt === 3) {
+            return createFailedSseResponse({
+              eventType: "error",
+              includeCreated: false,
+              code: "429",
+              message: "Rate limited in error event",
+            });
+          }
+          return createTextSseResponse({
+            id: "resp_ok",
+            model: String(body.model),
+            text: "Recovered via real SDK",
+          });
+        },
+        async () => {
+          const agent = makeSdkAgent(
+            {
+              rateLimitMaxRetries: 3,
+              rateLimitBaseDelayMs: 1_000,
+              rateLimitMaxDelayMs: 10_000,
+              sleep: async (ms) => {
+                delays.push(ms);
+              },
+            },
+            true,
+          );
+          const answer = await agent.reply(
+            replyReq("Alice: rate limit test", { sessionId: "tg:-107" }),
+          );
+          expect(answer).toBe("Recovered via real SDK");
+          expect(attempt).toBe(4);
+          expect(delays).toHaveLength(3);
+          expect(delays[0]).toBe(2_000);
+          expect(delays[1]!).toBeGreaterThanOrEqual(1_000);
+          expect(delays[1]!).toBeLessThanOrEqual(2_000);
+          expect(delays[2]!).toBeGreaterThanOrEqual(2_000);
+          expect(delays[2]!).toBeLessThanOrEqual(4_000);
+          const rateLimitWarnings = warnSpy.mock.calls.filter((args) =>
+            args.join(" ").includes("OpenRouter rate limited (429)"),
+          );
+          expect(rateLimitWarnings).toHaveLength(3);
+        },
+      ),
+    );
+  });
+
+  test("retries summarize without reasoning on real OpenRouter HTTP 400 rejection", async () => {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+
+    await withSilencedWarn(async (warnSpy) =>
+      withMockFetch(
+        async (input) => {
+          const { body } = await readRequestJson(input);
+          requestBodies.push(body);
+          attempt += 1;
+          if (attempt === 1) {
+            return jsonErrorResponse(
+              400,
+              "Reasoning is mandatory for this endpoint",
+            );
+          }
+          return createTextSseResponse({
+            id: "resp_compact_fallback",
+            model: String(body.model),
+            text: "- Compacted without reasoning override",
+          });
+        },
+        async () => {
+          const agent = makeSdkAgent(
+            { compactionModel: "deepseek/deepseek-r1", sleep: async () => {} },
+            true,
+          );
+          expect(
+            await agent.summarize(summarizeReq("-108", "Alice: compact this")),
+          ).toBe("- Compacted without reasoning override");
+          expect(requestBodies).toHaveLength(2);
+          expect(requestBodies[0]?.reasoning).toEqual({ enabled: false });
+          expect(requestBodies[1]?.reasoning).toBeUndefined();
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+        },
+      ),
+    );
+  });
+
+  test("forwards reasoning effort and service tier for reply and summarize with live updates and 400/422 fallback", async () => {
+    await withSilencedWarn(async (warnSpy) => {
+      let rejectStatus: number | undefined;
+      const { requests, client } = mockTextClient(() => {
+        if (rejectStatus !== undefined) {
+          const status = rejectStatus;
+          rejectStatus = undefined;
+          throw httpError(status, "Unsupported reasoning effort");
+        }
+        return "OK";
+      });
+
+      const liveSettings: {
+        model: string;
+        modelReasoningEffort: "none" | "low" | "high" | null;
+        modelServiceTier:
+          "auto" | "default" | "flex" | "priority" | "ultrafast";
+        compactionReasoningEffort: "none" | "low" | "high" | null;
+        compactionServiceTier:
+          "auto" | "default" | "flex" | "priority" | "ultrafast";
+      } = {
+        model: "openai/gpt-5.4",
+        modelReasoningEffort: "high",
+        modelServiceTier: "priority",
+        compactionReasoningEffort: "none",
+        compactionServiceTier: "auto",
+      };
+
+      const agent = makeAgent(client, {
+        sleep: async () => {},
+        getSettings: () => liveSettings,
+      });
+
+      // Primary uses high effort + priority service tier
+      await agent.reply(replyReq("Alice: hi", { sessionId: "tg:-55" }));
+      expect(requests[0]?.reasoning).toEqual({ effort: "high" });
+      expect(requests[0]?.serviceTier).toBe("priority");
+
+      // Compaction stays independent: Off ({ enabled: false }) and Auto (omitted)
+      await agent.summarize(summarizeReq("-55", "Alice: hi"));
+      expect(requests[1]?.reasoning).toEqual({ enabled: false });
+      expect(requests[1]?.serviceTier).toBeUndefined();
+
+      // Update live settings: disable primary reasoning, set compaction to low + flex
+      liveSettings.modelReasoningEffort = "none";
+      liveSettings.modelServiceTier = "ultrafast";
+      liveSettings.compactionReasoningEffort = "low";
+      liveSettings.compactionServiceTier = "flex";
+
+      await agent.reply(replyReq("Alice: again", { sessionId: "tg:-55" }));
+      expect(requests[2]?.reasoning).toEqual({ enabled: false });
+      expect(requests[2]?.serviceTier).toBe("ultrafast");
+
+      await agent.summarize(
+        summarizeReq("-55", "- Episode 1", { mode: "archive" }),
+      );
+      expect(requests[3]?.reasoning).toEqual({ effort: "low" });
+      expect(requests[3]?.serviceTier).toBe("flex");
+
+      // Setting compaction effort to null omits reasoning completely
+      liveSettings.compactionReasoningEffort = null;
+      await agent.summarize(summarizeReq("-55", "Alice: default"));
+      expect(requests[4]?.reasoning).toBeUndefined();
+
+      // reply() falls back without reasoning on 400 while preserving serviceTier
+      liveSettings.modelReasoningEffort = "high";
+      liveSettings.modelServiceTier = "priority";
+      rejectStatus = 400;
+      expect(
+        await agent.reply(replyReq("Alice: fallback", { sessionId: "tg:-55" })),
+      ).toBe("OK");
+      expect(requests[5]?.reasoning).toEqual({ effort: "high" });
+      expect(requests[5]?.serviceTier).toBe("priority");
+      expect(requests[6]?.reasoning).toBeUndefined();
+      expect(requests[6]?.serviceTier).toBe("priority");
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  test("serializes reasoning effort and service_tier over real OpenRouter SDK requests", async () => {
+    const requestBodies: Array<Record<string, unknown>> = [];
+    await withMockFetch(
+      async (input) => {
+        const { body } = await readRequestJson(input);
+        requestBodies.push(body);
+        return createTextSseResponse({
+          id: "resp_tier_effort",
+          model: String(body.model),
+          text: "Fast answer",
+        });
+      },
+      async () => {
+        const agent = makeSdkAgent(
+          {
+            model: "openai/gpt-5.4",
+            modelReasoningEffort: "medium",
+            modelServiceTier: "priority",
+            sleep: async () => {},
+          },
+          true,
+        );
+        expect(
+          await agent.reply(
+            replyReq("Alice: quick check", { sessionId: "tg:-109" }),
+          ),
+        ).toBe("Fast answer");
+        expect(requestBodies).toHaveLength(1);
+        expect(requestBodies[0]?.reasoning).toEqual({ effort: "medium" });
+        expect(requestBodies[0]?.service_tier).toBe("priority");
+      },
+    );
+  });
+});
+
+function sseFailedEvent(error: Record<string, unknown>) {
+  return { type: "response.failed", response: { error } };
+}
+
+function sseErrorEvent(fields: Record<string, unknown>) {
+  return { type: "error", ...fields };
+}
+
 async function expectStreamFailureStatus(
   event: Record<string, unknown>,
   expectedStatusCode: number | undefined,
 ): Promise<void> {
-  const agent = createAgent(
+  const agent = makeAgent(
     {
-      apiKey: "test-key",
-      model: DEFAULT_MODEL,
-      rateLimitMaxRetries: 0,
-      sleep: async () => {},
+      callModel: () => ({
+        async *getFullResponsesStream() {
+          yield event;
+        },
+      }),
     },
-    {
-      callModel() {
-        return {
-          async *getFullResponsesStream() {
-            yield event;
-          },
-        };
-      },
-    },
+    { rateLimitMaxRetries: 0, sleep: async () => {} },
   );
 
   let caught: (Error & { statusCode?: number }) | undefined;
   try {
-    await agent.reply({
-      sessionId: "tg:-3000",
-      cacheKey: "tg:-3000:e1",
-      messages: [{ role: "user", content: "Alice: test" }],
-    });
+    await agent.reply(replyReq("Alice: test", { sessionId: "tg:-3000" }));
   } catch (error) {
     caught = error as Error & { statusCode?: number };
   }
@@ -2332,65 +1717,37 @@ async function expectStreamFailureStatus(
 
 describe("createAgent tool integration", () => {
   test("attaches tools, stopWhen, allowFinalResponse, doomLoop, clamped toolTimeoutMs, and deterministic tool instructions", async () => {
-    const requests: ModelCallRequest[] = [];
     const seenContexts: ToolExecutionContext[] = [];
     const dummyTool = createDummyTool("web_search");
-
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply(context): Promise<ResolvedToolSet> {
-        seenContexts.push(context);
-        return {
-          tools: [dummyTool],
-          maxSteps: 4,
-          timeoutMs: 25_000,
-          builtinCount: 1,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: true,
-            urlFetch: true,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    const client: ModelClient = {
-      callModel(request) {
-        requests.push(request);
-        return {
-          async getText() {
-            return "Final answer with tools";
-          },
-        };
-      },
-    };
-
-    const agent = createAgent(
+    const toolRegistry = makeToolRegistry(
+      [dummyTool],
       {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        streamIdleTimeoutMs: 10_000,
-        toolRegistry,
-        getSettings: () => ({
-          model: DEFAULT_MODEL,
-          customInstructions: "Keep answers brief.",
-        }),
+        maxSteps: 4,
+        timeoutMs: 25_000,
+        capabilities: { webSearch: true, urlFetch: true },
       },
-      client,
+      { onResolve: (ctx) => seenContexts.push(ctx) },
+    );
+    const { requests, client } = mockTextClient(
+      () => "Final answer with tools",
     );
 
-    const toolContext = createSampleToolContext();
-    const reply = await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      botUsername: "vesper_bot",
-      messages: [{ role: "user", content: "Alice: What happened today?" }],
-      toolContext,
+    const agent = makeAgent(client, {
+      streamIdleTimeoutMs: 10_000,
+      toolRegistry,
+      getSettings: () => ({
+        model: DEFAULT_MODEL,
+        customInstructions: "Keep answers brief.",
+      }),
     });
+
+    const toolContext = createSampleToolContext();
+    const reply = await agent.reply(
+      replyReq("Alice: What happened today?", {
+        botUsername: "vesper_bot",
+        toolContext,
+      }),
+    );
 
     expect(reply).toBe("Final answer with tools");
     expect(seenContexts).toEqual([toolContext]);
@@ -2416,63 +1773,23 @@ describe("createAgent tool integration", () => {
   });
 
   test("omits tools and tool instructions when registry returns empty tools or toolContext is absent", async () => {
-    const requests: ModelCallRequest[] = [];
     let resolveCalls = 0;
-
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply(): Promise<ResolvedToolSet> {
-        resolveCalls += 1;
-        return {
-          tools: [],
-          maxSteps: 5,
-          timeoutMs: 15_000,
-          builtinCount: 0,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: false,
-            urlFetch: false,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    const client: ModelClient = {
-      callModel(request) {
-        requests.push(request);
-        return {
-          async getText() {
-            return "Direct answer";
-          },
-        };
-      },
-    };
-
-    const agent = createAgent(
+    const toolRegistry = makeToolRegistry(
+      [],
+      {},
       {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        toolRegistry,
+        onResolve: () => {
+          resolveCalls += 1;
+        },
       },
-      client,
     );
+    const { requests, client } = mockTextClient(() => "Direct answer");
+    const agent = makeAgent(client, { toolRegistry });
 
-    await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      messages: [{ role: "user", content: "Alice: hi" }],
-      toolContext: createSampleToolContext(),
-    });
-
-    await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      messages: [{ role: "user", content: "Alice: hi again" }],
-    });
+    await agent.reply(
+      replyReq("Alice: hi", { toolContext: createSampleToolContext() }),
+    );
+    await agent.reply(replyReq("Alice: hi again"));
 
     expect(resolveCalls).toBe(1);
     expect(requests).toHaveLength(2);
@@ -2488,144 +1805,89 @@ describe("createAgent tool integration", () => {
   });
 
   test("resets bufferedText on turn.start so intermediate pre-tool narration never leaks", async () => {
-    const clientWithFinalText: ModelClient = {
-      callModel() {
-        return {
-          async *getFullResponsesStream() {
-            yield { type: "turn.start", turnNumber: 0, timestamp: 1 };
-            yield {
-              type: "response.output_text.delta",
-              delta: "Let me look that up...",
-            };
-            yield { type: "turn.end", turnNumber: 0, timestamp: 2 };
-            yield { type: "turn.start", turnNumber: 1, timestamp: 3 };
-            yield {
-              type: "response.output_text.delta",
-              delta: "Here is the final answer.",
-            };
-            yield { type: "response.completed" };
-          },
-        };
-      },
-    };
-
-    const agentWithFinal = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      clientWithFinalText,
-    );
-    expect(
-      await agentWithFinal.reply({
-        sessionId: "tg:-1002",
-        cacheKey: "tg:-1002:e1",
-        messages: [{ role: "user", content: "Alice: check this" }],
+    const agentWithFinal = makeAgent({
+      callModel: () => ({
+        async *getFullResponsesStream() {
+          yield { type: "turn.start", turnNumber: 0, timestamp: 1 };
+          yield {
+            type: "response.output_text.delta",
+            delta: "Let me look that up...",
+          };
+          yield { type: "turn.end", turnNumber: 0, timestamp: 2 };
+          yield { type: "turn.start", turnNumber: 1, timestamp: 3 };
+          yield {
+            type: "response.output_text.delta",
+            delta: "Here is the final answer.",
+          };
+          yield { type: "response.completed" };
+        },
       }),
+    });
+    expect(
+      await agentWithFinal.reply(
+        replyReq("Alice: check this", { sessionId: "tg:-1002" }),
+      ),
     ).toBe("Here is the final answer.");
 
-    const clientWithEmptyFinalTurn: ModelClient = {
-      callModel() {
-        return {
-          async *getFullResponsesStream() {
-            yield { type: "turn.start", turnNumber: 0, timestamp: 1 };
-            yield {
-              type: "response.output_text.delta",
-              delta: "Calling tool now...",
-            };
-            yield { type: "turn.end", turnNumber: 0, timestamp: 2 };
-            yield { type: "turn.start", turnNumber: 1, timestamp: 3 };
-            yield { type: "response.completed" };
-          },
-          async getText() {
-            return "";
-          },
-        };
-      },
-    };
-
-    const agentWithEmpty = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      clientWithEmptyFinalTurn,
-    );
-    expect(
-      await agentWithEmpty.reply({
-        sessionId: "tg:-1002",
-        cacheKey: "tg:-1002:e1",
-        messages: [{ role: "user", content: "Alice: check this" }],
+    const agentWithEmpty = makeAgent({
+      callModel: () => ({
+        async *getFullResponsesStream() {
+          yield { type: "turn.start", turnNumber: 0, timestamp: 1 };
+          yield {
+            type: "response.output_text.delta",
+            delta: "Calling tool now...",
+          };
+          yield { type: "turn.end", turnNumber: 0, timestamp: 2 };
+          yield { type: "turn.start", turnNumber: 1, timestamp: 3 };
+          yield { type: "response.completed" };
+        },
+        async getText() {
+          return "";
+        },
       }),
+    });
+    expect(
+      await agentWithEmpty.reply(
+        replyReq("Alice: check this", { sessionId: "tg:-1002" }),
+      ),
     ).toBe("");
   });
 
   test("falls back without tools and tool instructions on HTTP 400 and 422 before side effects", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const requests: ModelCallRequest[] = [];
     const dummyTool = createDummyTool("web_fetch");
+    const toolRegistry = makeToolRegistry([dummyTool], {
+      capabilities: { urlFetch: true },
+    });
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply(): Promise<ResolvedToolSet> {
-        return {
-          tools: [dummyTool],
-          maxSteps: 5,
-          timeoutMs: 15_000,
-          builtinCount: 1,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: false,
-            urlFetch: true,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    try {
+    await withSilencedWarn(async (warnSpy) => {
       let rejectStatus: number | undefined = 400;
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          return {
-            async getText() {
-              if (rejectStatus !== undefined) {
-                const status = rejectStatus;
-                rejectStatus = undefined;
-                const err = new Error(
-                  "Model does not support tools",
-                ) as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = status;
-                throw err;
-              }
-              return "Answered without tools";
-            },
-          };
-        },
-      };
+      const { requests, client } = mockTextClient(() => {
+        if (rejectStatus !== undefined) {
+          const status = rejectStatus;
+          rejectStatus = undefined;
+          throw httpError(status, "Model does not support tools");
+        }
+        return "Answered without tools";
+      });
 
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
+      const agent = makeAgent(client, {
+        modelServiceTier: "priority",
+        toolRegistry,
+        getSettings: () => ({
           model: DEFAULT_MODEL,
           modelServiceTier: "priority",
-          toolRegistry,
-          getSettings: () => ({
-            model: DEFAULT_MODEL,
-            modelServiceTier: "priority",
-            customInstructions: "Be concise.",
-          }),
-        },
-        client,
-      );
-
-      const reply400 = await agent.reply({
-        sessionId: "tg:-1003",
-        cacheKey: "tg:-1003:e1",
-        messages: [{ role: "user", content: "Alice: hello" }],
-        toolContext: createSampleToolContext(),
+          customInstructions: "Be concise.",
+        }),
       });
-      expect(reply400).toBe("Answered without tools");
+
+      expect(
+        await agent.reply(
+          replyReq("Alice: hello", {
+            sessionId: "tg:-1003",
+            toolContext: createSampleToolContext(),
+          }),
+        ),
+      ).toBe("Answered without tools");
       expect(requests).toHaveLength(2);
       expect(requests[0]?.tools).toEqual([dummyTool]);
       expect(requests[0]?.instructions).toContain("Tool use guidelines:");
@@ -2641,206 +1903,99 @@ describe("createAgent tool integration", () => {
 
       // Also falls back on 422
       rejectStatus = 422;
-      const reply422 = await agent.reply({
-        sessionId: "tg:-1003",
-        cacheKey: "tg:-1003:e1",
-        messages: [{ role: "user", content: "Alice: hello again" }],
-        toolContext: createSampleToolContext(),
-      });
-      expect(reply422).toBe("Answered without tools");
+      expect(
+        await agent.reply(
+          replyReq("Alice: hello again", {
+            sessionId: "tg:-1003",
+            toolContext: createSampleToolContext(),
+          }),
+        ),
+      ).toBe("Answered without tools");
       expect(requests).toHaveLength(4);
       expect(requests[2]?.tools).toEqual([dummyTool]);
       expect(requests[3]?.tools).toBeUndefined();
       expect(warnSpy).toHaveBeenCalledTimes(2);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    });
   });
 
   test("does not retry 429 or tool fallback after onSideEffect has fired", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     const dummyTool = createDummyTool("schedule_reminder");
     let triggerSideEffect: (() => void) | undefined;
+    const toolRegistry = makeToolRegistry(
+      [dummyTool],
+      { capabilities: { reminders: true } },
+      { onResolve: (_ctx, opts) => (triggerSideEffect = opts?.onSideEffect) },
+    );
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply(_context, options): Promise<ResolvedToolSet> {
-        triggerSideEffect = options?.onSideEffect;
-        return {
-          tools: [dummyTool],
-          maxSteps: 5,
-          timeoutMs: 15_000,
-          builtinCount: 1,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: false,
-            urlFetch: false,
-            reminders: true,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    try {
-      let rateLimitCalls = 0;
+    await withSilencedWarn(async () => {
       const sleepDelays: number[] = [];
-      const rateLimitAgent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          rateLimitMaxRetries: 3,
-          rateLimitBaseDelayMs: 100,
-          sleep: async (ms) => {
-            sleepDelays.push(ms);
-          },
-          toolRegistry,
+      const rl = mockTextClient(() => {
+        triggerSideEffect?.();
+        throw httpError(429, "Rate limited after side effect");
+      });
+      const rateLimitAgent = makeAgent(rl.client, {
+        rateLimitMaxRetries: 3,
+        rateLimitBaseDelayMs: 100,
+        sleep: async (ms) => {
+          sleepDelays.push(ms);
         },
-        {
-          callModel() {
-            rateLimitCalls += 1;
-            return {
-              async getText() {
-                triggerSideEffect?.();
-                const err = new Error(
-                  "Rate limited after side effect",
-                ) as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 429;
-                throw err;
-              },
-            };
-          },
-        },
-      );
+        toolRegistry,
+      });
 
       await expect(
-        rateLimitAgent.reply({
-          sessionId: "tg:-1004",
-          cacheKey: "tg:-1004:e1",
-          messages: [{ role: "user", content: "Alice: remind me in 5m" }],
-          toolContext: createSampleToolContext(),
-        }),
+        rateLimitAgent.reply(
+          replyReq("Alice: remind me in 5m", {
+            sessionId: "tg:-1004",
+            toolContext: createSampleToolContext(),
+          }),
+        ),
       ).rejects.toThrow("Rate limited after side effect");
-      expect(rateLimitCalls).toBe(1);
+      expect(rl.requests).toHaveLength(1);
       expect(sleepDelays).toEqual([]);
 
-      let fallbackCalls = 0;
-      const fallbackAgent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          toolRegistry,
-        },
-        {
-          callModel() {
-            fallbackCalls += 1;
-            return {
-              async getText() {
-                triggerSideEffect?.();
-                const err = new Error(
-                  "Bad request after side effect",
-                ) as Error & {
-                  statusCode: number;
-                };
-                err.statusCode = 400;
-                throw err;
-              },
-            };
-          },
-        },
-      );
+      const fb = mockTextClient(() => {
+        triggerSideEffect?.();
+        throw httpError(400, "Bad request after side effect");
+      });
+      const fallbackAgent = makeAgent(fb.client, { toolRegistry });
 
       await expect(
-        fallbackAgent.reply({
-          sessionId: "tg:-1004",
-          cacheKey: "tg:-1004:e1",
-          messages: [{ role: "user", content: "Alice: remind me in 10m" }],
-          toolContext: createSampleToolContext(),
-        }),
+        fallbackAgent.reply(
+          replyReq("Alice: remind me in 10m", {
+            sessionId: "tg:-1004",
+            toolContext: createSampleToolContext(),
+          }),
+        ),
       ).rejects.toThrow("Bad request after side effect");
-      expect(fallbackCalls).toBe(1);
-    } finally {
-      warnSpy.mockRestore();
-    }
+      expect(fb.requests).toHaveLength(1);
+    });
   });
 
   test("strips images first, reasoning second, and tools last on 400 and 422", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     const dummyTool = createDummyTool("web_search");
+    const toolRegistry = makeToolRegistry([dummyTool], {
+      capabilities: { webSearch: true },
+    });
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply(): Promise<ResolvedToolSet> {
-        return {
-          tools: [dummyTool],
-          maxSteps: 5,
-          timeoutMs: 15_000,
-          builtinCount: 1,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: true,
-            urlFetch: false,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    try {
+    await withSilencedWarn(async () => {
       for (const statusCode of [400, 422]) {
-        const requests: ModelCallRequest[] = [];
-        let attempt = 0;
-        const client: ModelClient = {
-          callModel(request) {
-            requests.push(request);
-            attempt += 1;
-            return {
-              async getText() {
-                if (attempt <= 3) {
-                  const err = new Error(
-                    `Rejected attempt ${attempt}`,
-                  ) as Error & { statusCode: number };
-                  err.statusCode = statusCode;
-                  throw err;
-                }
-                return `Recovered on attempt ${attempt} (${statusCode})`;
-              },
-            };
-          },
-        };
-
-        const agent = createAgent(
-          {
-            apiKey: "test-key",
-            model: DEFAULT_MODEL,
-            modelReasoningEffort: "high",
-            toolRegistry,
-          },
-          client,
-        );
-
-        const answer = await agent.reply({
-          sessionId: `tg:-200${statusCode}`,
-          cacheKey: `tg:-200${statusCode}:e1`,
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "Alice: [photo] analyze this" },
-                { type: "image", imageUrl: "data:image/png;base64,AAA" },
-              ],
-            },
-          ],
-          toolContext: createSampleToolContext(),
+        const { requests, client } = mockTextClient((_req, attempt) => {
+          if (attempt <= 3) {
+            throw httpError(statusCode, `Rejected attempt ${attempt}`);
+          }
+          return `Recovered on attempt ${attempt} (${statusCode})`;
+        });
+        const agent = makeAgent(client, {
+          modelReasoningEffort: "high",
+          toolRegistry,
         });
 
+        const answer = await agent.reply(
+          replyReq(imageMessage("Alice: [photo] analyze this"), {
+            sessionId: `tg:-200${statusCode}`,
+            toolContext: createSampleToolContext(),
+          }),
+        );
         expect(answer).toBe(`Recovered on attempt 4 (${statusCode})`);
         expect(requests).toHaveLength(4);
 
@@ -2868,78 +2023,31 @@ describe("createAgent tool integration", () => {
         expect(requests[3]?.tools).toBeUndefined();
         expect(requests[3]?.instructions).not.toContain("Tool use guidelines:");
       }
-    } finally {
-      warnSpy.mockRestore();
-    }
+    });
   });
 
   test("on 413 strips images only and does not strip reasoning or tools when 413 persists", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
     const dummyTool = createDummyTool("web_search");
-    const requests: ModelCallRequest[] = [];
+    const toolRegistry = makeToolRegistry([dummyTool], {
+      capabilities: { webSearch: true },
+    });
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply(): Promise<ResolvedToolSet> {
-        return {
-          tools: [dummyTool],
-          maxSteps: 5,
-          timeoutMs: 15_000,
-          builtinCount: 1,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: true,
-            urlFetch: false,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    try {
-      const client: ModelClient = {
-        callModel(request) {
-          requests.push(request);
-          return {
-            async getText() {
-              const err = new Error("Payload too large") as Error & {
-                statusCode: number;
-              };
-              err.statusCode = 413;
-              throw err;
-            },
-          };
-        },
-      };
-
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          modelReasoningEffort: "high",
-          toolRegistry,
-        },
-        client,
-      );
+    await withSilencedWarn(async () => {
+      const { requests, client } = mockTextClient(() => {
+        throw httpError(413, "Payload too large");
+      });
+      const agent = makeAgent(client, {
+        modelReasoningEffort: "high",
+        toolRegistry,
+      });
 
       await expect(
-        agent.reply({
-          sessionId: "tg:-2413",
-          cacheKey: "tg:-2413:e1",
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: "Alice: [photo] huge payload" },
-                { type: "image", imageUrl: "data:image/png;base64,AAA" },
-              ],
-            },
-          ],
-          toolContext: createSampleToolContext(),
-        }),
+        agent.reply(
+          replyReq(imageMessage("Alice: [photo] huge payload"), {
+            sessionId: "tg:-2413",
+            toolContext: createSampleToolContext(),
+          }),
+        ),
       ).rejects.toThrow("Payload too large");
 
       // Only 2 attempts: initial with images + retry without images (never strips reasoning or tools)
@@ -2951,244 +2059,133 @@ describe("createAgent tool integration", () => {
       expect(JSON.stringify(requests[1]?.input)).not.toContain("input_image");
       expect(requests[1]?.reasoning).toEqual({ effort: "high" });
       expect(requests[1]?.tools).toEqual([dummyTool]);
-    } finally {
-      warnSpy.mockRestore();
-    }
+    });
   });
 
   test("maps numeric, numeric-string, and symbolic SSE response.failed/error codes to statusCode and triggers expected fallbacks/retries", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-
-    try {
-      // Numeric codes on response.failed and error events
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: { error: { code: 400, message: "Bad request" } },
-        },
-        400,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: 413,
-          message: "Too large",
-        },
-        413,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: { error: { code: 422, message: "Unprocessable" } },
-        },
-        422,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          error: { code: 429, message: "Rate limited" },
-        },
-        429,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: { error: { code: 500, message: "Internal error" } },
-        },
-        500,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: 503,
-          message: "Unavailable",
-        },
-        503,
-      );
-
-      // Numeric-string codes and status fields
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: "400",
-          message: "Bad request string",
-        },
-        400,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: { error: { code: " 413 ", message: "Large string" } },
-        },
-        413,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          error: { code: "422", message: "Validation string" },
-        },
-        422,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: { error: { code: "502", message: "Bad gateway" } },
-        },
-        502,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: {
-            error: {
+    await withSilencedWarn(async () => {
+      // Numeric, numeric-string, status-field, symbolic, and unmapped SSE codes
+      const statusCases: Array<[Record<string, unknown>, number | undefined]> =
+        [
+          [sseFailedEvent({ code: 400, message: "Bad request" }), 400],
+          [sseErrorEvent({ code: 413, message: "Too large" }), 413],
+          [sseFailedEvent({ code: 422, message: "Unprocessable" }), 422],
+          [
+            sseErrorEvent({ error: { code: 429, message: "Rate limited" } }),
+            429,
+          ],
+          [sseFailedEvent({ code: 500, message: "Internal error" }), 500],
+          [sseErrorEvent({ code: 503, message: "Unavailable" }), 503],
+          [sseErrorEvent({ code: "400", message: "Bad request string" }), 400],
+          [sseFailedEvent({ code: " 413 ", message: "Large string" }), 413],
+          [
+            sseErrorEvent({
+              error: { code: "422", message: "Validation string" },
+            }),
+            422,
+          ],
+          [sseFailedEvent({ code: "502", message: "Bad gateway" }), 502],
+          [
+            sseFailedEvent({
               code: "provider_error",
               status: 503,
               message: "Status fallback",
-            },
-          },
-        },
-        503,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          status: 504,
-          message: "Top-level status",
-        },
-        504,
-      );
-
-      // Symbolic codes (case-insensitive, trimmed)
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: {
-            error: {
+            }),
+            503,
+          ],
+          [sseErrorEvent({ status: 504, message: "Top-level status" }), 504],
+          [
+            sseFailedEvent({
               code: "  Payload_Too_Large ",
               message: "Too big",
-            },
-          },
-        },
-        413,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: "INVALID_REQUEST_ERROR",
-          message: "Invalid request",
-        },
-        400,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "response.failed",
-          response: {
-            error: { code: "unprocessable_entity", message: "Bad schema" },
-          },
-        },
-        422,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: "service_unavailable",
-          message: "Upstream unavailable",
-        },
-        503,
-      );
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: "too_many_requests",
-          message: "Slow down",
-        },
-        429,
-      );
+            }),
+            413,
+          ],
+          [
+            sseErrorEvent({
+              code: "INVALID_REQUEST_ERROR",
+              message: "Invalid request",
+            }),
+            400,
+          ],
+          [
+            sseFailedEvent({
+              code: "unprocessable_entity",
+              message: "Bad schema",
+            }),
+            422,
+          ],
+          [
+            sseErrorEvent({
+              code: "service_unavailable",
+              message: "Upstream unavailable",
+            }),
+            503,
+          ],
+          [
+            sseErrorEvent({ code: "too_many_requests", message: "Slow down" }),
+            429,
+          ],
+          [sseErrorEvent({ code: 404, message: "Not found" }), undefined],
+        ];
 
-      // Unmapped / 404 code remains undefined
-      await expectStreamFailureStatus(
-        {
-          type: "error",
-          code: 404,
-          message: "Not found",
-        },
-        undefined,
-      );
+      for (const [event, expectedStatus] of statusCases) {
+        await expectStreamFailureStatus(event, expectedStatus);
+      }
 
       // Verify SSE symbolic/numeric codes actually drive retry (429) and fallback (413/400/422)
-      const requests: ModelCallRequest[] = [];
       const delays: number[] = [];
-      let attempt = 0;
-      const fallbackAgent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          modelReasoningEffort: "high",
-          rateLimitMaxRetries: 2,
-          rateLimitBaseDelayMs: 50,
-          sleep: async (ms) => {
-            delays.push(ms);
-          },
-        },
-        {
-          callModel(request) {
-            requests.push(request);
-            attempt += 1;
-            const currentAttempt = attempt;
-            return {
-              async *getFullResponsesStream() {
-                if (currentAttempt === 1) {
-                  yield {
-                    type: "error",
-                    code: "too_many_requests",
-                    message: "Rate limited",
-                  };
-                  return;
-                }
-                if (currentAttempt === 2) {
-                  yield {
-                    type: "response.failed",
-                    response: {
-                      error: {
-                        code: "payload_too_large",
-                        message: "Image payload too big",
-                      },
-                    },
-                  };
-                  return;
-                }
-                if (currentAttempt === 3) {
-                  yield {
-                    type: "error",
-                    code: "unprocessable_entity",
-                    message: "Unsupported reasoning effort",
-                  };
-                  return;
-                }
-                yield {
-                  type: "response.output_text.delta",
-                  delta: "Recovered from SSE failures",
-                };
+      const { requests, client } = mockModelClient((_req, attempt) => ({
+        async *getFullResponsesStream() {
+          if (attempt === 1) {
+            yield {
+              type: "error",
+              code: "too_many_requests",
+              message: "Rate limited",
+            };
+            return;
+          }
+          if (attempt === 2) {
+            yield {
+              type: "response.failed",
+              response: {
+                error: {
+                  code: "payload_too_large",
+                  message: "Image payload too big",
+                },
               },
             };
-          },
+            return;
+          }
+          if (attempt === 3) {
+            yield {
+              type: "error",
+              code: "unprocessable_entity",
+              message: "Unsupported reasoning effort",
+            };
+            return;
+          }
+          yield {
+            type: "response.output_text.delta",
+            delta: "Recovered from SSE failures",
+          };
         },
-      );
+      }));
 
-      const answer = await fallbackAgent.reply({
-        sessionId: "tg:-3001",
-        cacheKey: "tg:-3001:e1",
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Alice: [photo] explain" },
-              { type: "image", imageUrl: "data:image/png;base64,AAA" },
-            ],
-          },
-        ],
+      const fallbackAgent = makeAgent(client, {
+        modelReasoningEffort: "high",
+        rateLimitMaxRetries: 2,
+        rateLimitBaseDelayMs: 50,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
       });
 
+      const answer = await fallbackAgent.reply(
+        replyReq(imageMessage("Alice: [photo] explain"), {
+          sessionId: "tg:-3001",
+        }),
+      );
       expect(answer).toBe("Recovered from SSE failures");
       expect(delays).toHaveLength(1);
       expect(requests).toHaveLength(4);
@@ -3202,9 +2199,7 @@ describe("createAgent tool integration", () => {
       // Attempt 4 stripped reasoning after symbolic 422
       expect(JSON.stringify(requests[3]?.input)).not.toContain("input_image");
       expect(requests[3]?.reasoning).toBeUndefined();
-    } finally {
-      warnSpy.mockRestore();
-    }
+    });
   });
 
   test("wraps client tools with nextTurnParams.input steering, composes with existing hooks, and avoids double-consumption across tools", async () => {
@@ -3240,67 +2235,33 @@ describe("createAgent tool integration", () => {
       execute: async ({ id }) => `item:${id}`,
     });
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply() {
-        return {
-          tools: [toolA, toolB],
-          maxSteps: 4,
-          timeoutMs: 5_000,
-          builtinCount: 2,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: true,
-            urlFetch: false,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
+    const toolRegistry = makeToolRegistry([toolA, toolB], {
+      maxSteps: 4,
+      timeoutMs: 5_000,
+      capabilities: { webSearch: true },
+    });
 
     let computedNextInput: unknown;
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL, toolRegistry },
-      {
-        callModel(request) {
-          return {
-            async getText() {
-              const computed = await executeNextTurnParamsFunctions(
-                [
-                  { id: "c1", name: "tool_a", arguments: { q: "x" } },
-                  { id: "c2", name: "tool_b", arguments: { id: "y" } },
-                ],
-                [...(request.tools ?? [])],
-                { input: request.input },
-              );
-              computedNextInput = computed.input;
-              return "Steered final answer";
-            },
-          };
-        },
-      },
-    );
-
-    const answer = await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      messages: [
-        { role: "user", content: "[Triggering message]\nAlice: check A" },
-      ],
-      toolContext: {
-        threadKey: "-1001",
-        chatId: -1001,
-        topicId: null,
-        messageId: 1,
-        senderId: 10,
-        senderName: "Alice",
-        isOwner: false,
-      },
-      consumeSteeringMessages: async () => steeringQueue.shift() ?? [],
+    const { client } = mockTextClient(async (request) => {
+      const computed = await executeNextTurnParamsFunctions(
+        [
+          { id: "c1", name: "tool_a", arguments: { q: "x" } },
+          { id: "c2", name: "tool_b", arguments: { id: "y" } },
+        ],
+        [...(request.tools ?? [])],
+        { input: request.input },
+      );
+      computedNextInput = computed.input;
+      return "Steered final answer";
     });
+    const agent = makeAgent(client, { toolRegistry });
+
+    const answer = await agent.reply(
+      replyReq("[Triggering message]\nAlice: check A", {
+        toolContext: createSampleToolContext({ messageId: 1, senderId: 10 }),
+        consumeSteeringMessages: async () => steeringQueue.shift() ?? [],
+      }),
+    );
 
     expect(answer).toBe("Steered final answer");
     expect(existingHookCalls).toBe(1);
@@ -3310,11 +2271,7 @@ describe("createAgent tool integration", () => {
         role: "user",
         content: "[Triggering message]\nAlice: check A",
       },
-      {
-        type: "message",
-        role: "user",
-        content: "from-existing-hook",
-      },
+      { type: "message", role: "user", content: "from-existing-hook" },
       {
         type: "message",
         role: "user",
@@ -3324,127 +2281,55 @@ describe("createAgent tool integration", () => {
   });
 
   test("preserves consumed steering messages across 429 retry and strips steered images on vision fallback", async () => {
-    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
-    const requests: ModelCallRequest[] = [];
-    const steeringQueue: Array<
-      Array<{
-        role: "user";
-        content: Array<
-          { type: "text"; text: string } | { type: "image"; imageUrl: string }
-        >;
-      }>
-    > = [
-      [
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: "[Follow-up message]\nAlice: [photo] see this",
-            },
-            { type: "image", imageUrl: "data:image/png;base64,STEERED" },
-          ],
-        },
-      ],
+    const steeringQueue: Array<AgentReplyRequest["messages"]> = [
+      imageMessage(
+        "[Follow-up message]\nAlice: [photo] see this",
+        "data:image/png;base64,STEERED",
+      ),
     ];
-
     const searchTool = tool({
       name: "web_search",
       description: "Read-only search",
       inputSchema: z.object({ query: z.string() }),
       execute: async () => "ok",
     });
+    const toolRegistry = makeToolRegistry([searchTool], {
+      maxSteps: 4,
+      timeoutMs: 5_000,
+      capabilities: { webSearch: true },
+    });
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply() {
-        return {
-          tools: [searchTool],
-          maxSteps: 4,
-          timeoutMs: 5_000,
-          builtinCount: 1,
-          mcpToolCount: 0,
-          capabilities: {
-            webSearch: true,
-            urlFetch: false,
-            reminders: false,
-            mcp: false,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    let attempt = 0;
-    try {
-      const agent = createAgent(
-        {
-          apiKey: "test-key",
-          model: DEFAULT_MODEL,
-          toolRegistry,
-          rateLimitMaxRetries: 2,
-          rateLimitBaseDelayMs: 1,
-          sleep: async () => {},
-        },
-        {
-          callModel(request) {
-            requests.push(request);
-            attempt += 1;
-            const current = attempt;
-            return {
-              async getText() {
-                if (current === 1) {
-                  // Simulate tool round consuming the multimodal steering message, then hitting 429.
-                  await executeNextTurnParamsFunctions(
-                    [
-                      {
-                        id: "c1",
-                        name: "web_search",
-                        arguments: { query: "q" },
-                      },
-                    ],
-                    [...(request.tools ?? [])],
-                    { input: request.input },
-                  );
-                  const err = new Error("Rate limited") as Error & {
-                    statusCode?: number;
-                  };
-                  err.statusCode = 429;
-                  throw err;
-                }
-                if (current === 2) {
-                  // Attempt 2 retries with the steered image still present, then gets 400 vision rejection.
-                  const err = new Error("Images unsupported") as Error & {
-                    statusCode?: number;
-                  };
-                  err.statusCode = 400;
-                  throw err;
-                }
-                return "Recovered with stripped steered image";
-              },
-            };
-          },
-        },
-      );
-
-      const answer = await agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [
-          { role: "user", content: "[Triggering message]\nAlice: check this" },
-        ],
-        toolContext: {
-          threadKey: "-1001",
-          chatId: -1001,
-          topicId: null,
-          messageId: 1,
-          senderId: 10,
-          senderName: "Alice",
-          isOwner: false,
-        },
-        consumeSteeringMessages: async () => steeringQueue.shift() ?? [],
+    await withSilencedWarn(async () => {
+      const { requests, client } = mockTextClient(async (request, attempt) => {
+        if (attempt === 1) {
+          // Simulate tool round consuming the multimodal steering message, then hitting 429.
+          await executeNextTurnParamsFunctions(
+            [{ id: "c1", name: "web_search", arguments: { query: "q" } }],
+            [...(request.tools ?? [])],
+            { input: request.input },
+          );
+          throw httpError(429, "Rate limited");
+        }
+        if (attempt === 2) {
+          // Attempt 2 retries with the steered image still present, then gets 400 vision rejection.
+          throw httpError(400, "Images unsupported");
+        }
+        return "Recovered with stripped steered image";
       });
+
+      const agent = makeAgent(client, {
+        toolRegistry,
+        rateLimitMaxRetries: 2,
+        rateLimitBaseDelayMs: 1,
+        sleep: async () => {},
+      });
+
+      const answer = await agent.reply(
+        replyReq("[Triggering message]\nAlice: check this", {
+          toolContext: createSampleToolContext({ messageId: 1, senderId: 10 }),
+          consumeSteeringMessages: async () => steeringQueue.shift() ?? [],
+        }),
+      );
 
       expect(answer).toBe("Recovered with stripped steered image");
       expect(requests).toHaveLength(3);
@@ -3462,110 +2347,78 @@ describe("createAgent tool integration", () => {
       expect(JSON.stringify(requests[2]?.input[1])).toContain(
         "[image omitted: model could not process attached image]",
       );
-    } finally {
-      warnSpy.mockRestore();
-    }
+    });
   });
 
   test("emits per-stage telemetry including toolSteps, TTFT, and OpenRouter usage metadata", async () => {
     const client: ModelClient = {
-      callModel() {
-        return {
-          async *getFullResponsesStream() {
-            yield { type: "turn.start", turnNumber: 0 };
-            yield {
-              type: "tool.result",
-              toolCallId: "call_1",
-              source: "client",
-              result: { ok: true },
-            };
-            yield {
-              type: "tool.result",
-              toolCallId: "call_2",
-              source: "mcp",
-              result: { ok: true },
-            };
-            yield { type: "turn.start", turnNumber: 1 };
-            yield { type: "response.output_text.delta", delta: "Done " };
-            yield { type: "response.output_text.delta", delta: "now." };
-          },
-          async getText() {
-            return "Done now.";
-          },
-          async getUsage() {
-            return {
-              inputTokens: 420,
-              cachedTokens: 300,
-              reasoningTokens: 45,
-              outputTokens: 60,
-              cost: 0.0031,
-            };
-          },
-          async getResponse() {
-            return {
-              model: "deepseek/deepseek-v4.1-flash",
-              serviceTier: "priority",
-              openrouterMetadata: {
-                endpoints: {
-                  available: [
-                    { model: "m", provider: "Fireworks", selected: true },
-                  ],
-                },
+      callModel: () => ({
+        async *getFullResponsesStream() {
+          yield { type: "turn.start", turnNumber: 0 };
+          yield {
+            type: "tool.result",
+            toolCallId: "call_1",
+            source: "client",
+            result: { ok: true },
+          };
+          yield {
+            type: "tool.result",
+            toolCallId: "call_2",
+            source: "mcp",
+            result: { ok: true },
+          };
+          yield { type: "turn.start", turnNumber: 1 };
+          yield { type: "response.output_text.delta", delta: "Done " };
+          yield { type: "response.output_text.delta", delta: "now." };
+        },
+        async getText() {
+          return "Done now.";
+        },
+        async getUsage() {
+          return {
+            inputTokens: 420,
+            cachedTokens: 300,
+            reasoningTokens: 45,
+            outputTokens: 60,
+            cost: 0.0031,
+          };
+        },
+        async getResponse() {
+          return {
+            model: "deepseek/deepseek-v4.1-flash",
+            serviceTier: "priority",
+            openrouterMetadata: {
+              endpoints: {
+                available: [
+                  { model: "m", provider: "Fireworks", selected: true },
+                ],
               },
-            };
-          },
-        };
-      },
+            },
+          };
+        },
+      }),
     };
 
-    const toolRegistry: ToolRegistry = {
-      async resolveForReply() {
-        return {
-          tools: [],
-          maxSteps: 4,
-          timeoutMs: 10_000,
-          builtinCount: 0,
-          mcpToolCount: 1,
-          mcpLazyDiscoveryTriggered: true,
-          mcpLazyDiscoveryCount: 1,
-          mcpLazyDiscoveryMs: 12,
-          capabilities: {
-            webSearch: false,
-            urlFetch: false,
-            reminders: false,
-            mcp: true,
-          },
-        };
-      },
-      async testMcpServer() {
-        return null;
-      },
-    };
-
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL, toolRegistry },
-      client,
-    );
-
-    let captured:
-      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
-    const answer = await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      messages: [{ role: "user", content: "Alice: run tools" }],
-      toolContext: {
-        threadKey: "-1001",
-        chatId: -1001,
-        topicId: null,
-        messageId: 1,
-        senderId: 10,
-        senderName: "Alice",
-        isOwner: false,
-      },
-      onTelemetry: (telemetry) => {
-        captured = telemetry;
-      },
+    const toolRegistry = makeToolRegistry([], {
+      maxSteps: 4,
+      timeoutMs: 10_000,
+      mcpToolCount: 1,
+      mcpLazyDiscoveryTriggered: true,
+      mcpLazyDiscoveryCount: 1,
+      mcpLazyDiscoveryMs: 12,
+      capabilities: { mcp: true },
     });
+    const agent = makeAgent(client, { toolRegistry });
+
+    let captured: AgentReplyTelemetry | undefined;
+    const answer = await agent.reply(
+      replyReq("Alice: run tools", {
+        toolContext: createSampleToolContext({ messageId: 1, senderId: 10 }),
+        onTelemetry: (telemetry) => {
+          captured = telemetry;
+        },
+      }),
+    );
 
     expect(answer).toBe("Done now.");
     expect(captured).toBeDefined();
@@ -3589,32 +2442,24 @@ describe("createAgent tool integration", () => {
   });
 
   test("emits partial telemetry when model call throws", async () => {
-    const client: ModelClient = {
-      callModel() {
-        return {
-          async *getFullResponsesStream() {
-            yield { type: "turn.start", turnNumber: 0 };
-            throw new Error("boom");
-          },
-        };
-      },
-    };
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      client,
-    );
-
-    let captured:
-      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
-    await expect(
-      agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [{ role: "user", content: "hi" }],
-        onTelemetry: (telemetry) => {
-          captured = telemetry;
+    const agent = makeAgent({
+      callModel: () => ({
+        async *getFullResponsesStream() {
+          yield { type: "turn.start", turnNumber: 0 };
+          throw new Error("boom");
         },
       }),
+    });
+
+    let captured: AgentReplyTelemetry | undefined;
+    await expect(
+      agent.reply(
+        replyReq("hi", {
+          onTelemetry: (telemetry) => {
+            captured = telemetry;
+          },
+        }),
+      ),
     ).rejects.toThrow("boom");
 
     expect(captured).toBeDefined();
@@ -3646,38 +2491,26 @@ describe("createAgent tool integration", () => {
       async getText(): Promise<string> {
         return "Bound result";
       }
-
       async getUsage() {
         return this.usageData;
       }
-
       async getResponse() {
         return this.responseData;
       }
     }
 
-    const client: ModelClient = {
-      callModel() {
-        return new FakeModelResult();
-      },
-    };
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL },
-      client,
-    );
+    const agent = makeAgent({ callModel: () => new FakeModelResult() });
 
-    let captured:
-      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
-    const answer = await agent.reply({
-      sessionId: "tg:-1001",
-      cacheKey: "tg:-1001:e1",
-      messages: [{ role: "user", content: "hi" }],
-      onTelemetry: (telemetry) => {
-        captured = telemetry;
-      },
-    });
-
-    expect(answer).toBe("Bound result");
+    let captured: AgentReplyTelemetry | undefined;
+    expect(
+      await agent.reply(
+        replyReq("hi", {
+          onTelemetry: (telemetry) => {
+            captured = telemetry;
+          },
+        }),
+      ),
+    ).toBe("Bound result");
     expect(captured?.usage).toEqual({
       model: "anthropic/claude-sonnet-4.5",
       inputTokens: 120,
@@ -3693,18 +2526,14 @@ describe("createAgent tool integration", () => {
   test("skips getUsage/getResponse on stream idle timeout so stalled runs reject promptly", async () => {
     let usageCalled = false;
     let responseCalled = false;
-    const client: ModelClient = {
-      callModel() {
-        return {
-          getFullResponsesStream() {
-            return {
-              [Symbol.asyncIterator]() {
-                return {
-                  next: () => new Promise<IteratorResult<unknown>>(() => {}),
-                };
-              },
-            };
-          },
+    const agent = makeAgent(
+      {
+        callModel: () => ({
+          getFullResponsesStream: () => ({
+            [Symbol.asyncIterator]: () => ({
+              next: () => new Promise<IteratorResult<unknown>>(() => {}),
+            }),
+          }),
           async getUsage() {
             usageCalled = true;
             return new Promise<never>(() => {});
@@ -3713,29 +2542,20 @@ describe("createAgent tool integration", () => {
             responseCalled = true;
             return new Promise<never>(() => {});
           },
-        };
+        }),
       },
-    };
-    const agent = createAgent(
-      {
-        apiKey: "test-key",
-        model: DEFAULT_MODEL,
-        streamIdleTimeoutMs: 25,
-      },
-      client,
+      { streamIdleTimeoutMs: 25 },
     );
 
-    let captured:
-      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    let captured: AgentReplyTelemetry | undefined;
     await expect(
-      agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [{ role: "user", content: "hi" }],
-        onTelemetry: (telemetry) => {
-          captured = telemetry;
-        },
-      }),
+      agent.reply(
+        replyReq("hi", {
+          onTelemetry: (telemetry) => {
+            captured = telemetry;
+          },
+        }),
+      ),
     ).rejects.toThrow("stalled");
 
     expect(usageCalled).toBe(false);
@@ -3753,36 +2573,25 @@ describe("createAgent tool integration", () => {
         return null;
       },
     };
-    const client: ModelClient = {
-      callModel() {
-        throw new Error("should not call model");
+    const agent = makeAgent(
+      {
+        callModel() {
+          throw new Error("should not call model");
+        },
       },
-    };
-    const agent = createAgent(
-      { apiKey: "test-key", model: DEFAULT_MODEL, toolRegistry },
-      client,
+      { toolRegistry },
     );
 
-    let captured:
-      import("./reply-telemetry.ts").AgentReplyTelemetry | undefined;
+    let captured: AgentReplyTelemetry | undefined;
     await expect(
-      agent.reply({
-        sessionId: "tg:-1001",
-        cacheKey: "tg:-1001:e1",
-        messages: [{ role: "user", content: "hi" }],
-        toolContext: {
-          threadKey: "-1001",
-          chatId: -1001,
-          topicId: null,
-          messageId: 1,
-          senderId: 10,
-          senderName: "Alice",
-          isOwner: false,
-        },
-        onTelemetry: (telemetry) => {
-          captured = telemetry;
-        },
-      }),
+      agent.reply(
+        replyReq("hi", {
+          toolContext: createSampleToolContext({ messageId: 1, senderId: 10 }),
+          onTelemetry: (telemetry) => {
+            captured = telemetry;
+          },
+        }),
+      ),
     ).rejects.toThrow("registry boom");
 
     expect(captured?.failedStage).toBe("tool_resolve");

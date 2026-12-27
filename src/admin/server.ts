@@ -16,18 +16,15 @@ import {
   type StoredMcpServer,
   type UpdateMcpServerInput,
 } from "../mcp-store.ts";
-import { ReminderStore, type StoredReminder } from "../reminder-store.ts";
 import type { ProactiveTriggerStore } from "../proactive-store.ts";
 import type {
   ProactiveHealthStatus,
   ProactiveTriggerClient,
 } from "../proactive-trigger.ts";
+import { ReminderStore, type StoredReminder } from "../reminder-store.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { discoverMcpTools, isMcpToolAllowed } from "../tools/mcp-client.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
-import adminHtml from "./web/index.html" with { type: "text" };
-import adminCss from "./web/styles.css" with { type: "text" };
-import { loadAdminClientJs } from "./web-bundle.ts";
 import {
   createOpenRouterEndpointsCatalog,
   type OpenRouterModelEndpointsLoader,
@@ -72,6 +69,9 @@ import type {
   AdminThreadSummary,
   AdminToolsSummary,
 } from "./types.ts";
+import adminHtml from "./web/index.html" with { type: "text" };
+import adminCss from "./web/styles.css" with { type: "text" };
+import { loadAdminClientJs } from "./web-bundle.ts";
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 
@@ -117,11 +117,7 @@ export interface AdminServerOptions {
   withThreadLock: ThreadLockRunner;
   getBotInfo: () => AdminBotInfo;
   reapplyGroupSettings?:
-    | (() => Promise<{
-        updated: boolean;
-        bot: AdminBotInfo;
-      }>)
-    | undefined;
+    (() => Promise<{ updated: boolean; bot: AdminBotInfo }>) | undefined;
   startedAt?: number | undefined;
   nowSec?: (() => number) | undefined;
   nowMs?: (() => number) | undefined;
@@ -149,17 +145,14 @@ interface CompiledWebAssets {
 
 let cachedAssetsPromise: Promise<CompiledWebAssets> | undefined;
 
-async function loadWebAssets(): Promise<CompiledWebAssets> {
-  const js = await loadAdminClientJs();
-  return { html: adminHtml, css: adminCss, js };
-}
-
 function getWebAssets(): Promise<CompiledWebAssets> {
   if (!cachedAssetsPromise) {
-    cachedAssetsPromise = loadWebAssets().catch((error: unknown) => {
-      cachedAssetsPromise = undefined;
-      throw error;
-    });
+    cachedAssetsPromise = loadAdminClientJs()
+      .then((js) => ({ html: adminHtml, css: adminCss, js }))
+      .catch((error: unknown) => {
+        cachedAssetsPromise = undefined;
+        throw error;
+      });
   }
   return cachedAssetsPromise;
 }
@@ -172,14 +165,30 @@ function getDatabaseSizeBytes(databasePath: string): number | null {
   let found = false;
   for (const suffix of ["", "-wal", "-shm"]) {
     try {
-      const stats = statSync(`${databasePath}${suffix}`);
-      total += stats.size;
+      total += statSync(`${databasePath}${suffix}`).size;
       found = true;
     } catch {
       // Optional WAL/SHM sidecar may not exist yet.
     }
   }
   return found ? total : null;
+}
+
+function assetResponse(
+  body: string,
+  contentType: string,
+  cacheControl = "no-cache",
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+      ...BASE_SECURITY_HEADERS,
+      ...extraHeaders,
+    },
+  });
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -199,13 +208,14 @@ function errorResponse(
   extra?: Pick<AdminErrorResponse, "code" | "fieldErrors">,
 ): Response {
   const payload: AdminErrorResponse = { error };
-  if (extra?.code !== undefined) {
-    payload.code = extra.code;
-  }
-  if (extra?.fieldErrors !== undefined) {
-    payload.fieldErrors = extra.fieldErrors;
-  }
+  if (extra?.code !== undefined) payload.code = extra.code;
+  if (extra?.fieldErrors !== undefined) payload.fieldErrors = extra.fieldErrors;
   return jsonResponse(payload, status);
+}
+
+function isTruthyParam(params: URLSearchParams, key: string): boolean {
+  const val = params.get(key)?.trim().toLowerCase();
+  return val === "1" || val === "true";
 }
 
 class HttpBodyError extends Error {
@@ -235,9 +245,7 @@ async function readJsonBody(
   }
 
   if (rawBuffer.byteLength === 0) {
-    if (options.allowEmpty) {
-      return {};
-    }
+    if (options.allowEmpty) return {};
     throw new HttpBodyError(400, "Request body must not be empty.");
   }
 
@@ -246,58 +254,53 @@ async function readJsonBody(
     throw new HttpBodyError(415, "Content-Type must be application/json.");
   }
 
-  const text = new TextDecoder().decode(rawBuffer);
   try {
-    return JSON.parse(text);
+    return JSON.parse(new TextDecoder().decode(rawBuffer));
   } catch {
     throw new HttpBodyError(400, "Malformed JSON request body.");
   }
 }
 
-function decodeThreadKeyParam(raw: string): string | null {
+async function readJsonObject(
+  request: Request,
+  options: { allowEmpty?: boolean } = {},
+): Promise<Record<string, unknown>> {
+  const body = await readJsonBody(request, options);
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpBodyError(400, "Request body must be a JSON object.");
+  }
+  return body as Record<string, unknown>;
+}
+
+function decodeParam(raw: string): string | null {
   try {
-    const decoded = decodeURIComponent(raw);
-    if (!/^-?\d+(?::\d+)?$/.test(decoded)) {
-      return null;
-    }
-    return decoded;
+    return decodeURIComponent(raw);
   } catch {
     return null;
   }
+}
+
+function decodeThreadKeyParam(raw: string): string | null {
+  const decoded = decodeParam(raw);
+  return decoded && /^-?\d+(?::\d+)?$/.test(decoded) ? decoded : null;
 }
 
 function parsePositiveUserIdParam(raw: string): number | null {
-  try {
-    const decoded = decodeURIComponent(raw);
-    if (!/^\d+$/.test(decoded)) {
-      return null;
-    }
-    const parsed = Number(decoded);
-    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
+  const decoded = decodeParam(raw);
+  if (!decoded || !/^\d+$/.test(decoded)) return null;
+  const parsed = Number(decoded);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 function decodeMcpServerIdParam(raw: string): string | null {
-  try {
-    const decoded = decodeURIComponent(raw).trim();
-    return decoded.length > 0 ? decoded : null;
-  } catch {
-    return null;
-  }
+  const decoded = decodeParam(raw)?.trim();
+  return decoded && decoded.length > 0 ? decoded : null;
 }
 
 function toAdminMcpServer(server: StoredMcpServer): AdminMcpServer {
-  let activeToolCount = 0;
-  for (const tool of server.cachedTools) {
-    if (isMcpToolAllowed(tool.name, server.toolAccessMode, server.toolList)) {
-      activeToolCount += 1;
-    }
-  }
+  const activeToolCount = server.cachedTools.filter((tool) =>
+    isMcpToolAllowed(tool.name, server.toolAccessMode, server.toolList),
+  ).length;
   return {
     id: server.id,
     name: server.name,
@@ -336,32 +339,23 @@ function toAdminReminder(reminder: StoredReminder): AdminReminder {
   };
 }
 
+const MCP_ERROR_FIELD_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/authHeaderName/i, "authHeaderName"],
+  [/authHeaderValue/i, "authHeaderValue"],
+  [/timeoutMs/i, "timeoutMs"],
+  [/toolAccessMode/i, "toolAccessMode"],
+  [/toolList/i, "toolList"],
+  [/\burl\b/i, "url"],
+  [/\bname\b/i, "name"],
+];
+
 function mapMcpValidationFieldErrors(
   error: McpValidationError,
 ): Record<string, string> {
-  const msg = error.message;
-  if (/authHeaderName/i.test(msg)) {
-    return { authHeaderName: msg };
-  }
-  if (/authHeaderValue/i.test(msg)) {
-    return { authHeaderValue: msg };
-  }
-  if (/timeoutMs/i.test(msg)) {
-    return { timeoutMs: msg };
-  }
-  if (/toolAccessMode/i.test(msg)) {
-    return { toolAccessMode: msg };
-  }
-  if (/toolList/i.test(msg)) {
-    return { toolList: msg };
-  }
-  if (/\burl\b/i.test(msg)) {
-    return { url: msg };
-  }
-  if (/\bname\b/i.test(msg)) {
-    return { name: msg };
-  }
-  return { _root: msg };
+  const field =
+    MCP_ERROR_FIELD_PATTERNS.find(([re]) => re.test(error.message))?.[1] ??
+    "_root";
+  return { [field]: error.message };
 }
 
 function parseMcpServerBody(
@@ -380,92 +374,84 @@ function parseMcpServerBody(
   fieldErrors?: Record<string, string>;
 } {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
-    return {
-      fieldErrors: { _root: "Request body must be a JSON object." },
-    };
+    return { fieldErrors: { _root: "Request body must be a JSON object." } };
   }
   const record = body as Record<string, unknown>;
   const fieldErrors: Record<string, string> = {};
-  const result: UpdateMcpServerInput = {};
+  const result: Record<string, unknown> = {};
 
-  if (mode === "create" || Object.hasOwn(record, "name")) {
-    if (typeof record.name !== "string") {
-      fieldErrors.name = "Server name must be a string.";
-    } else {
-      result.name = record.name;
-    }
-  }
+  const checks: ReadonlyArray<{
+    key: string;
+    requiredOnCreate?: boolean;
+    valid: (v: unknown) => boolean;
+    error: string;
+  }> = [
+    {
+      key: "name",
+      requiredOnCreate: true,
+      valid: (v) => typeof v === "string",
+      error: "Server name must be a string.",
+    },
+    {
+      key: "url",
+      requiredOnCreate: true,
+      valid: (v) => typeof v === "string",
+      error: "MCP server URL must be a string.",
+    },
+    {
+      key: "authHeaderName",
+      valid: (v) => v === null || v === undefined || typeof v === "string",
+      error: "authHeaderName must be a string or null.",
+    },
+    {
+      key: "authHeaderValue",
+      valid: (v) => v === null || v === undefined || typeof v === "string",
+      error: "authHeaderValue must be a string or null.",
+    },
+    {
+      key: "enabled",
+      valid: (v) => typeof v === "boolean",
+      error: "enabled must be true or false.",
+    },
+    {
+      key: "timeoutMs",
+      valid: (v) => typeof v === "number" && Number.isFinite(v),
+      error: "timeoutMs must be a whole number.",
+    },
+    {
+      key: "toolAccessMode",
+      valid: (v) => typeof v === "string",
+      error: 'toolAccessMode must be "all", "allowlist", or "blocklist".',
+    },
+    {
+      key: "toolList",
+      valid: (v) =>
+        Array.isArray(v) && v.every((item) => typeof item === "string"),
+      error: "toolList must be an array of tool names.",
+    },
+  ];
 
-  if (mode === "create" || Object.hasOwn(record, "url")) {
-    if (typeof record.url !== "string") {
-      fieldErrors.url = "MCP server URL must be a string.";
-    } else {
-      result.url = record.url;
-    }
-  }
-
-  if (Object.hasOwn(record, "authHeaderName")) {
-    const raw = record.authHeaderName;
-    if (raw !== null && raw !== undefined && typeof raw !== "string") {
-      fieldErrors.authHeaderName = "authHeaderName must be a string or null.";
-    } else {
-      result.authHeaderName = raw as string | null | undefined;
-    }
-  }
-
-  if (Object.hasOwn(record, "authHeaderValue")) {
-    const raw = record.authHeaderValue;
-    if (raw !== null && raw !== undefined && typeof raw !== "string") {
-      fieldErrors.authHeaderValue = "authHeaderValue must be a string or null.";
-    } else {
-      result.authHeaderValue = raw as string | null | undefined;
-    }
-  }
-
-  if (Object.hasOwn(record, "enabled")) {
-    if (typeof record.enabled !== "boolean") {
-      fieldErrors.enabled = "enabled must be true or false.";
-    } else {
-      result.enabled = record.enabled;
-    }
-  }
-
-  if (Object.hasOwn(record, "timeoutMs")) {
+  for (const check of checks) {
     if (
-      typeof record.timeoutMs !== "number" ||
-      !Number.isFinite(record.timeoutMs)
+      (mode === "create" && check.requiredOnCreate) ||
+      Object.hasOwn(record, check.key)
     ) {
-      fieldErrors.timeoutMs = "timeoutMs must be a whole number.";
-    } else {
-      result.timeoutMs = record.timeoutMs;
+      const val = record[check.key];
+      if (!check.valid(val)) {
+        fieldErrors[check.key] = check.error;
+      } else {
+        result[check.key] = val;
+      }
     }
   }
 
-  if (Object.hasOwn(record, "toolAccessMode")) {
-    if (typeof record.toolAccessMode !== "string") {
-      fieldErrors.toolAccessMode =
-        'toolAccessMode must be "all", "allowlist", or "blocklist".';
-    } else {
-      result.toolAccessMode = record.toolAccessMode as McpToolAccessMode;
-    }
-  }
-
-  if (Object.hasOwn(record, "toolList")) {
-    if (
-      !Array.isArray(record.toolList) ||
-      !record.toolList.every((item) => typeof item === "string")
-    ) {
-      fieldErrors.toolList = "toolList must be an array of tool names.";
-    } else {
-      result.toolList = record.toolList as string[];
-    }
-  }
-
-  if (Object.keys(fieldErrors).length > 0) {
-    return { fieldErrors };
-  }
-
-  return { value: result };
+  return Object.keys(fieldErrors).length > 0
+    ? { fieldErrors }
+    : {
+        value: result as UpdateMcpServerInput & {
+          toolAccessMode?: McpToolAccessMode;
+        },
+      };
 }
 
 export async function createAdminServer(
@@ -478,28 +464,18 @@ export async function createAdminServer(
   const karmaStore =
     options.karmaStore ??
     new KarmaStore(options.store.getDatabase(), options.nowMs);
-  const defaultDecisionCatalog = createOpenRouterDecisionModelCatalog({
-    nowMs: options.nowMs,
-    logger: options.logger,
-  });
   const decisionModelCatalog =
-    options.decisionModelCatalog ?? defaultDecisionCatalog;
-  const getDecisionCatalog = (
-    forceRefresh = false,
-  ): Promise<OpenRouterModelCatalogResult> =>
-    decisionModelCatalog.getCatalog({ forceRefresh });
-  const defaultTranscriptionCatalog = createOpenRouterTranscriptionModelCatalog(
-    {
+    options.decisionModelCatalog ??
+    createOpenRouterDecisionModelCatalog({
       nowMs: options.nowMs,
       logger: options.logger,
-    },
-  );
+    });
   const transcriptionModelCatalog =
-    options.transcriptionModelCatalog ?? defaultTranscriptionCatalog;
-  const getTranscriptionCatalog = (
-    forceRefresh = false,
-  ): Promise<OpenRouterModelCatalogResult> =>
-    transcriptionModelCatalog.getCatalog({ forceRefresh });
+    options.transcriptionModelCatalog ??
+    createOpenRouterTranscriptionModelCatalog({
+      nowMs: options.nowMs,
+      logger: options.logger,
+    });
   const modelCatalog = createOpenRouterModelCatalog({
     loader: options.loadOpenRouterModels,
     ttlMs: options.openRouterModelsCacheTtlMs,
@@ -537,13 +513,13 @@ export async function createAdminServer(
 
   const buildThreadDetail = (threadKey: string): AdminThreadDetail | null => {
     const detail = options.store.getThreadDetail(threadKey);
-    if (!detail) {
-      return null;
-    }
-    const allowedChatIds = options.settingsStore.get().allowedChatIds;
+    if (!detail) return null;
     return {
       ...detail,
-      isAllowed: isChatAllowed(allowedChatIds, detail.chatId),
+      isAllowed: isChatAllowed(
+        options.settingsStore.get().allowedChatIds,
+        detail.chatId,
+      ),
     };
   };
 
@@ -557,21 +533,17 @@ export async function createAdminServer(
     let activeMcpToolCount = 0;
     let mcpErrorCount = 0;
     for (const server of servers) {
-      if (server.enabled) {
-        activeMcpServerCount += 1;
-        if (server.lastStatus === "error") {
-          mcpErrorCount += 1;
-        }
-        for (const tool of server.cachedTools) {
-          if (
-            isMcpToolAllowed(tool.name, server.toolAccessMode, server.toolList)
-          ) {
-            activeMcpToolCount += 1;
-          }
+      if (!server.enabled) continue;
+      activeMcpServerCount += 1;
+      if (server.lastStatus === "error") mcpErrorCount += 1;
+      for (const tool of server.cachedTools) {
+        if (
+          isMcpToolAllowed(tool.name, server.toolAccessMode, server.toolList)
+        ) {
+          activeMcpToolCount += 1;
         }
       }
     }
-    const pendingReminderCount = options.reminderStore?.countPendingAll() ?? 0;
     return {
       enabled: settings.toolsEnabled,
       activeBuiltinCount,
@@ -579,30 +551,40 @@ export async function createAdminServer(
       activeMcpServerCount,
       activeMcpToolCount,
       mcpErrorCount,
-      pendingReminderCount,
+      pendingReminderCount: options.reminderStore?.countPendingAll() ?? 0,
     };
   };
 
-  const buildProactiveSummary = (): AdminProactiveSummary => {
-    const base = options.proactiveStore?.getSummary() ?? {
+  const buildProactiveSummary = (): AdminProactiveSummary => ({
+    configured: options.proactiveTriggerClient !== undefined,
+    ...(options.proactiveStore?.getSummary() ?? {
       totalEvaluated: 0,
       triggeredCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
-      byAction: {
-        react: 0,
-        reply_world: 0,
-        reply_memory: 0,
-        reply_social: 0,
-      },
-    };
-    return {
-      configured: options.proactiveTriggerClient !== undefined,
-      ...base,
-    };
+      byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },
+    }),
+  });
+
+  const validatePinnedProvider = async (
+    modelId: string | null,
+    provider: string | null,
+    field: "modelProvider" | "compactionProvider",
+    errorMessage: string,
+    fieldErrors: Record<string, string>,
+  ): Promise<void> => {
+    if (!modelId || !provider || !parseOpenRouterModelSlug(modelId)) return;
+    const endpoints = await endpointsCatalog.getEndpoints(modelId);
+    if (
+      endpoints.available &&
+      endpoints.endpoints.length > 0 &&
+      !endpoints.validSlugs.has(provider)
+    ) {
+      fieldErrors[field] = errorMessage;
+    }
   };
 
-  const handleApiRequest = async (
+  const dispatchApiRequest = async (
     request: Request,
     pathname: string,
     searchParams: URLSearchParams,
@@ -666,9 +648,9 @@ export async function createAdminServer(
     }
 
     if (method === "GET" && pathname === "/api/models/transcription") {
-      const rawRefresh = searchParams.get("refresh")?.trim().toLowerCase();
-      const forceRefresh = rawRefresh === "1" || rawRefresh === "true";
-      const catalog = await getTranscriptionCatalog(forceRefresh);
+      const catalog = await transcriptionModelCatalog.getCatalog({
+        forceRefresh: isTruthyParam(searchParams, "refresh"),
+      });
       const payload: AdminModelsResponse = {
         models: catalog.models,
         available: catalog.available,
@@ -682,9 +664,9 @@ export async function createAdminServer(
       if (!parseOpenRouterModelSlug(rawModel)) {
         return errorResponse(400, "Invalid OpenRouter model ID.");
       }
-      const rawRefresh = searchParams.get("refresh")?.trim().toLowerCase();
-      const force = rawRefresh === "1" || rawRefresh === "true";
-      const result = await endpointsCatalog.getEndpoints(rawModel, { force });
+      const result = await endpointsCatalog.getEndpoints(rawModel, {
+        force: isTruthyParam(searchParams, "refresh"),
+      });
       const payload: AdminModelEndpointsResponse = {
         model: result.model,
         endpoints: result.endpoints,
@@ -695,193 +677,140 @@ export async function createAdminServer(
     }
 
     if (method === "PATCH" && pathname === "/api/settings") {
-      try {
-        const body = await readJsonBody(request);
-        const { next, fieldErrors } = options.settingsStore.validatePatch(body);
-        const patchRecord = body as Record<string, unknown>;
-        const validatePrimaryModel =
-          Object.hasOwn(patchRecord, "model") && !fieldErrors.model;
-        const validateCompactionModel =
-          Object.hasOwn(patchRecord, "compactionModel") &&
-          !fieldErrors.compactionModel &&
-          next.compactionModel !== null;
+      const body = await readJsonBody(request);
+      const { next, fieldErrors } = options.settingsStore.validatePatch(body);
+      const patchRecord = body as Record<string, unknown>;
+      const validatePrimaryModel =
+        Object.hasOwn(patchRecord, "model") && !fieldErrors.model;
+      const validateCompactionModel =
+        Object.hasOwn(patchRecord, "compactionModel") &&
+        !fieldErrors.compactionModel &&
+        next.compactionModel !== null;
 
-        if (validatePrimaryModel || validateCompactionModel) {
-          const catalog = await modelCatalog.getCatalog();
-          if (catalog.available) {
-            if (validatePrimaryModel && !catalog.idSet.has(next.model)) {
-              fieldErrors.model = "Unknown OpenRouter model ID.";
-            }
-            if (
-              validateCompactionModel &&
-              next.compactionModel !== null &&
-              !catalog.idSet.has(next.compactionModel)
-            ) {
-              fieldErrors.compactionModel = "Unknown OpenRouter model ID.";
-            }
+      if (validatePrimaryModel || validateCompactionModel) {
+        const catalog = await modelCatalog.getCatalog();
+        if (catalog.available) {
+          if (validatePrimaryModel && !catalog.idSet.has(next.model)) {
+            fieldErrors.model = "Unknown OpenRouter model ID.";
           }
-        }
-
-        const validateKarmaModel =
-          Object.hasOwn(patchRecord, "karmaModel") && !fieldErrors.karmaModel;
-
-        if (validateKarmaModel) {
-          const decisionCatalog = await getDecisionCatalog();
           if (
-            decisionCatalog.available &&
-            decisionCatalog.idSet.size > 0 &&
-            !decisionCatalog.idSet.has(next.karmaModel)
+            validateCompactionModel &&
+            next.compactionModel !== null &&
+            !catalog.idSet.has(next.compactionModel)
           ) {
-            fieldErrors.karmaModel = "Unknown OpenRouter model ID.";
+            fieldErrors.compactionModel = "Unknown OpenRouter model ID.";
           }
         }
-
-        const validateTranscriptionModel =
-          Object.hasOwn(patchRecord, "transcriptionModel") &&
-          !fieldErrors.transcriptionModel;
-
-        if (validateTranscriptionModel) {
-          const [generalCatalog, transcriptionCatalog] = await Promise.all([
-            modelCatalog.getCatalog(),
-            getTranscriptionCatalog(),
-          ]);
-          const inGeneral =
-            generalCatalog.available &&
-            generalCatalog.idSet.has(next.transcriptionModel);
-          const inTranscription =
-            transcriptionCatalog.available &&
-            transcriptionCatalog.idSet.has(next.transcriptionModel);
-          if (
-            !inGeneral &&
-            !inTranscription &&
-            generalCatalog.available &&
-            transcriptionCatalog.available &&
-            (generalCatalog.idSet.size > 0 ||
-              transcriptionCatalog.idSet.size > 0)
-          ) {
-            fieldErrors.transcriptionModel = "Unknown OpenRouter model ID.";
-          }
-        }
-
-        const validatePrimaryProvider =
-          (Object.hasOwn(patchRecord, "modelProvider") ||
-            Object.hasOwn(patchRecord, "model")) &&
-          !fieldErrors.model &&
-          !fieldErrors.modelProvider &&
-          next.modelProvider !== null;
-        const validateCompactionProvider =
-          (Object.hasOwn(patchRecord, "compactionProvider") ||
-            Object.hasOwn(patchRecord, "compactionModel")) &&
-          !fieldErrors.compactionModel &&
-          !fieldErrors.compactionProvider &&
-          next.compactionModel !== null &&
-          next.compactionProvider !== null;
-
-        if (
-          validatePrimaryProvider &&
-          next.modelProvider !== null &&
-          parseOpenRouterModelSlug(next.model)
-        ) {
-          const endpoints = await endpointsCatalog.getEndpoints(next.model);
-          if (
-            endpoints.available &&
-            endpoints.endpoints.length > 0 &&
-            !endpoints.validSlugs.has(next.modelProvider)
-          ) {
-            fieldErrors.modelProvider =
-              "Provider is not available for this model.";
-          }
-        }
-
-        if (
-          validateCompactionProvider &&
-          next.compactionModel !== null &&
-          next.compactionProvider !== null &&
-          parseOpenRouterModelSlug(next.compactionModel)
-        ) {
-          const endpoints = await endpointsCatalog.getEndpoints(
-            next.compactionModel,
-          );
-          if (
-            endpoints.available &&
-            endpoints.endpoints.length > 0 &&
-            !endpoints.validSlugs.has(next.compactionProvider)
-          ) {
-            fieldErrors.compactionProvider =
-              "Provider is not available for this compaction model.";
-          }
-        }
-
-        if (Object.keys(fieldErrors).length > 0) {
-          throw new SettingsValidationError(
-            "Invalid settings values.",
-            fieldErrors,
-          );
-        }
-
-        const snapshot = options.settingsStore.update(body);
-        const payload: AdminSettingsResponse = {
-          settings: snapshot.settings,
-          defaults: snapshot.defaults,
-          overriddenKeys: snapshot.overriddenKeys,
-        };
-        return jsonResponse(payload);
-      } catch (error) {
-        if (error instanceof HttpBodyError) {
-          return errorResponse(error.status, error.message);
-        }
-        if (error instanceof SettingsValidationError) {
-          return errorResponse(400, error.message, {
-            code: "validation_error",
-            fieldErrors: error.fieldErrors,
-          });
-        }
-        throw error;
       }
+
+      if (Object.hasOwn(patchRecord, "karmaModel") && !fieldErrors.karmaModel) {
+        const decisionCatalog = await decisionModelCatalog.getCatalog();
+        if (
+          decisionCatalog.available &&
+          decisionCatalog.idSet.size > 0 &&
+          !decisionCatalog.idSet.has(next.karmaModel)
+        ) {
+          fieldErrors.karmaModel = "Unknown OpenRouter model ID.";
+        }
+      }
+
+      if (
+        Object.hasOwn(patchRecord, "transcriptionModel") &&
+        !fieldErrors.transcriptionModel
+      ) {
+        const [generalCatalog, transcriptionCatalog] = await Promise.all([
+          modelCatalog.getCatalog(),
+          transcriptionModelCatalog.getCatalog(),
+        ]);
+        const inGeneral =
+          generalCatalog.available &&
+          generalCatalog.idSet.has(next.transcriptionModel);
+        const inTranscription =
+          transcriptionCatalog.available &&
+          transcriptionCatalog.idSet.has(next.transcriptionModel);
+        if (
+          !inGeneral &&
+          !inTranscription &&
+          generalCatalog.available &&
+          transcriptionCatalog.available &&
+          (generalCatalog.idSet.size > 0 || transcriptionCatalog.idSet.size > 0)
+        ) {
+          fieldErrors.transcriptionModel = "Unknown OpenRouter model ID.";
+        }
+      }
+
+      if (
+        (Object.hasOwn(patchRecord, "modelProvider") ||
+          Object.hasOwn(patchRecord, "model")) &&
+        !fieldErrors.model &&
+        !fieldErrors.modelProvider
+      ) {
+        await validatePinnedProvider(
+          next.model,
+          next.modelProvider,
+          "modelProvider",
+          "Provider is not available for this model.",
+          fieldErrors,
+        );
+      }
+
+      if (
+        (Object.hasOwn(patchRecord, "compactionProvider") ||
+          Object.hasOwn(patchRecord, "compactionModel")) &&
+        !fieldErrors.compactionModel &&
+        !fieldErrors.compactionProvider
+      ) {
+        await validatePinnedProvider(
+          next.compactionModel,
+          next.compactionProvider,
+          "compactionProvider",
+          "Provider is not available for this compaction model.",
+          fieldErrors,
+        );
+      }
+
+      if (Object.keys(fieldErrors).length > 0) {
+        throw new SettingsValidationError(
+          "Invalid settings values.",
+          fieldErrors,
+        );
+      }
+
+      const snapshot = options.settingsStore.update(body);
+      const payload: AdminSettingsResponse = {
+        settings: snapshot.settings,
+        defaults: snapshot.defaults,
+        overriddenKeys: snapshot.overriddenKeys,
+      };
+      return jsonResponse(payload);
     }
 
     if (method === "POST" && pathname === "/api/settings/reset") {
-      try {
-        const body = await readJsonBody(request, { allowEmpty: true });
-        let keys: readonly string[] | undefined;
+      const body = await readJsonBody(request, { allowEmpty: true });
+      let keys: readonly string[] | undefined;
+      if (
+        typeof body === "object" &&
+        body !== null &&
+        "keys" in body &&
+        (body as { keys?: unknown }).keys !== undefined
+      ) {
+        const rawKeys = (body as { keys: unknown }).keys;
         if (
-          typeof body === "object" &&
-          body !== null &&
-          "keys" in body &&
-          (body as { keys?: unknown }).keys !== undefined
+          !Array.isArray(rawKeys) ||
+          !rawKeys.every((item) => typeof item === "string")
         ) {
-          const rawKeys = (body as { keys: unknown }).keys;
-          if (
-            !Array.isArray(rawKeys) ||
-            !rawKeys.every((item) => typeof item === "string")
-          ) {
-            return errorResponse(
-              400,
-              "keys must be an array of setting names.",
-            );
-          }
-          keys = rawKeys;
+          return errorResponse(400, "keys must be an array of setting names.");
         }
-
-        const snapshot = options.settingsStore.reset(keys);
-        const payload: AdminSettingsResponse = {
-          settings: snapshot.settings,
-          defaults: snapshot.defaults,
-          overriddenKeys: snapshot.overriddenKeys,
-        };
-        return jsonResponse(payload);
-      } catch (error) {
-        if (error instanceof HttpBodyError) {
-          return errorResponse(error.status, error.message);
-        }
-        if (error instanceof SettingsValidationError) {
-          return errorResponse(400, error.message, {
-            code: "validation_error",
-            fieldErrors: error.fieldErrors,
-          });
-        }
-        throw error;
+        keys = rawKeys;
       }
+
+      const snapshot = options.settingsStore.reset(keys);
+      const payload: AdminSettingsResponse = {
+        settings: snapshot.settings,
+        defaults: snapshot.defaults,
+        overriddenKeys: snapshot.overriddenKeys,
+      };
+      return jsonResponse(payload);
     }
 
     if (method === "GET" && pathname === "/api/threads") {
@@ -914,9 +843,9 @@ export async function createAdminServer(
     }
 
     if (method === "GET" && pathname === "/api/karma/models") {
-      const rawRefresh = searchParams.get("refresh")?.trim().toLowerCase();
-      const forceRefresh = rawRefresh === "1" || rawRefresh === "true";
-      const catalog = await getDecisionCatalog(forceRefresh);
+      const catalog = await decisionModelCatalog.getCatalog({
+        forceRefresh: isTruthyParam(searchParams, "refresh"),
+      });
       const payload: AdminModelsResponse = {
         models: catalog.models,
         available: catalog.available,
@@ -929,9 +858,7 @@ export async function createAdminServer(
       /^\/api\/karma\/users\/([^/]+?)(?:\/(adjust|reset))?$/.exec(pathname);
     if (karmaUserMatch) {
       const userId = parsePositiveUserIdParam(karmaUserMatch[1]!);
-      if (userId === null) {
-        return errorResponse(400, "Invalid user ID.");
-      }
+      if (userId === null) return errorResponse(400, "Invalid user ID.");
       const action = karmaUserMatch[2];
       const policy = toKarmaPolicy(options.settingsStore.get());
       const nowMs = options.nowMs?.();
@@ -953,133 +880,98 @@ export async function createAdminServer(
       }
 
       if (action === "adjust" && method === "POST") {
-        try {
-          const body = await readJsonBody(request);
-          if (
-            typeof body !== "object" ||
-            body === null ||
-            Array.isArray(body)
-          ) {
-            return errorResponse(400, "Request body must be a JSON object.");
-          }
-          const record = body as Record<string, unknown>;
-          const { delta, score, unblock, note } = record;
-
-          if (
-            delta !== undefined &&
-            (typeof delta !== "number" ||
-              !Number.isFinite(delta) ||
-              delta < -100 ||
-              delta > 100)
-          ) {
-            return errorResponse(
-              400,
-              "delta must be a finite number between -100 and 100.",
-            );
-          }
-          if (
-            score !== undefined &&
-            (typeof score !== "number" ||
-              !Number.isFinite(score) ||
-              score < 0 ||
-              score > 100)
-          ) {
-            return errorResponse(
-              400,
-              "score must be a finite number between 0 and 100.",
-            );
-          }
-          if (unblock !== undefined && typeof unblock !== "boolean") {
-            return errorResponse(400, "unblock must be a boolean.");
-          }
-          if (
-            note !== undefined &&
-            (typeof note !== "string" || note.length > 200)
-          ) {
-            return errorResponse(
-              400,
-              "note must be a string of at most 200 characters.",
-            );
-          }
-          if (delta !== undefined && score !== undefined) {
-            return errorResponse(
-              400,
-              "Specify either delta or score, not both.",
-            );
-          }
-          if (delta === undefined && score === undefined && unblock !== true) {
-            return errorResponse(
-              400,
-              "At least one of delta, score, or unblock: true is required.",
-            );
-          }
-
-          const result = karmaStore.adjustUser(
-            {
-              userId,
-              delta: delta as number | undefined,
-              score: score as number | undefined,
-              unblock: unblock as boolean | undefined,
-              senderName: fallbackSenderName ?? undefined,
-              note: note as string | undefined,
-            },
-            policy,
-            nowMs,
+        const { delta, score, unblock, note } = await readJsonObject(request);
+        if (
+          delta !== undefined &&
+          (typeof delta !== "number" ||
+            !Number.isFinite(delta) ||
+            delta < -100 ||
+            delta > 100)
+        ) {
+          return errorResponse(
+            400,
+            "delta must be a finite number between -100 and 100.",
           );
-          const payload: AdminKarmaUserDetailResponse = {
-            ...result,
-            summary: karmaStore.getSummary(policy, nowMs),
-          };
-          return jsonResponse(payload);
-        } catch (error) {
-          if (error instanceof HttpBodyError) {
-            return errorResponse(error.status, error.message);
-          }
-          throw error;
         }
+        if (
+          score !== undefined &&
+          (typeof score !== "number" ||
+            !Number.isFinite(score) ||
+            score < 0 ||
+            score > 100)
+        ) {
+          return errorResponse(
+            400,
+            "score must be a finite number between 0 and 100.",
+          );
+        }
+        if (unblock !== undefined && typeof unblock !== "boolean") {
+          return errorResponse(400, "unblock must be a boolean.");
+        }
+        if (
+          note !== undefined &&
+          (typeof note !== "string" || note.length > 200)
+        ) {
+          return errorResponse(
+            400,
+            "note must be a string of at most 200 characters.",
+          );
+        }
+        if (delta !== undefined && score !== undefined) {
+          return errorResponse(400, "Specify either delta or score, not both.");
+        }
+        if (delta === undefined && score === undefined && unblock !== true) {
+          return errorResponse(
+            400,
+            "At least one of delta, score, or unblock: true is required.",
+          );
+        }
+
+        const result = karmaStore.adjustUser(
+          {
+            userId,
+            delta: delta as number | undefined,
+            score: score as number | undefined,
+            unblock: unblock as boolean | undefined,
+            senderName: fallbackSenderName ?? undefined,
+            note: note as string | undefined,
+          },
+          policy,
+          nowMs,
+        );
+        const payload: AdminKarmaUserDetailResponse = {
+          ...result,
+          summary: karmaStore.getSummary(policy, nowMs),
+        };
+        return jsonResponse(payload);
       }
 
       if (action === "reset" && method === "POST") {
-        try {
-          const body = await readJsonBody(request, { allowEmpty: true });
-          if (
-            typeof body !== "object" ||
-            body === null ||
-            Array.isArray(body)
-          ) {
-            return errorResponse(400, "Request body must be a JSON object.");
-          }
-          const note = (body as Record<string, unknown>).note;
-          if (
-            note !== undefined &&
-            (typeof note !== "string" || note.length > 200)
-          ) {
-            return errorResponse(
-              400,
-              "note must be a string of at most 200 characters.",
-            );
-          }
-
-          const result = karmaStore.resetUser(
-            {
-              userId,
-              senderName: fallbackSenderName ?? undefined,
-              note: note as string | undefined,
-            },
-            policy,
-            nowMs,
+        const { note } = await readJsonObject(request, { allowEmpty: true });
+        if (
+          note !== undefined &&
+          (typeof note !== "string" || note.length > 200)
+        ) {
+          return errorResponse(
+            400,
+            "note must be a string of at most 200 characters.",
           );
-          const payload: AdminKarmaUserDetailResponse = {
-            ...result,
-            summary: karmaStore.getSummary(policy, nowMs),
-          };
-          return jsonResponse(payload);
-        } catch (error) {
-          if (error instanceof HttpBodyError) {
-            return errorResponse(error.status, error.message);
-          }
-          throw error;
         }
+
+        const result = karmaStore.resetUser(
+          {
+            userId,
+            senderName: fallbackSenderName ?? undefined,
+            note: note as string | undefined,
+          },
+          policy,
+          nowMs,
+        );
+        const payload: AdminKarmaUserDetailResponse = {
+          ...result,
+          summary: karmaStore.getSummary(policy, nowMs),
+        };
+        return jsonResponse(payload);
       }
     }
 
@@ -1088,26 +980,20 @@ export async function createAdminServer(
     );
     if (threadMatch) {
       const threadKey = decodeThreadKeyParam(threadMatch[1]!);
-      if (!threadKey) {
-        return errorResponse(400, "Invalid thread key.");
-      }
+      if (!threadKey) return errorResponse(400, "Invalid thread key.");
       const action = threadMatch[2];
 
       if (!action && method === "GET") {
         const detail = buildThreadDetail(threadKey);
-        if (!detail) {
-          return errorResponse(404, "Thread not found.");
-        }
+        if (!detail) return errorResponse(404, "Thread not found.");
         const payload: AdminThreadDetailResponse = { thread: detail };
         return jsonResponse(payload);
       }
 
       if (action === "compact" && method === "POST") {
-        const existing = options.store.getThreadDetail(threadKey);
-        if (!existing) {
+        if (!options.store.getThreadDetail(threadKey)) {
           return errorResponse(404, "Thread not found.");
         }
-
         let compactResult: AdminCompactThreadResponse["result"] | undefined;
         await options.withThreadLock(threadKey, async () => {
           compactResult = await compactThreadIfNeeded(
@@ -1116,7 +1002,6 @@ export async function createAdminServer(
             threadKey,
           );
         });
-
         const payload: AdminCompactThreadResponse = {
           result: compactResult ?? {
             compacted: false,
@@ -1128,18 +1013,13 @@ export async function createAdminServer(
       }
 
       if (action === "clear" && method === "POST") {
-        let clearResult: { cleared: boolean; epoch: number } = {
-          cleared: false,
-          epoch: 1,
-        };
+        let clearResult = { cleared: false, epoch: 1 };
         await options.withThreadLock(threadKey, async () => {
           clearResult = options.store.clearThread(threadKey);
         });
-
         if (!clearResult.cleared) {
           return errorResponse(404, "Thread not found.");
         }
-
         const payload: AdminClearThreadResponse = {
           cleared: clearResult.cleared,
           epoch: clearResult.epoch,
@@ -1151,8 +1031,9 @@ export async function createAdminServer(
 
     if (pathname === "/api/mcp/servers") {
       if (method === "GET") {
-        const servers = (options.mcpStore?.list() ?? []).map(toAdminMcpServer);
-        const payload: AdminMcpServersResponse = { servers };
+        const payload: AdminMcpServersResponse = {
+          servers: (options.mcpStore?.list() ?? []).map(toAdminMcpServer),
+        };
         return jsonResponse(payload);
       }
 
@@ -1160,32 +1041,18 @@ export async function createAdminServer(
         if (!options.mcpStore) {
           return errorResponse(503, "MCP server store is not configured.");
         }
-        try {
-          const body = await readJsonBody(request);
-          const parsed = parseMcpServerBody(body, "create");
-          if (parsed.fieldErrors || !parsed.value) {
-            return errorResponse(400, "Invalid MCP server configuration.", {
-              code: "validation_error",
-              fieldErrors: parsed.fieldErrors,
-            });
-          }
-          const created = options.mcpStore.create(parsed.value);
-          const payload: AdminMcpServerResponse = {
-            server: toAdminMcpServer(created),
-          };
-          return jsonResponse(payload, 201);
-        } catch (error) {
-          if (error instanceof HttpBodyError) {
-            return errorResponse(error.status, error.message);
-          }
-          if (error instanceof McpValidationError) {
-            return errorResponse(400, error.message, {
-              code: "validation_error",
-              fieldErrors: mapMcpValidationFieldErrors(error),
-            });
-          }
-          throw error;
+        const body = await readJsonBody(request);
+        const parsed = parseMcpServerBody(body, "create");
+        if (parsed.fieldErrors || !parsed.value) {
+          return errorResponse(400, "Invalid MCP server configuration.", {
+            code: "validation_error",
+            fieldErrors: parsed.fieldErrors,
+          });
         }
+        const payload: AdminMcpServerResponse = {
+          server: toAdminMcpServer(options.mcpStore.create(parsed.value)),
+        };
+        return jsonResponse(payload, 201);
       }
     }
 
@@ -1194,52 +1061,34 @@ export async function createAdminServer(
     );
     if (mcpServerMatch) {
       const serverId = decodeMcpServerIdParam(mcpServerMatch[1]!);
-      if (!serverId) {
-        return errorResponse(400, "Invalid MCP server ID.");
-      }
+      if (!serverId) return errorResponse(400, "Invalid MCP server ID.");
       const action = mcpServerMatch[2];
 
       if (!action && method === "PATCH") {
         if (!options.mcpStore) {
           return errorResponse(503, "MCP server store is not configured.");
         }
-        try {
-          const body = await readJsonBody(request);
-          const parsed = parseMcpServerBody(body, "update");
-          if (parsed.fieldErrors || !parsed.value) {
-            return errorResponse(400, "Invalid MCP server configuration.", {
-              code: "validation_error",
-              fieldErrors: parsed.fieldErrors,
-            });
-          }
-          const updated = options.mcpStore.update(serverId, parsed.value);
-          if (!updated) {
-            return errorResponse(404, "MCP server not found.");
-          }
-          const payload: AdminMcpServerResponse = {
-            server: toAdminMcpServer(updated),
-          };
-          return jsonResponse(payload);
-        } catch (error) {
-          if (error instanceof HttpBodyError) {
-            return errorResponse(error.status, error.message);
-          }
-          if (error instanceof McpValidationError) {
-            return errorResponse(400, error.message, {
-              code: "validation_error",
-              fieldErrors: mapMcpValidationFieldErrors(error),
-            });
-          }
-          throw error;
+        const body = await readJsonBody(request);
+        const parsed = parseMcpServerBody(body, "update");
+        if (parsed.fieldErrors || !parsed.value) {
+          return errorResponse(400, "Invalid MCP server configuration.", {
+            code: "validation_error",
+            fieldErrors: parsed.fieldErrors,
+          });
         }
+        const updated = options.mcpStore.update(serverId, parsed.value);
+        if (!updated) return errorResponse(404, "MCP server not found.");
+        const payload: AdminMcpServerResponse = {
+          server: toAdminMcpServer(updated),
+        };
+        return jsonResponse(payload);
       }
 
       if (!action && method === "DELETE") {
         if (!options.mcpStore) {
           return errorResponse(503, "MCP server store is not configured.");
         }
-        const deleted = options.mcpStore.delete(serverId);
-        if (!deleted) {
+        if (!options.mcpStore.delete(serverId)) {
           return errorResponse(404, "MCP server not found.");
         }
         return jsonResponse({ deleted: true });
@@ -1251,19 +1100,14 @@ export async function createAdminServer(
         }
         if (options.testMcpServer) {
           const tested = await options.testMcpServer(serverId);
-          if (!tested) {
-            return errorResponse(404, "MCP server not found.");
-          }
-          const payload: AdminMcpServerResponse = {
+          if (!tested) return errorResponse(404, "MCP server not found.");
+          return jsonResponse({
             server: toAdminMcpServer(tested),
-          };
-          return jsonResponse(payload);
+          } satisfies AdminMcpServerResponse);
         }
 
         const existing = options.mcpStore.getById(serverId);
-        if (!existing) {
-          return errorResponse(404, "MCP server not found.");
-        }
+        if (!existing) return errorResponse(404, "MCP server not found.");
 
         let updated: StoredMcpServer | null;
         try {
@@ -1273,29 +1117,25 @@ export async function createAdminServer(
             tools,
           });
         } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
           updated = options.mcpStore.recordDiscoveryResult(serverId, {
             ok: false,
-            error: message,
+            error: error instanceof Error ? error.message : String(error),
           });
         }
 
-        if (!updated) {
-          return errorResponse(404, "MCP server not found.");
-        }
-        const payload: AdminMcpServerResponse = {
+        if (!updated) return errorResponse(404, "MCP server not found.");
+        return jsonResponse({
           server: toAdminMcpServer(updated),
-        };
-        return jsonResponse(payload);
+        } satisfies AdminMcpServerResponse);
       }
     }
 
     if (method === "GET" && pathname === "/api/reminders") {
-      const reminders = (options.reminderStore?.listPendingAll(100) ?? []).map(
-        toAdminReminder,
-      );
-      const payload: AdminRemindersResponse = { reminders };
+      const payload: AdminRemindersResponse = {
+        reminders: (options.reminderStore?.listPendingAll(100) ?? []).map(
+          toAdminReminder,
+        ),
+      };
       return jsonResponse(payload);
     }
 
@@ -1308,10 +1148,10 @@ export async function createAdminServer(
       if (!options.reminderStore) {
         return errorResponse(503, "Reminder store is not configured.");
       }
-      const result = options.reminderStore.cancel(reminderId, {
-        allowAnyUser: true,
-      });
-      if (!result.cancelled) {
+      if (
+        !options.reminderStore.cancel(reminderId, { allowAnyUser: true })
+          .cancelled
+      ) {
         return errorResponse(404, "Pending reminder not found.");
       }
       return jsonResponse({ cancelled: true });
@@ -1324,14 +1164,8 @@ export async function createAdminServer(
           rawLimit !== undefined && rawLimit.length > 0
             ? Number(rawLimit)
             : undefined;
-        const rawTriggeredOnly = searchParams
-          .get("triggeredOnly")
-          ?.trim()
-          .toLowerCase();
-        const triggeredOnly =
-          rawTriggeredOnly === "1" || rawTriggeredOnly === "true";
+        const triggeredOnly = isTruthyParam(searchParams, "triggeredOnly");
         const threadKey = searchParams.get("threadKey")?.trim() || undefined;
-
         const configured = options.proactiveTriggerClient !== undefined;
         const health: ProactiveHealthStatus = options.proactiveTriggerClient
           ? await options.proactiveTriggerClient.checkHealth()
@@ -1342,25 +1176,23 @@ export async function createAdminServer(
               latencyMs: null,
               error: null,
             };
-        const triggers =
-          options.proactiveStore?.listRecent({
-            limit: parsedLimit,
-            triggeredOnly,
-            threadKey,
-          }) ?? [];
         const payload: AdminProactiveTriggersResponse = {
           configured,
           health,
           summary: buildProactiveSummary(),
-          triggers,
+          triggers:
+            options.proactiveStore?.listRecent({
+              limit: parsedLimit,
+              triggeredOnly,
+              threadKey,
+            }) ?? [],
         };
         return jsonResponse(payload);
       }
 
       if (method === "DELETE") {
-        const cleared = options.proactiveStore?.clear() ?? 0;
         const payload: AdminClearProactiveTriggersResponse = {
-          cleared,
+          cleared: options.proactiveStore?.clear() ?? 0,
           summary: buildProactiveSummary(),
         };
         return jsonResponse(payload);
@@ -1368,6 +1200,33 @@ export async function createAdminServer(
     }
 
     return errorResponse(404, "Endpoint not found.");
+  };
+
+  const handleApiRequest = async (
+    request: Request,
+    pathname: string,
+    searchParams: URLSearchParams,
+  ): Promise<Response> => {
+    try {
+      return await dispatchApiRequest(request, pathname, searchParams);
+    } catch (error) {
+      if (error instanceof HttpBodyError) {
+        return errorResponse(error.status, error.message);
+      }
+      if (error instanceof SettingsValidationError) {
+        return errorResponse(400, error.message, {
+          code: "validation_error",
+          fieldErrors: error.fieldErrors,
+        });
+      }
+      if (error instanceof McpValidationError) {
+        return errorResponse(400, error.message, {
+          code: "validation_error",
+          fieldErrors: mapMcpValidationFieldErrors(error),
+        });
+      }
+      throw error;
+    }
   };
 
   const configuredBasePath = new URL(options.webAppUrl).pathname.replace(
@@ -1407,65 +1266,37 @@ export async function createAdminServer(
           return await handleApiRequest(request, pathname, url.searchParams);
         }
 
-        if (
-          method === "GET" &&
-          (pathname === "/" || pathname === "/index.html")
-        ) {
-          const assets = await getWebAssets();
-          const html = options.demoShimScript
-            ? assets.html.replace(
-                '<script src="https://telegram.org/js/telegram-web-app.js"></script>',
-                '<script src="./assets/demo-shim.js"></script>',
-              )
-            : assets.html;
-          return new Response(html, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/html; charset=utf-8",
+        if (method === "GET") {
+          if (pathname === "/" || pathname === "/index.html") {
+            const assets = await getWebAssets();
+            const html = options.demoShimScript
+              ? assets.html.replace(
+                  '<script src="https://telegram.org/js/telegram-web-app.js"></script>',
+                  '<script src="./assets/demo-shim.js"></script>',
+                )
+              : assets.html;
+            return assetResponse(html, "text/html; charset=utf-8", "no-cache", {
               "Content-Security-Policy": WEB_CSP,
-              "Cache-Control": "no-cache",
-              ...BASE_SECURITY_HEADERS,
-            },
-          });
-        }
-
-        if (
-          options.demoShimScript &&
-          method === "GET" &&
-          pathname === "/assets/demo-shim.js"
-        ) {
-          return new Response(options.demoShimScript(), {
-            status: 200,
-            headers: {
-              "Content-Type": "application/javascript; charset=utf-8",
-              "Cache-Control": "no-store",
-              ...BASE_SECURITY_HEADERS,
-            },
-          });
-        }
-
-        if (method === "GET" && pathname === "/assets/app.js") {
-          const assets = await getWebAssets();
-          return new Response(assets.js, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/javascript; charset=utf-8",
-              "Cache-Control": "no-cache",
-              ...BASE_SECURITY_HEADERS,
-            },
-          });
-        }
-
-        if (method === "GET" && pathname === "/assets/app.css") {
-          const assets = await getWebAssets();
-          return new Response(assets.css, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/css; charset=utf-8",
-              "Cache-Control": "no-cache",
-              ...BASE_SECURITY_HEADERS,
-            },
-          });
+            });
+          }
+          if (options.demoShimScript && pathname === "/assets/demo-shim.js") {
+            return assetResponse(
+              options.demoShimScript(),
+              "application/javascript; charset=utf-8",
+              "no-store",
+            );
+          }
+          if (pathname === "/assets/app.js") {
+            const assets = await getWebAssets();
+            return assetResponse(
+              assets.js,
+              "application/javascript; charset=utf-8",
+            );
+          }
+          if (pathname === "/assets/app.css") {
+            const assets = await getWebAssets();
+            return assetResponse(assets.css, "text/css; charset=utf-8");
+          }
         }
 
         return errorResponse(404, "Not found.");

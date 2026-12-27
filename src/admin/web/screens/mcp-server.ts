@@ -6,11 +6,16 @@ import type {
 } from "../../types.ts";
 import {
   createActionRow,
+  createAddRow,
   createInputRow,
   createRadioRow,
+  createRemovableListRow,
   createSection,
+  createSkeletonRows,
   createToggleRow,
   el,
+  firstError,
+  parseIntOrNaN,
 } from "../components.ts";
 import { formatRelativeTime } from "../state.ts";
 import { haptics } from "../tg.ts";
@@ -97,18 +102,6 @@ function createDraftFromServer(
   };
 }
 
-function firstError(
-  errors: Record<string, string>,
-  keys: readonly string[],
-): string | undefined {
-  for (const key of keys) {
-    if (errors[key]) {
-      return errors[key];
-    }
-  }
-  return undefined;
-}
-
 function validateFormDraft(draft: McpServerFormDraft): {
   timeoutMs: number | undefined;
   fieldErrors: Record<string, string>;
@@ -136,10 +129,7 @@ function validateFormDraft(draft: McpServerFormDraft): {
     }
   }
 
-  const cleanedTimeout = draft.timeoutMs.replace(/[,\s]/g, "");
-  const parsedTimeout = /^\d+$/.test(cleanedTimeout)
-    ? Number(cleanedTimeout)
-    : Number.NaN;
+  const parsedTimeout = parseIntOrNaN(draft.timeoutMs);
   if (
     !Number.isInteger(parsedTimeout) ||
     parsedTimeout < MIN_TIMEOUT_MS ||
@@ -206,16 +196,8 @@ export function renderMcpServerScreen(
   if (!isNew && !server) {
     if (!ctx.data.mcpServersLoaded && ctx.data.mcpServersLoading) {
       container.appendChild(el("div", "tg-subscreen-heading", "MCP Server"));
-      const skelRows = [0, 1, 2].map(() => {
-        const row = el("div", "tg-row");
-        const bar = el("div", "tg-skeleton-bar");
-        bar.style.width = "65%";
-        bar.style.height = "16px";
-        row.appendChild(bar);
-        return row;
-      });
       container.appendChild(
-        createSection({ header: "Connection", rows: skelRows }),
+        createSection({ header: "Connection", rows: createSkeletonRows() }),
       );
       return container;
     }
@@ -478,95 +460,65 @@ export function renderMcpServerScreen(
       if (discoveredNames.has(manualTool)) {
         continue;
       }
-      const row = el("div", "tg-row tg-list-item-row");
-      const main = el("div", "tg-row-main");
-      main.appendChild(
-        el("span", "tg-row-label tg-row-label--mono", manualTool),
+      filterRows.push(
+        createRemovableListRow(
+          manualTool,
+          () => {
+            draft.toolList = draft.toolList.filter(
+              (name) => name !== manualTool,
+            );
+            ctx.rerender();
+          },
+          { monospace: true },
+        ),
       );
-      row.appendChild(main);
-
-      const removeBtn = el(
-        "button",
-        "tg-text-btn tg-text-btn--destructive",
-        "Remove",
-      );
-      removeBtn.type = "button";
-      removeBtn.setAttribute("aria-label", `Remove ${manualTool}`);
-      removeBtn.addEventListener("click", () => {
-        haptics.impactLight();
-        draft.toolList = draft.toolList.filter((name) => name !== manualTool);
-        ctx.rerender();
-      });
-      row.appendChild(removeBtn);
-      filterRows.push(row);
     }
 
-    const addToolRow = el("div", "tg-row tg-add-row");
-    const toolInput = el(
-      "input",
-      `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-        draft.newToolError ? " tg-inline-input--error" : ""
-      }`,
+    filterRows.push(
+      createAddRow({
+        value: draft.newToolDraft,
+        placeholder: "tool_name",
+        buttonLabel: "Add",
+        ariaLabel: isAllowlist
+          ? "Add allowed tool name"
+          : "Add blocked tool name",
+        error: Boolean(draft.newToolError),
+        disabled: busy,
+        onInput: (value) => {
+          draft.newToolDraft = value;
+          if (draft.newToolError) {
+            draft.newToolError = undefined;
+          }
+        },
+        onSubmit: (value) => {
+          const trimmed = value.trim();
+          if (trimmed.length === 0) {
+            draft.newToolError = "Enter a tool name.";
+            haptics.error();
+            ctx.rerender();
+            return;
+          }
+          if (draft.toolList.includes(trimmed)) {
+            draft.newToolDraft = "";
+            draft.newToolError = undefined;
+            ctx.rerender();
+            ctx.showToast("Tool already in list");
+            return;
+          }
+          if (draft.toolList.length >= MAX_TOOL_LIST_ITEMS) {
+            draft.newToolError = `At most ${MAX_TOOL_LIST_ITEMS} tools are supported.`;
+            haptics.error();
+            ctx.rerender();
+            return;
+          }
+          draft.toolList = [...draft.toolList, trimmed];
+          draft.newToolDraft = "";
+          draft.newToolError = undefined;
+          haptics.selection();
+          ctx.rerender();
+        },
+      }).row,
     );
-    toolInput.type = "text";
-    toolInput.placeholder = "tool_name";
-    toolInput.value = draft.newToolDraft;
-    toolInput.disabled = busy;
-    toolInput.autocapitalize = "off";
-    toolInput.autocomplete = "off";
-    toolInput.spellcheck = false;
-    toolInput.setAttribute(
-      "aria-label",
-      isAllowlist ? "Add allowed tool name" : "Add blocked tool name",
-    );
-
-    const addToolBtn = el("button", "tg-primary-btn-sm", "Add");
-    addToolBtn.type = "button";
-    addToolBtn.disabled = busy;
-
-    const handleAddTool = (): void => {
-      const trimmed = toolInput.value.trim();
-      if (trimmed.length === 0) {
-        draft.newToolError = "Enter a tool name.";
-        haptics.error();
-        ctx.rerender();
-        return;
-      }
-      if (draft.toolList.includes(trimmed)) {
-        draft.newToolDraft = "";
-        draft.newToolError = undefined;
-        ctx.rerender();
-        ctx.showToast("Tool already in list");
-        return;
-      }
-      if (draft.toolList.length >= MAX_TOOL_LIST_ITEMS) {
-        draft.newToolError = `At most ${MAX_TOOL_LIST_ITEMS} tools are supported.`;
-        haptics.error();
-        ctx.rerender();
-        return;
-      }
-      draft.toolList = [...draft.toolList, trimmed];
-      draft.newToolDraft = "";
-      draft.newToolError = undefined;
-      haptics.selection();
-      ctx.rerender();
-    };
-
-    toolInput.addEventListener("input", () => {
-      draft.newToolDraft = toolInput.value;
-      if (draft.newToolError) {
-        draft.newToolError = undefined;
-      }
-    });
-    toolInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        handleAddTool();
-      }
-    });
-    addToolBtn.addEventListener("click", handleAddTool);
-    addToolRow.append(toolInput, addToolBtn);
-    filterRows.push(addToolRow);
 
     container.appendChild(
       createSection({

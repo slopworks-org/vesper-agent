@@ -1,7 +1,10 @@
-import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { RuntimeSettingsStore } from "../settings-store.ts";
-import type { AdminModelEndpointInfo, AdminModelInfo } from "../types.ts";
+import { DEMO_OPENROUTER_ENDPOINTS, DEMO_OPENROUTER_MODELS } from "../demo.ts";
+import {
+  DEFAULT_RUNTIME_SETTINGS,
+  type RuntimeSettings,
+} from "../settings-schema.ts";
+import type { AdminMcpServer, AdminModelInfo } from "../types.ts";
 import {
   cloneRuntimeSettings,
   computeSettingsDiff,
@@ -27,48 +30,61 @@ import {
   validateDraftSettings,
 } from "./state.ts";
 
+const makeDraft = (patch?: Partial<RuntimeSettings>): RuntimeSettings =>
+  Object.assign(cloneRuntimeSettings(DEFAULT_RUNTIME_SETTINGS), patch);
+
+const validate = (
+  patch?: Partial<RuntimeSettings>,
+  opts?: Parameters<typeof validateDraftSettings>[1],
+) => validateDraftSettings(makeDraft(patch), opts);
+
+const diffKeys = (patch: Partial<RuntimeSettings>) =>
+  Object.keys(computeSettingsDiff(makeDraft(), makeDraft(patch))).toSorted();
+
+const expectErrorKeys = (errors: Record<string, string>, keys: string[]) => {
+  for (const key of keys) expect(errors[key]).toBeDefined();
+};
+
+const demoModel = (id: string): AdminModelInfo =>
+  DEMO_OPENROUTER_MODELS.find((m) => m.id === id)!;
+
 const TEST_MODELS: AdminModelInfo[] = [
-  {
-    id: "deepseek/deepseek-v4.1-flash",
-    name: "DeepSeek: DeepSeek V4.1 Flash",
-    contextLength: 128_000,
-    supportsImages: false,
-  },
-  {
-    id: "anthropic/claude-sonnet-4.6",
-    name: "Anthropic: Claude Sonnet 4.6",
-    contextLength: 1_000_000,
-    supportsImages: true,
-  },
-  {
-    id: "openai/gpt-5.4-mini",
-    name: "OpenAI: GPT-5.4 Mini",
-    contextLength: 400_000,
-    supportsImages: true,
-  },
-  {
-    id: "openai/gpt-5.4",
-    name: "OpenAI: GPT-5.4",
-    contextLength: 400_000,
-    supportsImages: true,
-  },
-  {
-    id: "google/gemini-2.5-flash",
-    name: "Google: Gemini 2.5 Flash",
-    contextLength: 1_048_576,
-    supportsImages: true,
-  },
-];
+  "deepseek/deepseek-v4.1-flash",
+  "anthropic/claude-sonnet-4.6",
+  "openai/gpt-5.4-mini",
+  "openai/gpt-5.4",
+  "google/gemini-2.5-flash",
+].map(demoModel);
+
+const BASE_MCP: AdminMcpServer = {
+  id: "s1",
+  name: "GitHub",
+  url: "https://mcp.example/v1",
+  authHeaderName: null,
+  hasAuthHeader: false,
+  authHeaderMasked: null,
+  enabled: true,
+  timeoutMs: 15_000,
+  toolAccessMode: "all",
+  toolList: [],
+  discoveredTools: [],
+  activeToolCount: 0,
+  lastStatus: "ok",
+  lastError: null,
+  lastCheckedAt: 1,
+  createdAt: 1,
+  updatedAt: 1,
+};
 
 describe("formatShortModelName", () => {
   test("strips provider prefix and preserves bare model strings", () => {
-    expect(formatShortModelName("anthropic/claude-sonnet-4.6")).toBe(
-      "claude-sonnet-4.6",
-    );
-    expect(formatShortModelName("deepseek/deepseek-v4.1-flash")).toBe(
-      "deepseek-v4.1-flash",
-    );
-    expect(formatShortModelName("custom-model")).toBe("custom-model");
+    expect(
+      [
+        "anthropic/claude-sonnet-4.6",
+        "deepseek/deepseek-v4.1-flash",
+        "custom-model",
+      ].map(formatShortModelName),
+    ).toEqual(["claude-sonnet-4.6", "deepseek-v4.1-flash", "custom-model"]);
   });
 });
 
@@ -81,19 +97,15 @@ describe("filterModelSuggestions", () => {
   });
 
   test("ranks exact ID, prefix, name, slug-after-slash, and multi-token matches", () => {
-    const exactFirst = filterModelSuggestions(TEST_MODELS, "openai/gpt-5.4");
-    expect(exactFirst.map((m) => m.id)).toEqual([
-      "openai/gpt-5.4",
-      "openai/gpt-5.4-mini",
-    ]);
-
-    const slugPrefix = filterModelSuggestions(TEST_MODELS, "claude-sonnet");
-    expect(slugPrefix.map((m) => m.id)).toEqual([
-      "anthropic/claude-sonnet-4.6",
-    ]);
-
-    const multiToken = filterModelSuggestions(TEST_MODELS, "google flash");
-    expect(multiToken.map((m) => m.id)).toEqual(["google/gemini-2.5-flash"]);
+    expect(
+      filterModelSuggestions(TEST_MODELS, "openai/gpt-5.4").map((m) => m.id),
+    ).toEqual(["openai/gpt-5.4", "openai/gpt-5.4-mini"]);
+    expect(
+      filterModelSuggestions(TEST_MODELS, "claude-sonnet").map((m) => m.id),
+    ).toEqual(["anthropic/claude-sonnet-4.6"]);
+    expect(
+      filterModelSuggestions(TEST_MODELS, "google flash").map((m) => m.id),
+    ).toEqual(["google/gemini-2.5-flash"]);
   });
 
   test("respects result limit", () => {
@@ -103,76 +115,71 @@ describe("filterModelSuggestions", () => {
   });
 });
 
-function makeDraft() {
-  const db = new Database(":memory:");
-  const store = new RuntimeSettingsStore(db);
-  const settings = store.getSnapshot().settings;
-  db.close();
-  return settings;
-}
-
 describe("validateDraftSettings model catalog validation", () => {
-  test("rejects unknown model and compactionModel when validModelIds is provided", () => {
-    const validModelIds = new Set(TEST_MODELS.map((m) => m.id));
-    const draft = makeDraft();
-    draft.model = "unknown/nonexistent-model";
-    draft.compactionModel = "unknown/bad-compaction";
+  const validModelIds = new Set(TEST_MODELS.map((m) => m.id));
 
-    const errors = validateDraftSettings(draft, { validModelIds });
-    expect(errors.model).toBe("Unknown OpenRouter model ID.");
-    expect(errors.compactionModel).toBe("Unknown OpenRouter model ID.");
+  test("rejects unknown model and compactionModel when validModelIds is provided", () => {
+    expect(
+      validate(
+        {
+          model: "unknown/nonexistent-model",
+          compactionModel: "unknown/bad-compaction",
+        },
+        { validModelIds },
+      ),
+    ).toEqual({
+      model: "Unknown OpenRouter model ID.",
+      compactionModel: "Unknown OpenRouter model ID.",
+    });
   });
 
   test("accepts known models and compactionModel: null", () => {
-    const validModelIds = new Set(TEST_MODELS.map((m) => m.id));
-    const draft = makeDraft();
-    draft.model = "anthropic/claude-sonnet-4.6";
-    draft.compactionModel = null;
-
-    expect(validateDraftSettings(draft, { validModelIds })).toEqual({});
-
-    draft.compactionModel = "google/gemini-2.5-flash";
-    expect(validateDraftSettings(draft, { validModelIds })).toEqual({});
+    expect(
+      validate(
+        { model: "anthropic/claude-sonnet-4.6", compactionModel: null },
+        { validModelIds },
+      ),
+    ).toEqual({});
+    expect(
+      validate(
+        {
+          model: "anthropic/claude-sonnet-4.6",
+          compactionModel: "google/gemini-2.5-flash",
+        },
+        { validModelIds },
+      ),
+    ).toEqual({});
   });
 
   test("falls back to syntax validation when validModelIds is null or undefined", () => {
-    const draft = makeDraft();
-    draft.model = "custom/not-in-catalog";
-    draft.compactionModel = "custom/other";
-
-    expect(validateDraftSettings(draft)).toEqual({});
-    expect(validateDraftSettings(draft, { validModelIds: null })).toEqual({});
-
-    draft.model = "invalid model with spaces";
+    const patch = {
+      model: "custom/not-in-catalog",
+      compactionModel: "custom/other",
+    };
+    expect(validate(patch)).toEqual({});
+    expect(validate(patch, { validModelIds: null })).toEqual({});
     expect(
-      validateDraftSettings(draft, { validModelIds: null }).model,
+      validate({ model: "invalid model with spaces" }, { validModelIds: null })
+        .model,
     ).toBeDefined();
   });
 
   test("allows unchanged legacy saved.model and saved.compactionModel absent from catalog, while rejecting unknown edits", () => {
-    const validModelIds = new Set(TEST_MODELS.map((m) => m.id));
-    const saved = makeDraft();
-    saved.model = "legacy/delisted-model";
-    saved.compactionModel = "legacy/delisted-compaction";
-
-    const draft = {
-      ...saved,
-      allowedChatIds: [...saved.allowedChatIds],
-      allowedUserIds: [...saved.allowedUserIds],
-    };
-
-    // Unchanged delisted values should not block saving unrelated settings.
+    const saved = makeDraft({
+      model: "legacy/delisted-model",
+      compactionModel: "legacy/delisted-compaction",
+    });
+    const draft = cloneRuntimeSettings(saved);
     draft.maxContextChars = 50_000;
     expect(validateDraftSettings(draft, { validModelIds, saved })).toEqual({});
 
-    // Editing model or compactionModel to another unknown slug is rejected.
     draft.model = "unknown/edited-model";
     draft.compactionModel = "unknown/edited-compaction";
-    const errors = validateDraftSettings(draft, { validModelIds, saved });
-    expect(errors.model).toBe("Unknown OpenRouter model ID.");
-    expect(errors.compactionModel).toBe("Unknown OpenRouter model ID.");
+    expect(validateDraftSettings(draft, { validModelIds, saved })).toEqual({
+      model: "Unknown OpenRouter model ID.",
+      compactionModel: "Unknown OpenRouter model ID.",
+    });
 
-    // Enabling compactionModel from saved null to an unknown slug is rejected.
     saved.compactionModel = null;
     expect(
       validateDraftSettings(draft, { validModelIds, saved }).compactionModel,
@@ -181,58 +188,37 @@ describe("validateDraftSettings model catalog validation", () => {
 });
 
 describe("provider formatting, filtering, and validation helpers", () => {
-  const endpoints: AdminModelEndpointInfo[] = [
-    {
-      tag: "modelrun/fp8",
-      providerName: "ModelRun",
-      quantization: "fp8",
-      serviceTier: null,
-      contextLength: 1_048_576,
-      promptPricePerMillion: 0.14,
-      completionPricePerMillion: 0.42,
-      latencyMsP50: 450,
-      throughputTpsP50: 148,
-      uptimePercent: 100,
-      status: 0,
-    },
-    {
-      tag: "particle-ai",
-      providerName: "Particle AI",
-      quantization: null,
-      serviceTier: null,
-      contextLength: 1_048_576,
-      promptPricePerMillion: 0.15,
-      completionPricePerMillion: 0.45,
-      latencyMsP50: 4_000,
-      throughputTpsP50: 44,
-      uptimePercent: 98.2,
-      status: 0,
-    },
+  const dsEndpoints =
+    DEMO_OPENROUTER_ENDPOINTS["deepseek/deepseek-v4.1-flash"]!;
+  const endpoints = [
+    dsEndpoints[0]!,
+    { ...dsEndpoints[4]!, quantization: null },
   ];
 
   test("formats latencies, prices, endpoint metrics, and provider summaries", () => {
-    expect(formatLatencyMs(450)).toBe("0.45s");
-    expect(formatLatencyMs(740)).toBe("0.74s");
-    expect(formatLatencyMs(1_500)).toBe("1.5s");
-    expect(formatLatencyMs(4_000)).toBe("4s");
-    expect(formatLatencyMs(12_300)).toBe("12s");
-
-    expect(formatPricePerMillion(0)).toBe("$0");
-    expect(formatPricePerMillion(0.025)).toBe("$0.025");
-    expect(formatPricePerMillion(0.14)).toBe("$0.14");
-    expect(formatPricePerMillion(15)).toBe("$15");
-
-    expect(formatUptimePercent(99.95)).toBe("100%");
-    expect(formatUptimePercent(99.94)).toBe("99.9%");
-    expect(formatUptimePercent(0)).toBe("0%");
-    expect(formatProviderSummaryValue(null, endpoints)).toBe("Auto");
-    expect(formatProviderSummaryValue("modelrun/fp8", endpoints)).toBe(
-      "ModelRun",
-    );
-    expect(formatProviderSummaryValue("modelrun", endpoints)).toBe("ModelRun");
-    expect(formatProviderSummaryValue("custom/tag", endpoints)).toBe(
-      "custom/tag",
-    );
+    expect([450, 740, 1_500, 4_000, 12_300].map(formatLatencyMs)).toEqual([
+      "0.45s",
+      "0.74s",
+      "1.5s",
+      "4s",
+      "12s",
+    ]);
+    expect([0, 0.025, 0.14, 15].map(formatPricePerMillion)).toEqual([
+      "$0",
+      "$0.025",
+      "$0.14",
+      "$15",
+    ]);
+    expect([99.95, 99.94, 0].map(formatUptimePercent)).toEqual([
+      "100%",
+      "99.9%",
+      "0%",
+    ]);
+    expect(
+      [null, "modelrun/fp8", "modelrun", "custom/tag"].map((v) =>
+        formatProviderSummaryValue(v, endpoints),
+      ),
+    ).toEqual(["Auto", "ModelRun", "ModelRun", "custom/tag"]);
   });
 
   test("compares raw metrics in the correct direction and skips ties and missing values", () => {
@@ -245,27 +231,23 @@ describe("provider formatting, filtering, and validation helpers", () => {
       completionPricePerMillion: null,
       uptimePercent: 99,
     };
-    expect(getEndpointMetrics(a, b).map((metric) => metric.winner)).toEqual([
+    expect(getEndpointMetrics(a, b).map((m) => m.winner)).toEqual([
       "right",
       "left",
       "right",
       null,
       "left",
     ]);
-    expect(getEndpointMetrics(b, a).map((metric) => metric.winner)).toEqual([
+    expect(getEndpointMetrics(b, a).map((m) => m.winner)).toEqual([
       "left",
       "right",
       "left",
       null,
       "right",
     ]);
+    expect(getEndpointMetrics(a, a).every((m) => m.winner === null)).toBe(true);
     expect(
-      getEndpointMetrics(a, a).every((metric) => metric.winner === null),
-    ).toBe(true);
-    expect(
-      getEndpointMetrics(a).every(
-        (metric) => metric.right === null && metric.winner === null,
-      ),
+      getEndpointMetrics(a).every((m) => m.right === null && m.winner === null),
     ).toBe(true);
   });
 
@@ -280,167 +262,139 @@ describe("provider formatting, filtering, and validation helpers", () => {
   });
 
   test("validates modelProvider and compactionProvider syntax in draft settings", () => {
-    const draft = makeDraft();
-    draft.modelProvider = "modelrun/fp8";
-    draft.compactionProvider = "google-ai-studio";
-    expect(validateDraftSettings(draft)).toEqual({});
-
-    draft.modelProvider = "bad provider";
-    draft.compactionProvider = "also bad";
-    const errors = validateDraftSettings(draft);
-    expect(errors.modelProvider).toBeDefined();
-    expect(errors.compactionProvider).toBeDefined();
+    expect(
+      validate({
+        modelProvider: "modelrun/fp8",
+        compactionProvider: "google-ai-studio",
+      }),
+    ).toEqual({});
+    expectErrorKeys(
+      validate({
+        modelProvider: "bad provider",
+        compactionProvider: "also bad",
+      }),
+      ["modelProvider", "compactionProvider"],
+    );
   });
 
   test("formats, diffs, and validates reasoning effort and service tier settings", () => {
-    expect(formatReasoningEffortLabel(null)).toBe("Default");
-    expect(formatReasoningEffortLabel("none")).toBe("Off");
-    expect(formatReasoningEffortLabel("minimal")).toBe("Minimal");
-    expect(formatReasoningEffortLabel("low")).toBe("Low");
-    expect(formatReasoningEffortLabel("medium")).toBe("Medium");
-    expect(formatReasoningEffortLabel("high")).toBe("High");
-    expect(formatReasoningEffortLabel("xhigh")).toBe("XHigh");
-    expect(formatReasoningEffortLabel("max")).toBe("Max");
+    expect(
+      (
+        [
+          null,
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+        ] as const
+      ).map(formatReasoningEffortLabel),
+    ).toEqual([
+      "Default",
+      "Off",
+      "Minimal",
+      "Low",
+      "Medium",
+      "High",
+      "XHigh",
+      "Max",
+    ]);
+    expect(
+      (["auto", "default", "flex", "priority", "ultrafast"] as const).map(
+        formatServiceTierLabel,
+      ),
+    ).toEqual(["Auto", "Standard", "Flex", "Priority", "Ultrafast"]);
 
-    expect(formatServiceTierLabel("auto")).toBe("Auto");
-    expect(formatServiceTierLabel("default")).toBe("Standard");
-    expect(formatServiceTierLabel("flex")).toBe("Flex");
-    expect(formatServiceTierLabel("priority")).toBe("Priority");
-    expect(formatServiceTierLabel("ultrafast")).toBe("Ultrafast");
+    const patch = {
+      modelReasoningEffort: "high" as const,
+      modelServiceTier: "priority" as const,
+      compactionReasoningEffort: "low" as const,
+      compactionServiceTier: "flex" as const,
+    };
+    expect(computeSettingsDiff(makeDraft(), makeDraft(patch))).toEqual(patch);
+    expect(validate(patch)).toEqual({});
 
-    const saved = makeDraft();
-    const draft = makeDraft();
-    draft.modelReasoningEffort = "high";
-    draft.modelServiceTier = "priority";
-    draft.compactionReasoningEffort = "low";
-    draft.compactionServiceTier = "flex";
-
-    expect(computeSettingsDiff(saved, draft)).toEqual({
-      modelReasoningEffort: "high",
-      modelServiceTier: "priority",
-      compactionReasoningEffort: "low",
-      compactionServiceTier: "flex",
+    const bad = makeDraft();
+    Object.assign(bad, {
+      modelReasoningEffort: "invalid",
+      modelServiceTier: "fast",
+      compactionReasoningEffort: "extreme",
+      compactionServiceTier: "vip",
     });
-    expect(validateDraftSettings(draft)).toEqual({});
-
-    (draft as unknown as Record<string, unknown>).modelReasoningEffort =
-      "invalid";
-    (draft as unknown as Record<string, unknown>).modelServiceTier = "fast";
-    (draft as unknown as Record<string, unknown>).compactionReasoningEffort =
-      "extreme";
-    (draft as unknown as Record<string, unknown>).compactionServiceTier = "vip";
-    const errors = validateDraftSettings(draft);
-    expect(errors.modelReasoningEffort).toBeDefined();
-    expect(errors.modelServiceTier).toBeDefined();
-    expect(errors.compactionReasoningEffort).toBeDefined();
-    expect(errors.compactionServiceTier).toBeDefined();
+    expectErrorKeys(validateDraftSettings(bad), Object.keys(patch));
   });
 
   test("resolves per-model reasoning and service tier capabilities accurately", () => {
-    const restrictedModel: AdminModelInfo = {
-      id: "deepseek/deepseek-v4.1-flash",
-      name: "DeepSeek V4.1 Flash",
-      contextLength: 128_000,
-      supportsImages: false,
-      reasoning: {
-        mandatory: false,
-        defaultEnabled: true,
-        defaultEffort: "high",
-        supportedEfforts: ["none", "low", "high", "max"],
-      },
-    };
-    const restrictedCaps = resolveModelReasoningCapabilities(restrictedModel);
-    expect(restrictedCaps).toEqual({
+    const restricted = demoModel("deepseek/deepseek-v4.1-flash");
+    expect(resolveModelReasoningCapabilities(restricted)).toEqual({
       supported: true,
       mandatory: false,
       defaultLabel: "Default (High)",
       allowedEfforts: ["none", "low", "high", "max"],
     });
-    expect(isReasoningEffortCompatible(restrictedModel, null)).toBe(true);
-    expect(isReasoningEffortCompatible(restrictedModel, "high")).toBe(true);
-    expect(isReasoningEffortCompatible(restrictedModel, "medium")).toBe(false);
-
-    const mandatoryModel: AdminModelInfo = {
-      id: "deepseek/deepseek-r1",
-      name: "DeepSeek R1",
-      contextLength: 163_840,
-      supportsImages: false,
-      reasoning: {
-        mandatory: true,
-        defaultEnabled: true,
-        defaultEffort: "high",
-        supportedEfforts: ["low", "high"],
-      },
-    };
-    const mandatoryCaps = resolveModelReasoningCapabilities(mandatoryModel);
-    expect(mandatoryCaps.mandatory).toBe(true);
-    expect(mandatoryCaps.allowedEfforts).toEqual(["low", "high"]);
-    expect(isReasoningEffortCompatible(mandatoryModel, "none")).toBe(false);
-
-    const defaultOffModel: AdminModelInfo = {
-      id: "openai/gpt-5.4",
-      name: "GPT-5.4",
-      contextLength: 400_000,
-      supportsImages: true,
-      reasoning: {
-        mandatory: false,
-        defaultEnabled: false,
-        defaultEffort: "medium",
-        supportedEfforts: ["none", "low", "medium", "high", "xhigh"],
-      },
-    };
     expect(
-      resolveModelReasoningCapabilities(defaultOffModel).defaultLabel,
+      ([null, "high", "medium"] as const).map((e) =>
+        isReasoningEffortCompatible(restricted, e),
+      ),
+    ).toEqual([true, true, false]);
+
+    const mandatory = demoModel("deepseek/deepseek-r1");
+    expect(resolveModelReasoningCapabilities(mandatory)).toMatchObject({
+      mandatory: true,
+      allowedEfforts: ["low", "high", "max"],
+    });
+    expect(isReasoningEffortCompatible(mandatory, "none")).toBe(false);
+
+    expect(
+      resolveModelReasoningCapabilities(demoModel("openai/gpt-5.4"))
+        .defaultLabel,
     ).toBe("Default (Off)");
 
-    const nonReasoningModel: AdminModelInfo = {
-      id: "meta-llama/llama-3.3-70b-instruct",
-      name: "Llama 3.3 70B",
-      contextLength: 131_072,
-      supportsImages: false,
-      reasoning: null,
-    };
-    expect(resolveModelReasoningCapabilities(nonReasoningModel)).toEqual({
+    const nonReasoning = demoModel("meta-llama/llama-4-maverick");
+    expect(resolveModelReasoningCapabilities(nonReasoning)).toEqual({
       supported: false,
       mandatory: false,
       defaultLabel: "Default",
       allowedEfforts: [],
     });
-    expect(isReasoningEffortCompatible(nonReasoningModel, "low")).toBe(false);
-    expect(isReasoningEffortCompatible(nonReasoningModel, null)).toBe(true);
+    expect([
+      isReasoningEffortCompatible(nonReasoning, "low"),
+      isReasoningEffortCompatible(nonReasoning, null),
+    ]).toEqual([false, true]);
 
-    // Service tier capabilities from endpoint catalog
-    const standardOnlyEntry = {
+    const standardOnly = {
       status: "ready" as const,
       cachedAt: 1,
       endpoints: [endpoints[0]!],
     };
-    expect(resolveModelServiceTierCapabilities(standardOnlyEntry)).toEqual({
+    expect(resolveModelServiceTierCapabilities(standardOnly)).toEqual({
       known: true,
       hasSpecialTiers: false,
       allowedTiers: ["auto"],
     });
-    expect(isServiceTierCompatible(standardOnlyEntry, "auto")).toBe(true);
-    expect(isServiceTierCompatible(standardOnlyEntry, "default")).toBe(true);
-    expect(isServiceTierCompatible(standardOnlyEntry, "priority")).toBe(false);
+    expect(
+      (["auto", "default", "priority"] as const).map((t) =>
+        isServiceTierCompatible(standardOnly, t),
+      ),
+    ).toEqual([true, true, false]);
 
     const priorityEntry = {
       status: "ready" as const,
       cachedAt: 1,
-      endpoints: [
-        endpoints[0]!,
-        { ...endpoints[1]!, tag: "parasail/fast", serviceTier: "priority" },
-      ],
+      endpoints: [dsEndpoints[0]!, dsEndpoints[1]!],
     };
     expect(resolveModelServiceTierCapabilities(priorityEntry)).toEqual({
       known: true,
       hasSpecialTiers: true,
       allowedTiers: ["auto", "default", "priority"],
     });
-    expect(isServiceTierCompatible(priorityEntry, "priority")).toBe(true);
-    expect(isServiceTierCompatible(priorityEntry, "ultrafast")).toBe(false);
+    expect([
+      isServiceTierCompatible(priorityEntry, "priority"),
+      isServiceTierCompatible(priorityEntry, "ultrafast"),
+    ]).toEqual([true, false]);
 
-    // Unknown/loading endpoints fall back to all tiers
     expect(
       resolveModelServiceTierCapabilities({
         status: "loading",
@@ -453,106 +407,77 @@ describe("provider formatting, filtering, and validation helpers", () => {
 
 describe("karma settings validation and diff", () => {
   test("tracks all 14 karma settings in computeSettingsDiff", () => {
-    const saved = makeDraft();
-    const draft = makeDraft();
-    draft.karmaEnabled = false;
-    draft.karmaModel = "openai/gpt-decision";
-    draft.karmaWarningThreshold = 40;
-    draft.karmaCooldownThreshold = 20;
-    draft.karmaCooldownMinutes = 30;
-    draft.karmaRecoveryPerDay = 5;
-    draft.karmaRecoveryPauseHours = 12;
-    draft.karmaPenaltyMild = 12;
-    draft.karmaPenaltyModerate = 22;
-    draft.karmaPenaltySevere = 45;
-    draft.karmaFirstBlockDays = 14;
-    draft.karmaSecondBlockDays = 60;
-    draft.karmaProbationScore = 50;
-    draft.karmaConfidenceThreshold = 85;
-
-    const diff = computeSettingsDiff(saved, draft);
-    expect(Object.keys(diff).toSorted()).toEqual([
-      "karmaConfidenceThreshold",
-      "karmaCooldownMinutes",
-      "karmaCooldownThreshold",
-      "karmaEnabled",
-      "karmaFirstBlockDays",
-      "karmaModel",
-      "karmaPenaltyMild",
-      "karmaPenaltyModerate",
-      "karmaPenaltySevere",
-      "karmaProbationScore",
-      "karmaRecoveryPauseHours",
-      "karmaRecoveryPerDay",
-      "karmaSecondBlockDays",
-      "karmaWarningThreshold",
-    ]);
+    const patch: Partial<RuntimeSettings> = {
+      karmaEnabled: false,
+      karmaModel: "openai/gpt-decision",
+      karmaWarningThreshold: 40,
+      karmaCooldownThreshold: 20,
+      karmaCooldownMinutes: 30,
+      karmaRecoveryPerDay: 5,
+      karmaRecoveryPauseHours: 12,
+      karmaPenaltyMild: 12,
+      karmaPenaltyModerate: 22,
+      karmaPenaltySevere: 45,
+      karmaFirstBlockDays: 14,
+      karmaSecondBlockDays: 60,
+      karmaProbationScore: 50,
+      karmaConfidenceThreshold: 85,
+    };
+    expect(diffKeys(patch)).toEqual(Object.keys(patch).toSorted());
   });
 
   test("validates karma integer bounds, decision model catalog, and cross-field rules", () => {
     const validDecisionModelIds = new Set(["google/gemini-decision-2"]);
     const saved = makeDraft();
-    const draft = makeDraft();
+    expect(validate({}, { validDecisionModelIds, saved })).toEqual({});
+
+    expectErrorKeys(
+      validate(
+        {
+          karmaConfidenceThreshold: 49,
+          karmaWarningThreshold: 9,
+          karmaRecoveryPerDay: 51,
+        },
+        { validDecisionModelIds, saved },
+      ),
+      [
+        "karmaConfidenceThreshold",
+        "karmaWarningThreshold",
+        "karmaRecoveryPerDay",
+      ],
+    );
+
     expect(
-      validateDraftSettings(draft, { validDecisionModelIds, saved }),
-    ).toEqual({});
+      validate(
+        { karmaModel: "unknown/decision-model" },
+        { validDecisionModelIds, saved },
+      ).karmaModel,
+    ).toBe("Unknown OpenRouter model ID.");
 
-    // Out-of-range integer values
-    draft.karmaConfidenceThreshold = 49;
-    draft.karmaWarningThreshold = 9;
-    draft.karmaRecoveryPerDay = 51;
-    let errors = validateDraftSettings(draft, { validDecisionModelIds, saved });
-    expect(errors.karmaConfidenceThreshold).toBeDefined();
-    expect(errors.karmaWarningThreshold).toBeDefined();
-    expect(errors.karmaRecoveryPerDay).toBeDefined();
-
-    // Unknown decision model when edited
-    const modelDraft = makeDraft();
-    modelDraft.karmaModel = "unknown/decision-model";
-    errors = validateDraftSettings(modelDraft, {
-      validDecisionModelIds,
-      saved,
-    });
-    expect(errors.karmaModel).toBe("Unknown OpenRouter model ID.");
-
-    // Unchanged legacy decision model is preserved
-    const legacySaved = makeDraft();
-    legacySaved.karmaModel = "legacy/decision-model";
-    const legacyDraft = makeDraft();
-    legacyDraft.karmaModel = "legacy/decision-model";
+    const legacy = makeDraft({ karmaModel: "legacy/decision-model" });
     expect(
-      validateDraftSettings(legacyDraft, {
+      validateDraftSettings(cloneRuntimeSettings(legacy), {
         validDecisionModelIds,
-        saved: legacySaved,
+        saved: legacy,
       }),
     ).toEqual({});
 
-    // Cross-field checks
-    const cross1 = makeDraft();
-    cross1.karmaWarningThreshold = 30;
-    cross1.karmaCooldownThreshold = 30;
-    expect(validateDraftSettings(cross1).karmaCooldownThreshold).toBe(
-      "Cooldown threshold must be lower than warning threshold.",
-    );
-
-    const cross2 = makeDraft();
-    cross2.karmaPenaltyMild = 20;
-    cross2.karmaPenaltyModerate = 15;
-    expect(validateDraftSettings(cross2).karmaPenaltyModerate).toBe(
-      "Moderate penalty must be greater than or equal to mild penalty.",
-    );
-
-    const cross3 = makeDraft();
-    cross3.karmaPenaltyModerate = 30;
-    cross3.karmaPenaltySevere = 25;
-    expect(validateDraftSettings(cross3).karmaPenaltySevere).toBe(
-      "Severe penalty must be greater than or equal to moderate penalty.",
-    );
-
-    const cross4 = makeDraft();
-    cross4.karmaFirstBlockDays = 14;
-    cross4.karmaSecondBlockDays = 7;
-    expect(validateDraftSettings(cross4).karmaSecondBlockDays).toBe(
+    expect(
+      validate({ karmaWarningThreshold: 30, karmaCooldownThreshold: 30 })
+        .karmaCooldownThreshold,
+    ).toBe("Cooldown threshold must be lower than warning threshold.");
+    expect(
+      validate({ karmaPenaltyMild: 20, karmaPenaltyModerate: 15 })
+        .karmaPenaltyModerate,
+    ).toBe("Moderate penalty must be greater than or equal to mild penalty.");
+    expect(
+      validate({ karmaPenaltyModerate: 30, karmaPenaltySevere: 25 })
+        .karmaPenaltySevere,
+    ).toBe("Severe penalty must be greater than or equal to moderate penalty.");
+    expect(
+      validate({ karmaFirstBlockDays: 14, karmaSecondBlockDays: 7 })
+        .karmaSecondBlockDays,
+    ).toBe(
       "Second block duration must be greater than or equal to first block duration.",
     );
   });
@@ -561,43 +486,37 @@ describe("karma settings validation and diff", () => {
 describe("voice settings diff and validation", () => {
   test("tracks voice settings in computeSettingsDiff and validates bounds and model catalog", () => {
     const saved = makeDraft();
-    const draft = makeDraft();
-    draft.audioEnabled = false;
-    draft.transcriptionModel = "openai/gpt-4o-mini-transcribe";
-    draft.passiveAudioLookbackCount = 0;
-
-    expect(computeSettingsDiff(saved, draft)).toEqual({
+    const patch = {
       audioEnabled: false,
       transcriptionModel: "openai/gpt-4o-mini-transcribe",
       passiveAudioLookbackCount: 0,
-    });
+    };
+    expect(computeSettingsDiff(saved, makeDraft(patch))).toEqual(patch);
 
     const validTranscriptionModelIds = new Set([
       "google/gemini-3.1-flash-lite",
       "openai/gpt-4o-mini-transcribe",
     ]);
+    expect(validate(patch, { validTranscriptionModelIds, saved })).toEqual({});
     expect(
-      validateDraftSettings(draft, { validTranscriptionModelIds, saved }),
-    ).toEqual({});
-
-    draft.passiveAudioLookbackCount = 6;
-    draft.transcriptionModel = "unknown/voice-model";
-    const errors = validateDraftSettings(draft, {
-      validTranscriptionModelIds,
-      saved,
+      validate(
+        {
+          ...patch,
+          passiveAudioLookbackCount: 6,
+          transcriptionModel: "unknown/voice-model",
+        },
+        { validTranscriptionModelIds, saved },
+      ),
+    ).toEqual({
+      passiveAudioLookbackCount: "Must be between 0 and 5.",
+      transcriptionModel: "Unknown OpenRouter model ID.",
     });
-    expect(errors.passiveAudioLookbackCount).toBe("Must be between 0 and 5.");
-    expect(errors.transcriptionModel).toBe("Unknown OpenRouter model ID.");
 
-    // Unchanged legacy transcription model is preserved
-    const legacySaved = makeDraft();
-    legacySaved.transcriptionModel = "legacy/custom-stt";
-    const legacyDraft = makeDraft();
-    legacyDraft.transcriptionModel = "legacy/custom-stt";
+    const legacy = makeDraft({ transcriptionModel: "legacy/custom-stt" });
     expect(
-      validateDraftSettings(legacyDraft, {
+      validateDraftSettings(cloneRuntimeSettings(legacy), {
         validTranscriptionModelIds,
-        saved: legacySaved,
+        saved: legacy,
       }),
     ).toEqual({});
   });
@@ -611,7 +530,6 @@ describe("voice settings diff and validation", () => {
         transcriptionModelsStatus: "loading",
       }),
     ).toBeNull();
-
     expect(
       getValidTranscriptionModelIds({
         modelCatalog: [],
@@ -635,8 +553,10 @@ describe("voice settings diff and validation", () => {
       ],
       transcriptionModelsStatus: "ready",
     });
-    expect(valid?.has("deepseek/deepseek-v4.1-flash")).toBe(true);
-    expect(valid?.has("openai/gpt-4o-mini-transcribe")).toBe(true);
+    expect([
+      valid?.has("deepseek/deepseek-v4.1-flash"),
+      valid?.has("openai/gpt-4o-mini-transcribe"),
+    ]).toEqual([true, true]);
   });
 });
 
@@ -651,118 +571,88 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
       saved.toolUrlFetchBlockedDomains,
     );
 
-    draft.toolsEnabled = false;
-    draft.toolsMaxSteps = 8;
-    draft.toolsTimeoutMs = 20_000;
-    draft.toolsMaxOutputChars = 16_000;
-    draft.toolWebSearchEnabled = false;
-    draft.toolWebSearchMaxResults = 7;
-    draft.toolUrlFetchEnabled = false;
-    draft.toolUrlFetchAllowedDomains = ["docs.github.com"];
-    draft.toolUrlFetchBlockedDomains = ["evil.example"];
-    draft.toolRemindersEnabled = false;
-    draft.toolRemindersMaxPerChat = 25;
-
-    const diff = computeSettingsDiff(saved, draft);
-    expect(Object.keys(diff).toSorted()).toEqual([
-      "toolRemindersEnabled",
-      "toolRemindersMaxPerChat",
-      "toolUrlFetchAllowedDomains",
-      "toolUrlFetchBlockedDomains",
-      "toolUrlFetchEnabled",
-      "toolWebSearchEnabled",
-      "toolWebSearchMaxResults",
-      "toolsEnabled",
-      "toolsMaxOutputChars",
-      "toolsMaxSteps",
-      "toolsTimeoutMs",
-    ]);
+    const patch: Partial<RuntimeSettings> = {
+      toolsEnabled: false,
+      toolsMaxSteps: 8,
+      toolsTimeoutMs: 20_000,
+      toolsMaxOutputChars: 16_000,
+      toolWebSearchEnabled: false,
+      toolWebSearchMaxResults: 7,
+      toolUrlFetchEnabled: false,
+      toolUrlFetchAllowedDomains: ["docs.github.com"],
+      toolUrlFetchBlockedDomains: ["evil.example"],
+      toolRemindersEnabled: false,
+      toolRemindersMaxPerChat: 25,
+    };
+    expect(diffKeys(patch)).toEqual(Object.keys(patch).toSorted());
   });
 
   test("validates tool limits and domain hostnames", () => {
-    expect(isValidDomainHostname("example.com")).toBe(true);
-    expect(isValidDomainHostname("sub.docs.example.co.uk")).toBe(true);
-    expect(isValidDomainHostname("localhost")).toBe(false);
-    expect(isValidDomainHostname("https://example.com")).toBe(false);
-    expect(isValidDomainHostname("127.0.0.1")).toBe(false);
-    expect(isValidDomainHostname("-bad.example.com")).toBe(false);
+    expect(
+      [
+        "example.com",
+        "sub.docs.example.co.uk",
+        "localhost",
+        "https://example.com",
+        "127.0.0.1",
+        "-bad.example.com",
+      ].map(isValidDomainHostname),
+    ).toEqual([true, true, false, false, false, false]);
 
-    const draft = makeDraft();
-    draft.toolsMaxSteps = 0;
-    draft.toolsTimeoutMs = 1_000;
-    draft.toolsMaxOutputChars = 500;
-    draft.toolWebSearchMaxResults = 11;
-    draft.toolRemindersMaxPerChat = 101;
-    draft.toolUrlFetchAllowedDomains = ["https://bad.com"];
-    draft.toolUrlFetchBlockedDomains = ["localhost"];
-
-    const errors = validateDraftSettings(draft);
-    expect(errors.toolsMaxSteps).toBeDefined();
-    expect(errors.toolsTimeoutMs).toBeDefined();
-    expect(errors.toolsMaxOutputChars).toBeDefined();
-    expect(errors.toolWebSearchMaxResults).toBeDefined();
-    expect(errors.toolRemindersMaxPerChat).toBeDefined();
-    expect(errors.toolUrlFetchAllowedDomains).toBeDefined();
-    expect(errors.toolUrlFetchBlockedDomains).toBeDefined();
+    expectErrorKeys(
+      validate({
+        toolsMaxSteps: 0,
+        toolsTimeoutMs: 1_000,
+        toolsMaxOutputChars: 500,
+        toolWebSearchMaxResults: 11,
+        toolRemindersMaxPerChat: 101,
+        toolUrlFetchAllowedDomains: ["https://bad.com"],
+        toolUrlFetchBlockedDomains: ["localhost"],
+      }),
+      [
+        "toolsMaxSteps",
+        "toolsTimeoutMs",
+        "toolsMaxOutputChars",
+        "toolWebSearchMaxResults",
+        "toolRemindersMaxPerChat",
+        "toolUrlFetchAllowedDomains",
+        "toolUrlFetchBlockedDomains",
+      ],
+    );
   });
 
   test("computes live toolsSummary and formats future reminder times", () => {
-    const draft = makeDraft();
-    draft.toolRemindersEnabled = false;
-    const summary = computeToolsSummary(
-      draft,
-      {
-        enabled: true,
-        activeBuiltinCount: 3,
-        mcpServerCount: 0,
-        activeMcpServerCount: 0,
-        activeMcpToolCount: 0,
-        mcpErrorCount: 0,
-        pendingReminderCount: 0,
-      },
-      [
+    expect(
+      computeToolsSummary(
+        makeDraft({ toolRemindersEnabled: false }),
         {
-          id: "s1",
-          name: "GitHub",
-          url: "https://mcp.example/v1",
-          authHeaderName: null,
-          hasAuthHeader: false,
-          authHeaderMasked: null,
           enabled: true,
-          timeoutMs: 15_000,
-          toolAccessMode: "all",
-          toolList: [],
-          discoveredTools: [{ name: "search" }],
-          activeToolCount: 1,
-          lastStatus: "ok",
-          lastError: null,
-          lastCheckedAt: 1,
-          createdAt: 1,
-          updatedAt: 1,
+          activeBuiltinCount: 3,
+          mcpServerCount: 0,
+          activeMcpServerCount: 0,
+          activeMcpToolCount: 0,
+          mcpErrorCount: 0,
+          pendingReminderCount: 0,
         },
-        {
-          id: "s2",
-          name: "PausedBroken",
-          url: "https://mcp.example/v2",
-          authHeaderName: null,
-          hasAuthHeader: false,
-          authHeaderMasked: null,
-          enabled: false,
-          timeoutMs: 15_000,
-          toolAccessMode: "all",
-          toolList: [],
-          discoveredTools: [],
-          activeToolCount: 0,
-          lastStatus: "error",
-          lastError: "Timeout",
-          lastCheckedAt: 1,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ],
-      null,
-    );
-    expect(summary).toEqual({
+        [
+          {
+            ...BASE_MCP,
+            discoveredTools: [{ name: "search" }],
+            activeToolCount: 1,
+          },
+          {
+            ...BASE_MCP,
+            id: "s2",
+            name: "PausedBroken",
+            url: "https://mcp.example/v2",
+            enabled: false,
+            lastStatus: "error",
+            lastError: "Timeout",
+          },
+        ],
+        null,
+      ),
+    ).toEqual({
       enabled: true,
       activeBuiltinCount: 2,
       mcpServerCount: 2,
@@ -773,58 +663,43 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
     });
 
     const now = 1_750_000_000_000;
-    expect(formatRelativeFutureTime(now - 5_000, now)).toBe("Due now");
-    expect(formatRelativeFutureTime(now + 30_000, now)).toBe("In <1m");
-    expect(formatRelativeFutureTime(now + 15 * 60_000, now)).toBe("In 15m");
-    expect(formatRelativeFutureTime(now + 3 * 3_600_000, now)).toBe("In 3h");
-    expect(formatRelativeFutureTime(now + 26 * 3_600_000, now)).toBe(
-      "Tomorrow",
-    );
+    expect(
+      [-5_000, 30_000, 15 * 60_000, 3 * 3_600_000, 26 * 3_600_000].map((d) =>
+        formatRelativeFutureTime(now + d, now),
+      ),
+    ).toEqual(["Due now", "In <1m", "In 15m", "In 3h", "Tomorrow"]);
   });
 
   test("diffs and validates proactive mode settings and default proactive summary", () => {
-    const saved = makeDraft();
-    const draft = cloneRuntimeSettings(saved);
-    draft.proactiveMode = "shadow";
-    draft.proactiveReactEnabled = false;
-    draft.proactiveReactThreshold = 55;
-    draft.proactiveWorldEnabled = false;
-    draft.proactiveWorldThreshold = 60;
-    draft.proactiveMemoryEnabled = false;
-    draft.proactiveMemoryThreshold = 45;
-    draft.proactiveSocialEnabled = false;
-    draft.proactiveSocialThreshold = 50;
-    draft.proactiveLogSilent = true;
+    const patch: Partial<RuntimeSettings> = {
+      proactiveMode: "shadow",
+      proactiveReactEnabled: false,
+      proactiveReactThreshold: 55,
+      proactiveWorldEnabled: false,
+      proactiveWorldThreshold: 60,
+      proactiveMemoryEnabled: false,
+      proactiveMemoryThreshold: 45,
+      proactiveSocialEnabled: false,
+      proactiveSocialThreshold: 50,
+      proactiveLogSilent: true,
+    };
+    expect(diffKeys(patch)).toEqual(Object.keys(patch).toSorted());
+    expect(validate(patch)).toEqual({});
 
-    const diff = computeSettingsDiff(saved, draft);
-    expect(Object.keys(diff).toSorted()).toEqual([
-      "proactiveLogSilent",
-      "proactiveMemoryEnabled",
-      "proactiveMemoryThreshold",
-      "proactiveMode",
-      "proactiveReactEnabled",
-      "proactiveReactThreshold",
-      "proactiveSocialEnabled",
-      "proactiveSocialThreshold",
-      "proactiveWorldEnabled",
-      "proactiveWorldThreshold",
-    ]);
-    expect(validateDraftSettings(draft)).toEqual({});
-
-    // Out-of-range thresholds and invalid mode
-    const invalid = makeDraft();
+    const invalid = makeDraft({
+      proactiveReactThreshold: 4,
+      proactiveWorldThreshold: 100,
+      proactiveMemoryThreshold: 40.5,
+      proactiveSocialThreshold: Number.NaN,
+    });
     (invalid as unknown as Record<string, unknown>).proactiveMode = "live";
-    invalid.proactiveReactThreshold = 4;
-    invalid.proactiveWorldThreshold = 100;
-    invalid.proactiveMemoryThreshold = 40.5;
-    invalid.proactiveSocialThreshold = Number.NaN;
-
-    const errors = validateDraftSettings(invalid);
-    expect(errors.proactiveMode).toBeDefined();
-    expect(errors.proactiveReactThreshold).toBeDefined();
-    expect(errors.proactiveWorldThreshold).toBeDefined();
-    expect(errors.proactiveMemoryThreshold).toBeDefined();
-    expect(errors.proactiveSocialThreshold).toBeDefined();
+    expectErrorKeys(validateDraftSettings(invalid), [
+      "proactiveMode",
+      "proactiveReactThreshold",
+      "proactiveWorldThreshold",
+      "proactiveMemoryThreshold",
+      "proactiveSocialThreshold",
+    ]);
 
     expect(createDefaultProactiveSummary()).toEqual({
       configured: false,
@@ -832,12 +707,7 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
       triggeredCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
-      byAction: {
-        react: 0,
-        reply_world: 0,
-        reply_memory: 0,
-        reply_social: 0,
-      },
+      byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },
     });
   });
 });

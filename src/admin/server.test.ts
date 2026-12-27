@@ -23,6 +23,7 @@ import type {
   AdminClearProactiveTriggersResponse,
   AdminClearThreadResponse,
   AdminCompactThreadResponse,
+  AdminErrorResponse,
   AdminKarmaListResponse,
   AdminKarmaUserDetailResponse,
   AdminMcpServerResponse,
@@ -134,12 +135,14 @@ const DEFAULT_TEST_DECISION_MODELS: AdminModelInfo[] = [
 let activeServer: AdminServerHandle | undefined;
 let activeStore: ChatThreadStore | undefined;
 
-afterEach(async () => {
+async function stopActive(): Promise<void> {
   await activeServer?.stop();
   activeServer = undefined;
   activeStore?.close();
   activeStore = undefined;
-});
+}
+
+afterEach(stopActive);
 
 async function startTestAdminServer(options?: {
   maxContextChars?: number;
@@ -196,6 +199,13 @@ async function startTestAdminServer(options?: {
   };
 
   let reapplyCalls = 0;
+  const botInfo = {
+    id: 42,
+    username: "vesper_test_bot",
+    firstName: "Vesper",
+    canJoinGroups: true,
+    canReadAllGroupMessages: true,
+  };
   const handle = await createAdminServer({
     host: "127.0.0.1",
     port: 0,
@@ -242,25 +252,10 @@ async function startTestAdminServer(options?: {
     },
     agent,
     withThreadLock: createThreadLockRunner(),
-    getBotInfo: () => ({
-      id: 42,
-      username: "vesper_test_bot",
-      firstName: "Vesper",
-      canJoinGroups: true,
-      canReadAllGroupMessages: true,
-    }),
+    getBotInfo: () => botInfo,
     reapplyGroupSettings: async () => {
       reapplyCalls += 1;
-      return {
-        updated: true,
-        bot: {
-          id: 42,
-          username: "vesper_test_bot",
-          firstName: "Vesper",
-          canJoinGroups: true,
-          canReadAllGroupMessages: true,
-        },
-      };
+      return { updated: true, bot: botInfo };
     },
     nowSec: () => NOW_SEC,
     nowMs: options?.nowMs,
@@ -281,7 +276,6 @@ async function startTestAdminServer(options?: {
     },
     BOT_TOKEN,
   )}`;
-
   const otherUserAuth = `tma ${signInitData(
     {
       auth_date: String(NOW_SEC - 30),
@@ -289,6 +283,40 @@ async function startTestAdminServer(options?: {
     },
     BOT_TOKEN,
   )}`;
+
+  const api = (
+    path: string,
+    opts?: {
+      method?: string;
+      body?: unknown;
+      auth?: string | null;
+      contentType?: string;
+    },
+  ): Promise<Response> => {
+    const headers: Record<string, string> = {};
+    const auth = opts?.auth === undefined ? ownerAuth : opts.auth;
+    if (auth) headers.Authorization = auth;
+    const hasBody = opts?.body !== undefined;
+    if (hasBody)
+      headers["Content-Type"] = opts?.contentType ?? "application/json";
+    return fetch(`${handle.url}${path}`, {
+      method: opts?.method ?? "GET",
+      headers,
+      ...(hasBody ? { body: JSON.stringify(opts.body) } : {}),
+    });
+  };
+
+  const apiJson = async <T>(
+    path: string,
+    opts?: Parameters<typeof api>[1],
+  ): Promise<{ status: number; body: T; text: string }> => {
+    const res = await api(path, opts);
+    const text = await res.text();
+    return { status: res.status, body: JSON.parse(text) as T, text };
+  };
+
+  const patchSettings = <T = AdminSettingsResponse>(body: unknown) =>
+    apiJson<T>("/api/settings", { method: "PATCH", body });
 
   return {
     handle,
@@ -300,6 +328,9 @@ async function startTestAdminServer(options?: {
     proactiveStore,
     ownerAuth,
     otherUserAuth,
+    api,
+    apiJson,
+    patchSettings,
     getReapplyCalls: () => reapplyCalls,
   };
 }
@@ -338,24 +369,20 @@ describe("createAdminServer", () => {
   });
 
   test("enforces Telegram initData auth (401) and strict owner check (403)", async () => {
-    const { handle, otherUserAuth } = await startTestAdminServer();
-
-    const unauth = await fetch(`${handle.url}/api/state`);
-    expect(unauth.status).toBe(401);
-
-    const badSig = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: "tma auth_date=1&hash=0".padEnd(90, "0") },
-    });
-    expect(badSig.status).toBe(401);
-
-    const nonOwner = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: otherUserAuth },
-    });
-    expect(nonOwner.status).toBe(403);
+    const { api, otherUserAuth } = await startTestAdminServer();
+    expect((await api("/api/state", { auth: null })).status).toBe(401);
+    expect(
+      (
+        await api("/api/state", {
+          auth: "tma auth_date=1&hash=0".padEnd(90, "0"),
+        })
+      ).status,
+    ).toBe(401);
+    expect((await api("/api/state", { auth: otherUserAuth })).status).toBe(403);
   });
 
   test("reads state, validates & updates settings live, and resets overrides", async () => {
-    const { handle, store, settingsStore, ownerAuth } =
+    const { store, settingsStore, api, apiJson, patchSettings } =
       await startTestAdminServer();
 
     store.appendEvent({
@@ -379,119 +406,81 @@ describe("createAdminServer", () => {
       createdAt: 1_750_000_001_000,
     });
 
-    const stateRes = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: ownerAuth },
-    });
+    const stateRes = await apiJson<AdminStateResponse>("/api/state");
     expect(stateRes.status).toBe(200);
-    const stateText = await stateRes.text();
-    expect(stateText).not.toContain(BOT_TOKEN);
-    const state = JSON.parse(stateText) as AdminStateResponse;
-    expect(state.status.ownerId).toBe(OWNER_ID);
-    expect(state.status.bot.username).toBe("vesper_test_bot");
-    expect(state.overriddenKeys).toEqual([]);
-    expect(state.settings.allowedUserIds).toEqual([]);
-    expect(state.knownUsers).toEqual([
-      {
-        userId: 424_242,
-        senderName: "Alice",
-        lastSeenAt: 1_750_000_000_000,
-      },
+    expect(stateRes.text).not.toContain(BOT_TOKEN);
+    expect(stateRes.body.status.ownerId).toBe(OWNER_ID);
+    expect(stateRes.body.status.bot.username).toBe("vesper_test_bot");
+    expect(stateRes.body.overriddenKeys).toEqual([]);
+    expect(stateRes.body.settings.allowedUserIds).toEqual([]);
+    expect(stateRes.body.knownUsers).toEqual([
+      { userId: 424_242, senderName: "Alice", lastSeenAt: 1_750_000_000_000 },
     ]);
 
-    // Validation error returns 400 + fieldErrors
-    const badPatch = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        maxContextChars: 100,
-        allowedUserIds: [-1001],
-      }),
+    const badPatch = await patchSettings<AdminErrorResponse>({
+      maxContextChars: 100,
+      allowedUserIds: [-1001],
     });
     expect(badPatch.status).toBe(400);
-    const badPayload = (await badPatch.json()) as {
-      fieldErrors?: Record<string, string>;
-    };
-    expect(badPayload.fieldErrors?.maxContextChars).toBeDefined();
-    expect(badPayload.fieldErrors?.allowedUserIds).toBeDefined();
+    expect(badPatch.body.fieldErrors?.maxContextChars).toBeDefined();
+    expect(badPatch.body.fieldErrors?.allowedUserIds).toBeDefined();
 
-    // Oversized body rejected with 413
-    const hugePatch = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ customInstructions: "x".repeat(70_000) }),
-    });
-    expect(hugePatch.status).toBe(413);
+    expect(
+      (
+        await api("/api/settings", {
+          method: "PATCH",
+          body: { customInstructions: "x".repeat(70_000) },
+        })
+      ).status,
+    ).toBe(413);
+    expect(
+      (
+        await api("/api/settings", {
+          method: "PATCH",
+          contentType: "text/plain",
+          body: { repliesEnabled: false },
+        })
+      ).status,
+    ).toBe(415);
 
-    // Wrong Content-Type rejected with 415
-    const wrongType = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "text/plain",
-      },
-      body: JSON.stringify({ repliesEnabled: false }),
+    const patched = await patchSettings({
+      model: "anthropic/claude-sonnet-4",
+      repliesEnabled: false,
+      allowedChatIds: [-100555],
+      allowedUserIds: [424_242, 987_654],
     });
-    expect(wrongType.status).toBe(415);
-
-    // Valid update applies live
-    const patchRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "anthropic/claude-sonnet-4",
-        repliesEnabled: false,
-        allowedChatIds: [-100555],
-        allowedUserIds: [424_242, 987_654],
-      }),
+    expect(patched.status).toBe(200);
+    expect(patched.body.settings).toMatchObject({
+      model: "anthropic/claude-sonnet-4",
+      repliesEnabled: false,
+      allowedChatIds: [-100555],
+      allowedUserIds: [424_242, 987_654],
     });
-    expect(patchRes.status).toBe(200);
-    const patched = (await patchRes.json()) as AdminSettingsResponse;
-    expect(patched.settings.model).toBe("anthropic/claude-sonnet-4");
-    expect(patched.settings.repliesEnabled).toBe(false);
-    expect(patched.settings.allowedChatIds).toEqual([-100555]);
-    expect(patched.settings.allowedUserIds).toEqual([424_242, 987_654]);
     expect(settingsStore.get().model).toBe("anthropic/claude-sonnet-4");
     expect(settingsStore.get().allowedUserIds).toEqual([424_242, 987_654]);
 
-    // Partial reset of allowedUserIds
-    const partialResetRes = await fetch(`${handle.url}/api/settings/reset`, {
-      method: "POST",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ keys: ["allowedUserIds"] }),
-    });
-    expect(partialResetRes.status).toBe(200);
-    const partialResetBody =
-      (await partialResetRes.json()) as AdminSettingsResponse;
-    expect(partialResetBody.settings.allowedUserIds).toEqual([]);
-    expect(partialResetBody.settings.allowedChatIds).toEqual([-100555]);
+    const partialReset = await apiJson<AdminSettingsResponse>(
+      "/api/settings/reset",
+      { method: "POST", body: { keys: ["allowedUserIds"] } },
+    );
+    expect(partialReset.status).toBe(200);
+    expect(partialReset.body.settings.allowedUserIds).toEqual([]);
+    expect(partialReset.body.settings.allowedChatIds).toEqual([-100555]);
 
-    // Reset all settings
-    const resetRes = await fetch(`${handle.url}/api/settings/reset`, {
-      method: "POST",
-      headers: { Authorization: ownerAuth },
-    });
-    expect(resetRes.status).toBe(200);
-    const resetBody = (await resetRes.json()) as AdminSettingsResponse;
-    expect(resetBody.overriddenKeys).toEqual([]);
+    const fullReset = await apiJson<AdminSettingsResponse>(
+      "/api/settings/reset",
+      { method: "POST" },
+    );
+    expect(fullReset.status).toBe(200);
+    expect(fullReset.body.overriddenKeys).toEqual([]);
     expect(settingsStore.get().repliesEnabled).toBe(true);
     expect(settingsStore.get().allowedUserIds).toEqual([]);
   });
 
   test("inspects threads, compacts on demand, clears thread memory with epoch rotation, and reapplies group settings", async () => {
-    const { handle, store, ownerAuth, getReapplyCalls } =
-      await startTestAdminServer({ maxContextChars: 4_000 });
+    const { store, apiJson, getReapplyCalls } = await startTestAdminServer({
+      maxContextChars: 4_000,
+    });
 
     store.appendEvent({
       threadKey: "-10042",
@@ -512,54 +501,43 @@ describe("createAdminServer", () => {
       chatTitle: "Engineering",
     });
 
-    const detailRes = await fetch(`${handle.url}/api/threads/-10042`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(detailRes.status).toBe(200);
-    const detailBody = (await detailRes.json()) as AdminThreadDetailResponse;
-    expect(detailBody.thread.chatTitle).toBe("Engineering");
-    expect(detailBody.thread.activeEvents).toBe(2);
-
-    // Compact thread now
-    const compactRes = await fetch(`${handle.url}/api/threads/-10042/compact`, {
-      method: "POST",
-      headers: { Authorization: ownerAuth },
-    });
-    expect(compactRes.status).toBe(200);
-    const compactBody = (await compactRes.json()) as AdminCompactThreadResponse;
-    expect(compactBody.result.compacted).toBe(true);
-    expect(compactBody.thread?.epoch).toBe(2);
-    expect(compactBody.thread?.activeEpisodes).toHaveLength(1);
-
-    // Clear thread memory
-    const clearRes = await fetch(`${handle.url}/api/threads/-10042/clear`, {
-      method: "POST",
-      headers: { Authorization: ownerAuth },
-    });
-    expect(clearRes.status).toBe(200);
-    const clearBody = (await clearRes.json()) as AdminClearThreadResponse;
-    expect(clearBody.cleared).toBe(true);
-    expect(clearBody.epoch).toBe(3);
-    expect(clearBody.thread?.activeEvents).toBe(0);
-    expect(clearBody.thread?.activeEpisodes).toHaveLength(0);
-
-    // Reapply group settings
-    const reapplyRes = await fetch(
-      `${handle.url}/api/bot/reapply-group-settings`,
-      {
-        method: "POST",
-        headers: { Authorization: ownerAuth },
-      },
+    const detail = await apiJson<AdminThreadDetailResponse>(
+      "/api/threads/-10042",
     );
-    expect(reapplyRes.status).toBe(200);
-    const reapplyBody =
-      (await reapplyRes.json()) as AdminReapplyGroupSettingsResponse;
-    expect(reapplyBody.updated).toBe(true);
+    expect(detail.status).toBe(200);
+    expect(detail.body.thread.chatTitle).toBe("Engineering");
+    expect(detail.body.thread.activeEvents).toBe(2);
+
+    const compact = await apiJson<AdminCompactThreadResponse>(
+      "/api/threads/-10042/compact",
+      { method: "POST" },
+    );
+    expect(compact.status).toBe(200);
+    expect(compact.body.result.compacted).toBe(true);
+    expect(compact.body.thread?.epoch).toBe(2);
+    expect(compact.body.thread?.activeEpisodes).toHaveLength(1);
+
+    const clear = await apiJson<AdminClearThreadResponse>(
+      "/api/threads/-10042/clear",
+      { method: "POST" },
+    );
+    expect(clear.status).toBe(200);
+    expect(clear.body.cleared).toBe(true);
+    expect(clear.body.epoch).toBe(3);
+    expect(clear.body.thread?.activeEvents).toBe(0);
+    expect(clear.body.thread?.activeEpisodes).toHaveLength(0);
+
+    const reapply = await apiJson<AdminReapplyGroupSettingsResponse>(
+      "/api/bot/reapply-group-settings",
+      { method: "POST" },
+    );
+    expect(reapply.status).toBe(200);
+    expect(reapply.body.updated).toBe(true);
     expect(getReapplyCalls()).toBe(1);
   });
 
   test("supports reverse-proxy subpaths with canonical trailing-slash redirect", async () => {
-    const { handle, ownerAuth } = await startTestAdminServer({
+    const { handle, api } = await startTestAdminServer({
       webAppUrl: "https://bot.example.com/vesper",
     });
 
@@ -573,10 +551,7 @@ describe("createAdminServer", () => {
     expect(subHtmlRes.status).toBe(200);
     expect(subHtmlRes.headers.get("content-type")).toContain("text/html");
 
-    const subApiRes = await fetch(`${handle.url}/vesper/api/state`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(subApiRes.status).toBe(200);
+    expect((await api("/vesper/api/state")).status).toBe(200);
   });
 
   test("reports 503 on /health when the SQLite store is closed", async () => {
@@ -591,47 +566,33 @@ describe("createAdminServer", () => {
 
   test("serves authenticated GET /api/models with caching and unavailable fallback", async () => {
     let calls = 0;
-    const { handle, ownerAuth } = await startTestAdminServer({
+    const { api, apiJson } = await startTestAdminServer({
       loadOpenRouterModels: async () => {
         calls += 1;
         return [...DEFAULT_TEST_MODELS];
       },
     });
 
-    const unauth = await fetch(`${handle.url}/api/models`);
-    expect(unauth.status).toBe(401);
+    expect((await api("/api/models", { auth: null })).status).toBe(401);
 
-    const res1 = await fetch(`${handle.url}/api/models`, {
-      headers: { Authorization: ownerAuth },
-    });
+    const res1 = await apiJson<AdminModelsResponse>("/api/models");
     expect(res1.status).toBe(200);
-    const body1 = (await res1.json()) as AdminModelsResponse;
-    expect(body1.available).toBe(true);
-    expect(body1.cachedAt).not.toBeNull();
-    expect(body1.models).toEqual(DEFAULT_TEST_MODELS);
+    expect(res1.body.available).toBe(true);
+    expect(res1.body.cachedAt).not.toBeNull();
+    expect(res1.body.models).toEqual(DEFAULT_TEST_MODELS);
 
-    const res2 = await fetch(`${handle.url}/api/models`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(res2.status).toBe(200);
+    expect((await api("/api/models")).status).toBe(200);
     expect(calls).toBe(1);
 
-    await activeServer?.stop();
-    activeServer = undefined;
-    activeStore?.close();
-    activeStore = undefined;
-
-    const failingServer = await startTestAdminServer({
+    await stopActive();
+    const failing = await startTestAdminServer({
       loadOpenRouterModels: async () => {
         throw new Error("OpenRouter unreachable");
       },
     });
-    const failRes = await fetch(`${failingServer.handle.url}/api/models`, {
-      headers: { Authorization: failingServer.ownerAuth },
-    });
+    const failRes = await failing.apiJson<AdminModelsResponse>("/api/models");
     expect(failRes.status).toBe(200);
-    const failBody = (await failRes.json()) as AdminModelsResponse;
-    expect(failBody).toEqual({
+    expect(failRes.body).toEqual({
       models: [],
       available: false,
       cachedAt: null,
@@ -640,258 +601,149 @@ describe("createAdminServer", () => {
 
   test("validates model and compactionModel against OpenRouter catalog with safe fallback", async () => {
     let loaderCalls = 0;
-    const { handle, settingsStore, ownerAuth } = await startTestAdminServer({
+    const { settingsStore, patchSettings } = await startTestAdminServer({
       loadOpenRouterModels: async () => {
         loaderCalls += 1;
         return [...DEFAULT_TEST_MODELS];
       },
     });
 
-    // Unrelated field updates must not fetch the model catalog
-    const unrelatedRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ repliesEnabled: false }),
-    });
-    expect(unrelatedRes.status).toBe(200);
+    expect((await patchSettings({ repliesEnabled: false })).status).toBe(200);
     expect(loaderCalls).toBe(0);
 
-    // Rejects unknown model and unknown compactionModel without writing to SQLite
     const initialModel = settingsStore.get().model;
-    const unknownRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "unknown/does-not-exist",
-        compactionModel: "unknown/bad-compaction",
-      }),
+    const unknown = await patchSettings<AdminErrorResponse>({
+      model: "unknown/does-not-exist",
+      compactionModel: "unknown/bad-compaction",
     });
-    expect(unknownRes.status).toBe(400);
-    const unknownBody = (await unknownRes.json()) as {
-      code?: string;
-      fieldErrors?: Record<string, string>;
-    };
-    expect(unknownBody.code).toBe("validation_error");
-    expect(unknownBody.fieldErrors?.model).toBe("Unknown OpenRouter model ID.");
-    expect(unknownBody.fieldErrors?.compactionModel).toBe(
+    expect(unknown.status).toBe(400);
+    expect(unknown.body.code).toBe("validation_error");
+    expect(unknown.body.fieldErrors?.model).toBe(
+      "Unknown OpenRouter model ID.",
+    );
+    expect(unknown.body.fieldErrors?.compactionModel).toBe(
       "Unknown OpenRouter model ID.",
     );
     expect(settingsStore.get().model).toBe(initialModel);
     expect(settingsStore.get().compactionModel).toBeNull();
     expect(loaderCalls).toBe(1);
 
-    // Accepts known models and clearing compactionModel via null / ""
-    const validRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "anthropic/claude-sonnet-4.6",
-        compactionModel: "google/gemini-2.5-flash",
-      }),
-    });
-    expect(validRes.status).toBe(200);
+    expect(
+      (
+        await patchSettings({
+          model: "anthropic/claude-sonnet-4.6",
+          compactionModel: "google/gemini-2.5-flash",
+        })
+      ).status,
+    ).toBe(200);
     expect(settingsStore.get().model).toBe("anthropic/claude-sonnet-4.6");
     expect(settingsStore.get().compactionModel).toBe("google/gemini-2.5-flash");
 
-    const clearNullRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ compactionModel: null }),
-    });
-    expect(clearNullRes.status).toBe(200);
+    expect((await patchSettings({ compactionModel: null })).status).toBe(200);
+    expect(settingsStore.get().compactionModel).toBeNull();
+    expect((await patchSettings({ compactionModel: "" })).status).toBe(200);
     expect(settingsStore.get().compactionModel).toBeNull();
 
-    const clearEmptyRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ compactionModel: "" }),
-    });
-    expect(clearEmptyRes.status).toBe(200);
-    expect(settingsStore.get().compactionModel).toBeNull();
-
-    // When catalog is unavailable, falls back to syntax validation
-    await activeServer?.stop();
-    activeServer = undefined;
-    activeStore?.close();
-    activeStore = undefined;
-
-    const fallbackServer = await startTestAdminServer({
+    await stopActive();
+    const fallback = await startTestAdminServer({
       loadOpenRouterModels: async () => {
         throw new Error("OpenRouter timeout");
       },
     });
-
-    const fallbackValidRes = await fetch(
-      `${fallbackServer.handle.url}/api/settings`,
-      {
-        method: "PATCH",
-        headers: {
-          Authorization: fallbackServer.ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ model: "custom/fallback-model" }),
-      },
-    );
-    expect(fallbackValidRes.status).toBe(200);
-    expect(fallbackServer.settingsStore.get().model).toBe(
-      "custom/fallback-model",
-    );
-
-    const fallbackSyntaxErrorRes = await fetch(
-      `${fallbackServer.handle.url}/api/settings`,
-      {
-        method: "PATCH",
-        headers: {
-          Authorization: fallbackServer.ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ model: "invalid model spaces" }),
-      },
-    );
-    expect(fallbackSyntaxErrorRes.status).toBe(400);
+    expect(
+      (await fallback.patchSettings({ model: "custom/fallback-model" })).status,
+    ).toBe(200);
+    expect(fallback.settingsStore.get().model).toBe("custom/fallback-model");
+    expect(
+      (await fallback.patchSettings({ model: "invalid model spaces" })).status,
+    ).toBe(400);
   });
 
   test("serves GET /api/models/endpoints and validates pinned providers on PATCH /api/settings", async () => {
     let endpointLoads = 0;
-    const { handle, ownerAuth, settingsStore } = await startTestAdminServer({
-      loadOpenRouterModelEndpoints: async (modelId) => {
-        endpointLoads += 1;
-        return [...(DEFAULT_TEST_ENDPOINTS[modelId] ?? [])];
-      },
-    });
+    const { api, apiJson, patchSettings, settingsStore } =
+      await startTestAdminServer({
+        loadOpenRouterModelEndpoints: async (modelId) => {
+          endpointLoads += 1;
+          return [...(DEFAULT_TEST_ENDPOINTS[modelId] ?? [])];
+        },
+      });
 
-    // Rejects missing or malformed model query
-    const badQueryRes = await fetch(`${handle.url}/api/models/endpoints`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(badQueryRes.status).toBe(400);
+    expect((await api("/api/models/endpoints")).status).toBe(400);
 
-    // Returns sorted endpoints and caches
-    const res1 = await fetch(
-      `${handle.url}/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}`,
-      { headers: { Authorization: ownerAuth } },
+    const encodedModel = encodeURIComponent("deepseek/deepseek-v4.1-flash");
+    const res1 = await apiJson<AdminModelEndpointsResponse>(
+      `/api/models/endpoints?model=${encodedModel}`,
     );
     expect(res1.status).toBe(200);
-    const body1 = (await res1.json()) as AdminModelEndpointsResponse;
-    expect(body1.available).toBe(true);
-    expect(body1.endpoints.map((e) => e.tag)).toEqual([
+    expect(res1.body.available).toBe(true);
+    expect(res1.body.endpoints.map((e) => e.tag)).toEqual([
       "modelrun/fp8",
       "particle-ai",
     ]);
     expect(endpointLoads).toBe(1);
 
-    // refresh=1 bypasses cache
-    const res2 = await fetch(
-      `${handle.url}/api/models/endpoints?model=${encodeURIComponent("deepseek/deepseek-v4.1-flash")}&refresh=1`,
-      { headers: { Authorization: ownerAuth } },
-    );
-    expect(res2.status).toBe(200);
+    expect(
+      (await api(`/api/models/endpoints?model=${encodedModel}&refresh=1`))
+        .status,
+    ).toBe(200);
     expect(endpointLoads).toBe(2);
 
-    // Accepts exact endpoint tag and base provider slug
-    const pinTagRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        modelProvider: "modelrun/fp8",
-        modelProviderAllowFallbacks: false,
-      }),
-    });
-    expect(pinTagRes.status).toBe(200);
+    expect(
+      (
+        await patchSettings({
+          modelProvider: "modelrun/fp8",
+          modelProviderAllowFallbacks: false,
+        })
+      ).status,
+    ).toBe(200);
     expect(settingsStore.get().modelProvider).toBe("modelrun/fp8");
     expect(settingsStore.get().modelProviderAllowFallbacks).toBe(false);
 
-    const pinBaseRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ modelProvider: "modelrun" }),
-    });
-    expect(pinBaseRes.status).toBe(200);
+    expect((await patchSettings({ modelProvider: "modelrun" })).status).toBe(
+      200,
+    );
     expect(settingsStore.get().modelProvider).toBe("modelrun");
 
-    // Rejects unavailable provider atomically
-    const invalidProviderRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        modelProvider: "nonexistent-provider",
-        repliesEnabled: false,
-      }),
+    const invalid = await patchSettings<AdminErrorResponse>({
+      modelProvider: "nonexistent-provider",
+      repliesEnabled: false,
     });
-    expect(invalidProviderRes.status).toBe(400);
-    const invalidBody = (await invalidProviderRes.json()) as {
-      fieldErrors?: Record<string, string>;
-    };
-    expect(invalidBody.fieldErrors?.modelProvider).toBe(
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.fieldErrors?.modelProvider).toBe(
       "Provider is not available for this model.",
     );
     expect(settingsStore.get().repliesEnabled).toBe(true);
     expect(settingsStore.get().modelProvider).toBe("modelrun");
 
-    // Rejects incompatible compaction provider and accepts valid one
-    const badCompactionProvider = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        compactionModel: "google/gemini-2.5-flash",
-        compactionProvider: "modelrun/fp8",
-      }),
-    });
-    expect(badCompactionProvider.status).toBe(400);
+    expect(
+      (
+        await patchSettings({
+          compactionModel: "google/gemini-2.5-flash",
+          compactionProvider: "modelrun/fp8",
+        })
+      ).status,
+    ).toBe(400);
 
-    const goodCompactionProvider = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        compactionModel: "google/gemini-2.5-flash",
-        compactionProvider: "google-ai-studio",
-        compactionProviderAllowFallbacks: true,
-      }),
-    });
-    expect(goodCompactionProvider.status).toBe(200);
+    expect(
+      (
+        await patchSettings({
+          compactionModel: "google/gemini-2.5-flash",
+          compactionProvider: "google-ai-studio",
+          compactionProviderAllowFallbacks: true,
+        })
+      ).status,
+    ).toBe(200);
     expect(settingsStore.get().compactionProvider).toBe("google-ai-studio");
     expect(settingsStore.get().compactionProviderAllowFallbacks).toBe(true);
   });
 
   test("serves karma summary in /api/state, lists users, fetches detail with fallback name, and handles adjust/reset validation", async () => {
     const fixedNow = NOW_SEC * 1000;
-    const { handle, store, karmaStore, ownerAuth } = await startTestAdminServer(
-      {
-        nowMs: () => fixedNow,
-      },
-    );
+    const { store, karmaStore, api, apiJson } = await startTestAdminServer({
+      nowMs: () => fixedNow,
+    });
 
-    // Untracked known user in thread_store
     store.appendEvent({
       threadKey: "-1001",
       kind: "message",
@@ -902,15 +754,11 @@ describe("createAdminServer", () => {
       senderName: "Alice",
       createdAt: fixedNow - 60_000,
     });
-
-    // Tracked user in warning state
     karmaStore.adjustUser(
       { userId: 202_002, score: 25, senderName: "Bob", note: "seed warning" },
       DEFAULT_KARMA_POLICY,
       fixedNow - 10_000,
     );
-
-    // Blocked user
     for (let i = 0; i < 3; i++) {
       karmaStore.recordOffense(
         {
@@ -926,50 +774,37 @@ describe("createAdminServer", () => {
       );
     }
 
-    const stateRes = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(stateRes.status).toBe(200);
-    const state = (await stateRes.json()) as AdminStateResponse;
-    expect(state.karmaSummary).toEqual({
+    const state = await apiJson<AdminStateResponse>("/api/state");
+    expect(state.status).toBe(200);
+    expect(state.body.karmaSummary).toEqual({
       trackedCount: 2,
       warningCount: 1,
       cooldownCount: 0,
       blockedCount: 1,
     });
 
-    // GET /api/karma
-    const listRes = await fetch(`${handle.url}/api/karma`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(listRes.status).toBe(200);
-    const listBody = (await listRes.json()) as AdminKarmaListResponse;
-    expect(listBody.summary).toEqual(state.karmaSummary);
-    expect(listBody.users.map((u) => u.userId)).toEqual([303_003, 202_002]);
+    const list = await apiJson<AdminKarmaListResponse>("/api/karma");
+    expect(list.status).toBe(200);
+    expect(list.body.summary).toEqual(state.body.karmaSummary);
+    expect(list.body.users.map((u) => u.userId)).toEqual([303_003, 202_002]);
 
-    // Invalid userId checks
     for (const badId of ["0", "-5", "abc", "1.5"]) {
-      const badRes = await fetch(`${handle.url}/api/karma/users/${badId}`, {
-        headers: { Authorization: ownerAuth },
-      });
-      expect(badRes.status).toBe(400);
+      expect((await api(`/api/karma/users/${badId}`)).status).toBe(400);
     }
 
-    // Untracked known user gets fallbackSenderName
-    const untrackedRes = await fetch(`${handle.url}/api/karma/users/101001`, {
-      headers: { Authorization: ownerAuth },
+    const untracked = await apiJson<AdminKarmaUserDetailResponse>(
+      "/api/karma/users/101001",
+    );
+    expect(untracked.status).toBe(200);
+    expect(untracked.body.tracked).toBe(false);
+    expect(untracked.body.user).toMatchObject({
+      userId: 101_001,
+      senderName: "Alice",
+      score: 100,
     });
-    expect(untrackedRes.status).toBe(200);
-    const untrackedBody =
-      (await untrackedRes.json()) as AdminKarmaUserDetailResponse;
-    expect(untrackedBody.tracked).toBe(false);
-    expect(untrackedBody.user.userId).toBe(101_001);
-    expect(untrackedBody.user.senderName).toBe("Alice");
-    expect(untrackedBody.user.score).toBe(100);
-    expect(untrackedBody.events).toEqual([]);
+    expect(untracked.body.events).toEqual([]);
 
-    // POST /adjust validation errors
-    const invalidAdjustPayloads: unknown[] = [
+    for (const payload of [
       {},
       { unblock: false },
       { delta: 5, score: 50 },
@@ -979,189 +814,115 @@ describe("createAdminServer", () => {
       { delta: -101 },
       { unblock: "yes" },
       { score: 50, note: "x".repeat(201) },
-    ];
-    for (const payload of invalidAdjustPayloads) {
-      const badAdj = await fetch(
-        `${handle.url}/api/karma/users/202002/adjust`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: ownerAuth,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(payload),
-        },
-      );
-      expect(badAdj.status).toBe(400);
+    ]) {
+      expect(
+        (
+          await api("/api/karma/users/202002/adjust", {
+            method: "POST",
+            body: payload,
+          })
+        ).status,
+      ).toBe(400);
     }
 
-    // Adjust by delta (+20 -> 45, normal)
-    const deltaRes = await fetch(
-      `${handle.url}/api/karma/users/202002/adjust`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ delta: 20, note: "good behavior" }),
-      },
+    const delta = await apiJson<AdminKarmaUserDetailResponse>(
+      "/api/karma/users/202002/adjust",
+      { method: "POST", body: { delta: 20, note: "good behavior" } },
     );
-    expect(deltaRes.status).toBe(200);
-    const deltaBody = (await deltaRes.json()) as AdminKarmaUserDetailResponse;
-    expect(deltaBody.tracked).toBe(true);
-    expect(deltaBody.user.score).toBe(45);
-    expect(deltaBody.user.status).toBe("normal");
-    expect(deltaBody.summary.warningCount).toBe(0);
+    expect(delta.status).toBe(200);
+    expect(delta.body.tracked).toBe(true);
+    expect(delta.body.user).toMatchObject({ score: 45, status: "normal" });
+    expect(delta.body.summary.warningCount).toBe(0);
 
-    // Adjust by explicit score (10 -> cooldown)
-    const scoreRes = await fetch(
-      `${handle.url}/api/karma/users/202002/adjust`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ score: 10, note: "manual penalty" }),
-      },
+    const score = await apiJson<AdminKarmaUserDetailResponse>(
+      "/api/karma/users/202002/adjust",
+      { method: "POST", body: { score: 10, note: "manual penalty" } },
     );
-    expect(scoreRes.status).toBe(200);
-    const scoreBody = (await scoreRes.json()) as AdminKarmaUserDetailResponse;
-    expect(scoreBody.user.score).toBe(10);
-    expect(scoreBody.user.status).toBe("cooldown");
+    expect(score.status).toBe(200);
+    expect(score.body.user).toMatchObject({ score: 10, status: "cooldown" });
 
-    // Unblock blocked user 303003 -> probationScore (40)
-    const unblockRes = await fetch(
-      `${handle.url}/api/karma/users/303003/adjust`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ unblock: true, note: "appeal accepted" }),
-      },
+    const unblock = await apiJson<AdminKarmaUserDetailResponse>(
+      "/api/karma/users/303003/adjust",
+      { method: "POST", body: { unblock: true, note: "appeal accepted" } },
     );
-    expect(unblockRes.status).toBe(200);
-    const unblockBody =
-      (await unblockRes.json()) as AdminKarmaUserDetailResponse;
-    expect(unblockBody.user.status).toBe("normal");
-    expect(unblockBody.user.score).toBe(DEFAULT_KARMA_POLICY.probationScore);
-    expect(unblockBody.summary.blockedCount).toBe(0);
+    expect(unblock.status).toBe(200);
+    expect(unblock.body.user).toMatchObject({
+      status: "normal",
+      score: DEFAULT_KARMA_POLICY.probationScore,
+    });
+    expect(unblock.body.summary.blockedCount).toBe(0);
 
-    // Reset user (supports empty body and note body, rejects >200 char note)
-    const badResetRes = await fetch(
-      `${handle.url}/api/karma/users/202002/reset`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ note: "n".repeat(201) }),
-      },
-    );
-    expect(badResetRes.status).toBe(400);
+    expect(
+      (
+        await api("/api/karma/users/202002/reset", {
+          method: "POST",
+          body: { note: "n".repeat(201) },
+        })
+      ).status,
+    ).toBe(400);
 
-    const emptyResetRes = await fetch(
-      `${handle.url}/api/karma/users/202002/reset`,
-      {
-        method: "POST",
-        headers: { Authorization: ownerAuth },
-      },
+    const reset = await apiJson<AdminKarmaUserDetailResponse>(
+      "/api/karma/users/202002/reset",
+      { method: "POST" },
     );
-    expect(emptyResetRes.status).toBe(200);
-    const emptyResetBody =
-      (await emptyResetRes.json()) as AdminKarmaUserDetailResponse;
-    expect(emptyResetBody.user.score).toBe(100);
-    expect(emptyResetBody.user.strikeCount).toBe(0);
-    expect(emptyResetBody.events[0]?.kind).toBe("admin_reset");
+    expect(reset.status).toBe(200);
+    expect(reset.body.user).toMatchObject({ score: 100, strikeCount: 0 });
+    expect(reset.body.events[0]?.kind).toBe("admin_reset");
   });
 
   test("serves GET /api/karma/models with refresh flag and validates karmaModel on PATCH /api/settings", async () => {
     const refreshCalls: boolean[] = [];
     let catalogAvailable = true;
-    const { handle, settingsStore, ownerAuth } = await startTestAdminServer({
-      decisionModelCatalog: {
-        async getCatalog(opts) {
-          refreshCalls.push(Boolean(opts?.forceRefresh));
-          if (!catalogAvailable) {
-            return {
-              models: [],
-              idSet: new Set<string>(),
-              available: false,
-              cachedAt: null,
-            };
-          }
-          return {
-            models: [...DEFAULT_TEST_DECISION_MODELS],
-            idSet: new Set(DEFAULT_TEST_DECISION_MODELS.map((m) => m.id)),
-            available: true,
-            cachedAt: NOW_SEC * 1000,
-          };
+    const { settingsStore, api, apiJson, patchSettings } =
+      await startTestAdminServer({
+        decisionModelCatalog: {
+          async getCatalog(opts) {
+            refreshCalls.push(Boolean(opts?.forceRefresh));
+            return catalogAvailable
+              ? {
+                  models: [...DEFAULT_TEST_DECISION_MODELS],
+                  idSet: new Set(DEFAULT_TEST_DECISION_MODELS.map((m) => m.id)),
+                  available: true,
+                  cachedAt: NOW_SEC * 1000,
+                }
+              : {
+                  models: [],
+                  idSet: new Set(),
+                  available: false,
+                  cachedAt: null,
+                };
+          },
         },
-      },
-    });
+      });
 
-    const modelsRes = await fetch(`${handle.url}/api/karma/models`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(modelsRes.status).toBe(200);
-    const modelsBody = (await modelsRes.json()) as AdminModelsResponse;
-    expect(modelsBody.available).toBe(true);
-    expect(modelsBody.models).toEqual(DEFAULT_TEST_DECISION_MODELS);
+    const models = await apiJson<AdminModelsResponse>("/api/karma/models");
+    expect(models.status).toBe(200);
+    expect(models.body.available).toBe(true);
+    expect(models.body.models).toEqual(DEFAULT_TEST_DECISION_MODELS);
 
-    const refreshRes = await fetch(`${handle.url}/api/karma/models?refresh=1`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(refreshRes.status).toBe(200);
+    expect((await api("/api/karma/models?refresh=1")).status).toBe(200);
     expect(refreshCalls).toEqual([false, true]);
 
-    // Rejects unknown karmaModel when decision catalog is available
     const initialKarmaModel = settingsStore.get().karmaModel;
-    const badKarmaModelRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ karmaModel: "unknown/decision-model" }),
+    const bad = await patchSettings<AdminErrorResponse>({
+      karmaModel: "unknown/decision-model",
     });
-    expect(badKarmaModelRes.status).toBe(400);
-    const badKarmaBody = (await badKarmaModelRes.json()) as {
-      code?: string;
-      fieldErrors?: Record<string, string>;
-    };
-    expect(badKarmaBody.code).toBe("validation_error");
-    expect(badKarmaBody.fieldErrors?.karmaModel).toBe(
+    expect(bad.status).toBe(400);
+    expect(bad.body.code).toBe("validation_error");
+    expect(bad.body.fieldErrors?.karmaModel).toBe(
       "Unknown OpenRouter model ID.",
     );
     expect(settingsStore.get().karmaModel).toBe(initialKarmaModel);
 
-    // Accepts known karmaModel
-    const goodKarmaModelRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ karmaModel: "typesafe/jev-1.16" }),
-    });
-    expect(goodKarmaModelRes.status).toBe(200);
+    expect(
+      (await patchSettings({ karmaModel: "typesafe/jev-1.16" })).status,
+    ).toBe(200);
     expect(settingsStore.get().karmaModel).toBe("typesafe/jev-1.16");
 
-    // Falls back to syntax validation when decision catalog is unavailable
     catalogAvailable = false;
-    const fallbackRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ karmaModel: "custom/fallback-decision" }),
-    });
-    expect(fallbackRes.status).toBe(200);
+    expect(
+      (await patchSettings({ karmaModel: "custom/fallback-decision" })).status,
+    ).toBe(200);
     expect(settingsStore.get().karmaModel).toBe("custom/fallback-decision");
   });
 
@@ -1169,148 +930,106 @@ describe("createAdminServer", () => {
     const SECRET_VALUE = "Bearer super-secret-mcp-token-9876";
     let customTestResult: "ok" | "error" = "ok";
 
-    const { handle, mcpStore, reminderStore, ownerAuth } =
+    const { mcpStore, reminderStore, api, apiJson } =
       await startTestAdminServer({
         nowMs: () => NOW_SEC * 1000,
         testMcpServer: async (serverId) => {
-          const existing = mcpStore!.getById(serverId);
-          if (!existing) {
-            return null;
-          }
-          if (customTestResult === "ok") {
-            return mcpStore!.recordDiscoveryResult(serverId, {
-              ok: true,
-              tools: [
-                { name: "search_docs", description: "Search documentation" },
-                { name: "list_issues", description: "List issues" },
-              ],
-            });
-          }
-          return mcpStore!.recordDiscoveryResult(serverId, {
-            ok: false,
-            error: "Remote host refused connection",
-          });
+          if (!mcpStore!.getById(serverId)) return null;
+          return mcpStore!.recordDiscoveryResult(
+            serverId,
+            customTestResult === "ok"
+              ? {
+                  ok: true,
+                  tools: [
+                    {
+                      name: "search_docs",
+                      description: "Search documentation",
+                    },
+                    { name: "list_issues", description: "List issues" },
+                  ],
+                }
+              : { ok: false, error: "Remote host refused connection" },
+          );
         },
       });
 
-    // Initially empty list
-    const list0 = await fetch(`${handle.url}/api/mcp/servers`, {
-      headers: { Authorization: ownerAuth },
-    });
+    const list0 = await apiJson<AdminMcpServersResponse>("/api/mcp/servers");
     expect(list0.status).toBe(200);
-    expect(await list0.json()).toEqual({ servers: [] });
+    expect(list0.body).toEqual({ servers: [] });
 
-    // Validation errors on create return 400 + validation_error + fieldErrors
-    const badCreate = await fetch(`${handle.url}/api/mcp/servers`, {
+    const badCreate = await apiJson<AdminErrorResponse>("/api/mcp/servers", {
       method: "POST",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        name: "Bad Server",
-        url: "ftp://invalid.example.com",
-      }),
+      body: { name: "Bad Server", url: "ftp://invalid.example.com" },
     });
     expect(badCreate.status).toBe(400);
-    const badCreateBody = (await badCreate.json()) as {
-      code?: string;
-      fieldErrors?: Record<string, string>;
-    };
-    expect(badCreateBody.code).toBe("validation_error");
-    expect(badCreateBody.fieldErrors?.url).toBeDefined();
+    expect(badCreate.body.code).toBe("validation_error");
+    expect(badCreate.body.fieldErrors?.url).toBeDefined();
 
-    // Create MCP server with secret auth header
-    const createRes = await fetch(`${handle.url}/api/mcp/servers`, {
-      method: "POST",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
+    const createRes = await apiJson<AdminMcpServerResponse>(
+      "/api/mcp/servers",
+      {
+        method: "POST",
+        body: {
+          name: "GitHub Docs",
+          url: "https://mcp.github.example/v1",
+          authHeaderName: "Authorization",
+          authHeaderValue: SECRET_VALUE,
+          toolAccessMode: "allowlist",
+          toolList: ["search_docs"],
+        },
       },
-      body: JSON.stringify({
-        name: "GitHub Docs",
-        url: "https://mcp.github.example/v1",
-        authHeaderName: "Authorization",
-        authHeaderValue: SECRET_VALUE,
-        toolAccessMode: "allowlist",
-        toolList: ["search_docs"],
-      }),
-    });
+    );
     expect(createRes.status).toBe(201);
-    const createText = await createRes.text();
-    expect(createText).not.toContain(SECRET_VALUE);
-    const created = (JSON.parse(createText) as AdminMcpServerResponse).server;
-    expect(created.name).toBe("GitHub Docs");
-    expect(created.authHeaderName).toBe("Authorization");
-    expect(created.hasAuthHeader).toBe(true);
-    expect(created.authHeaderMasked).toBe("••••9876");
+    expect(createRes.text).not.toContain(SECRET_VALUE);
+    const created = createRes.body.server;
+    expect(created).toMatchObject({
+      name: "GitHub Docs",
+      authHeaderName: "Authorization",
+      hasAuthHeader: true,
+      authHeaderMasked: "••••9876",
+    });
     expect("authHeaderValue" in created).toBe(false);
 
-    // GET list never leaks secret
-    const list1 = await fetch(`${handle.url}/api/mcp/servers`, {
-      headers: { Authorization: ownerAuth },
+    const list1 = await apiJson<AdminMcpServersResponse>("/api/mcp/servers");
+    expect(list1.text).not.toContain(SECRET_VALUE);
+    expect(list1.body.servers).toHaveLength(1);
+
+    const serverPath = `/api/mcp/servers/${encodeURIComponent(created.id)}`;
+    const testOk = await apiJson<AdminMcpServerResponse>(`${serverPath}/test`, {
+      method: "POST",
     });
-    const list1Text = await list1.text();
-    expect(list1Text).not.toContain(SECRET_VALUE);
-    const list1Body = JSON.parse(list1Text) as AdminMcpServersResponse;
-    expect(list1Body.servers).toHaveLength(1);
+    expect(testOk.status).toBe(200);
+    expect(testOk.text).not.toContain(SECRET_VALUE);
+    expect(testOk.body.server.lastStatus).toBe("ok");
+    expect(testOk.body.server.discoveredTools).toHaveLength(2);
+    expect(testOk.body.server.activeToolCount).toBe(1);
 
-    // POST /test records discovered tools & computes activeToolCount using allowlist
-    const testOkRes = await fetch(
-      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}/test`,
-      {
-        method: "POST",
-        headers: { Authorization: ownerAuth },
-      },
-    );
-    expect(testOkRes.status).toBe(200);
-    const testOkText = await testOkRes.text();
-    expect(testOkText).not.toContain(SECRET_VALUE);
-    const testedOk = (JSON.parse(testOkText) as AdminMcpServerResponse).server;
-    expect(testedOk.lastStatus).toBe("ok");
-    expect(testedOk.discoveredTools).toHaveLength(2);
-    expect(testedOk.activeToolCount).toBe(1);
+    const patched = await apiJson<AdminMcpServerResponse>(serverPath, {
+      method: "PATCH",
+      body: { name: "GitHub Docs Pro", toolAccessMode: "all" },
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.text).not.toContain(SECRET_VALUE);
+    expect(patched.body.server).toMatchObject({
+      name: "GitHub Docs Pro",
+      hasAuthHeader: true,
+      authHeaderMasked: "••••9876",
+      activeToolCount: 2,
+    });
 
-    // PATCH preserves secret when authHeaderValue omitted, updates name & mode
-    const patchRes = await fetch(
-      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}`,
-      {
-        method: "PATCH",
-        headers: {
-          Authorization: ownerAuth,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          name: "GitHub Docs Pro",
-          toolAccessMode: "all",
-        }),
-      },
-    );
-    expect(patchRes.status).toBe(200);
-    const patchText = await patchRes.text();
-    expect(patchText).not.toContain(SECRET_VALUE);
-    const patched = (JSON.parse(patchText) as AdminMcpServerResponse).server;
-    expect(patched.name).toBe("GitHub Docs Pro");
-    expect(patched.hasAuthHeader).toBe(true);
-    expect(patched.authHeaderMasked).toBe("••••9876");
-    expect(patched.activeToolCount).toBe(2);
-
-    // Test failure returns 200 with lastStatus === "error" and lastError
     customTestResult = "error";
-    const testErrRes = await fetch(
-      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}/test`,
+    const testErr = await apiJson<AdminMcpServerResponse>(
+      `${serverPath}/test`,
       {
         method: "POST",
-        headers: { Authorization: ownerAuth },
       },
     );
-    expect(testErrRes.status).toBe(200);
-    const testedErr = ((await testErrRes.json()) as AdminMcpServerResponse)
-      .server;
-    expect(testedErr.lastStatus).toBe("error");
-    expect(testedErr.lastError).toBe("Remote host refused connection");
+    expect(testErr.status).toBe(200);
+    expect(testErr.body.server.lastStatus).toBe("error");
+    expect(testErr.body.server.lastError).toBe(
+      "Remote host refused connection",
+    );
 
-    // Seed a reminder and verify /api/state toolsSummary + /api/reminders + cancel
     const reminder = reminderStore!.create({
       threadKey: "-1001",
       chatId: -1001,
@@ -1319,12 +1038,9 @@ describe("createAdminServer", () => {
       dueAt: NOW_SEC * 1000 + 3_600_000,
     });
 
-    const stateRes = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(stateRes.status).toBe(200);
-    const state = (await stateRes.json()) as AdminStateResponse;
-    expect(state.toolsSummary).toEqual({
+    const state = await apiJson<AdminStateResponse>("/api/state");
+    expect(state.status).toBe(200);
+    expect(state.body.toolsSummary).toEqual({
       enabled: true,
       activeBuiltinCount: 3,
       mcpServerCount: 1,
@@ -1334,94 +1050,57 @@ describe("createAdminServer", () => {
       pendingReminderCount: 1,
     });
 
-    const remindersRes = await fetch(`${handle.url}/api/reminders`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(remindersRes.status).toBe(200);
-    const remindersBody = (await remindersRes.json()) as AdminRemindersResponse;
-    expect(remindersBody.reminders).toHaveLength(1);
-    expect(remindersBody.reminders[0]?.message).toBe("Check deployment health");
-
-    const cancelRes = await fetch(
-      `${handle.url}/api/reminders/${reminder.id}`,
-      {
-        method: "DELETE",
-        headers: { Authorization: ownerAuth },
-      },
+    const reminders = await apiJson<AdminRemindersResponse>("/api/reminders");
+    expect(reminders.status).toBe(200);
+    expect(reminders.body.reminders).toHaveLength(1);
+    expect(reminders.body.reminders[0]?.message).toBe(
+      "Check deployment health",
     );
-    expect(cancelRes.status).toBe(200);
-    expect(await cancelRes.json()).toEqual({ cancelled: true });
 
-    // Cancelling again returns 404
-    const cancelAgain = await fetch(
-      `${handle.url}/api/reminders/${reminder.id}`,
-      {
-        method: "DELETE",
-        headers: { Authorization: ownerAuth },
-      },
+    const cancel = await apiJson<{ cancelled: boolean }>(
+      `/api/reminders/${reminder.id}`,
+      { method: "DELETE" },
     );
-    expect(cancelAgain.status).toBe(404);
+    expect(cancel.status).toBe(200);
+    expect(cancel.body).toEqual({ cancelled: true });
+    expect(
+      (await api(`/api/reminders/${reminder.id}`, { method: "DELETE" })).status,
+    ).toBe(404);
+    expect((await api("/api/reminders/abc", { method: "DELETE" })).status).toBe(
+      400,
+    );
 
-    // Invalid reminder ID returns 400
-    const badReminderId = await fetch(`${handle.url}/api/reminders/abc`, {
+    const del = await apiJson<{ deleted: boolean }>(serverPath, {
       method: "DELETE",
-      headers: { Authorization: ownerAuth },
     });
-    expect(badReminderId.status).toBe(400);
-
-    // Delete MCP server & verify 404 on repeat
-    const deleteRes = await fetch(
-      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}`,
-      {
-        method: "DELETE",
-        headers: { Authorization: ownerAuth },
-      },
-    );
-    expect(deleteRes.status).toBe(200);
-    expect(await deleteRes.json()).toEqual({ deleted: true });
-
-    const deleteAgain = await fetch(
-      `${handle.url}/api/mcp/servers/${encodeURIComponent(created.id)}`,
-      {
-        method: "DELETE",
-        headers: { Authorization: ownerAuth },
-      },
-    );
-    expect(deleteAgain.status).toBe(404);
+    expect(del.status).toBe(200);
+    expect(del.body).toEqual({ deleted: true });
+    expect((await api(serverPath, { method: "DELETE" })).status).toBe(404);
   });
 
   test("handles omitted mcpStore and reminderStore gracefully", async () => {
-    const { handle, ownerAuth } = await startTestAdminServer({
+    const { api, apiJson } = await startTestAdminServer({
       withToolsStores: false,
     });
 
-    const mcpList = await fetch(`${handle.url}/api/mcp/servers`, {
-      headers: { Authorization: ownerAuth },
-    });
+    const mcpList = await apiJson("/api/mcp/servers");
     expect(mcpList.status).toBe(200);
-    expect(await mcpList.json()).toEqual({ servers: [] });
+    expect(mcpList.body).toEqual({ servers: [] });
+    expect(
+      (
+        await api("/api/mcp/servers", {
+          method: "POST",
+          body: { name: "Test", url: "https://mcp.example/v1" },
+        })
+      ).status,
+    ).toBe(503);
 
-    const mcpCreate = await fetch(`${handle.url}/api/mcp/servers`, {
-      method: "POST",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ name: "Test", url: "https://mcp.example/v1" }),
-    });
-    expect(mcpCreate.status).toBe(503);
-
-    const remList = await fetch(`${handle.url}/api/reminders`, {
-      headers: { Authorization: ownerAuth },
-    });
+    const remList = await apiJson("/api/reminders");
     expect(remList.status).toBe(200);
-    expect(await remList.json()).toEqual({ reminders: [] });
-
-    const remCancel = await fetch(`${handle.url}/api/reminders/1`, {
-      method: "DELETE",
-      headers: { Authorization: ownerAuth },
-    });
-    expect(remCancel.status).toBe(503);
+    expect(remList.body).toEqual({ reminders: [] });
+    expect((await api("/api/reminders/1", { method: "DELETE" })).status).toBe(
+      503,
+    );
   });
 
   test("serves GET /api/models/transcription with refresh flag and validates transcriptionModel on PATCH /api/settings", async () => {
@@ -1446,110 +1125,79 @@ describe("createAdminServer", () => {
       },
     ];
 
-    const { handle, settingsStore, ownerAuth } = await startTestAdminServer({
-      loadOpenRouterModels: async () => generalModels,
-      transcriptionModelCatalog: {
-        async getCatalog(opts) {
-          refreshCalls.push(Boolean(opts?.forceRefresh));
-          if (!transcriptionCatalogAvailable) {
-            return {
-              models: [],
-              idSet: new Set<string>(),
-              available: false,
-              cachedAt: null,
-            };
-          }
-          return {
-            models: sttModels,
-            idSet: new Set(sttModels.map((m) => m.id)),
-            available: true,
-            cachedAt: NOW_SEC * 1000,
-          };
+    const { settingsStore, api, apiJson, patchSettings } =
+      await startTestAdminServer({
+        loadOpenRouterModels: async () => generalModels,
+        transcriptionModelCatalog: {
+          async getCatalog(opts) {
+            refreshCalls.push(Boolean(opts?.forceRefresh));
+            return transcriptionCatalogAvailable
+              ? {
+                  models: sttModels,
+                  idSet: new Set(sttModels.map((m) => m.id)),
+                  available: true,
+                  cachedAt: NOW_SEC * 1000,
+                }
+              : {
+                  models: [],
+                  idSet: new Set(),
+                  available: false,
+                  cachedAt: null,
+                };
+          },
         },
-      },
-    });
+      });
 
-    const res = await fetch(`${handle.url}/api/models/transcription`, {
-      headers: { Authorization: ownerAuth },
-    });
+    const res = await apiJson<AdminModelsResponse>("/api/models/transcription");
     expect(res.status).toBe(200);
-    const body = (await res.json()) as AdminModelsResponse;
-    expect(body.available).toBe(true);
-    expect(body.models).toEqual(sttModels);
+    expect(res.body.available).toBe(true);
+    expect(res.body.models).toEqual(sttModels);
 
-    const refreshRes = await fetch(
-      `${handle.url}/api/models/transcription?refresh=1`,
-      { headers: { Authorization: ownerAuth } },
-    );
-    expect(refreshRes.status).toBe(200);
+    expect((await api("/api/models/transcription?refresh=1")).status).toBe(200);
     expect(refreshCalls).toEqual([false, true]);
 
-    // Rejects unknown transcriptionModel when both catalogs are available
-    const badRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ transcriptionModel: "unknown/audio-model" }),
+    const bad = await patchSettings<AdminErrorResponse>({
+      transcriptionModel: "unknown/audio-model",
     });
-    expect(badRes.status).toBe(400);
-    const badBody = (await badRes.json()) as {
-      fieldErrors?: Record<string, string>;
-    };
-    expect(badBody.fieldErrors?.transcriptionModel).toBe(
+    expect(bad.status).toBe(400);
+    expect(bad.body.fieldErrors?.transcriptionModel).toBe(
       "Unknown OpenRouter model ID.",
     );
 
-    // Accepts dedicated STT model + audioEnabled + passiveAudioLookbackCount
-    const sttRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        audioEnabled: false,
-        transcriptionModel: "openai/gpt-4o-mini-transcribe",
-        passiveAudioLookbackCount: 4,
-      }),
+    expect(
+      (
+        await patchSettings({
+          audioEnabled: false,
+          transcriptionModel: "openai/gpt-4o-mini-transcribe",
+          passiveAudioLookbackCount: 4,
+        })
+      ).status,
+    ).toBe(200);
+    expect(settingsStore.get()).toMatchObject({
+      audioEnabled: false,
+      transcriptionModel: "openai/gpt-4o-mini-transcribe",
+      passiveAudioLookbackCount: 4,
     });
-    expect(sttRes.status).toBe(200);
-    expect(settingsStore.get().audioEnabled).toBe(false);
-    expect(settingsStore.get().transcriptionModel).toBe(
-      "openai/gpt-4o-mini-transcribe",
-    );
-    expect(settingsStore.get().passiveAudioLookbackCount).toBe(4);
 
-    // Accepts audio-capable general catalog model
-    const llmRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        transcriptionModel: "google/gemini-3.1-flash-lite",
-      }),
-    });
-    expect(llmRes.status).toBe(200);
+    expect(
+      (
+        await patchSettings({
+          transcriptionModel: "google/gemini-3.1-flash-lite",
+        })
+      ).status,
+    ).toBe(200);
     expect(settingsStore.get().transcriptionModel).toBe(
       "google/gemini-3.1-flash-lite",
     );
 
-    // Falls back to syntax validation when transcription catalog is unavailable
     transcriptionCatalogAvailable = false;
-    const fallbackRes = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        transcriptionModel: "custom/fallback-stt-model",
-      }),
-    });
-    expect(fallbackRes.status).toBe(200);
+    expect(
+      (
+        await patchSettings({
+          transcriptionModel: "custom/fallback-stt-model",
+        })
+      ).status,
+    ).toBe(200);
     expect(settingsStore.get().transcriptionModel).toBe(
       "custom/fallback-stt-model",
     );
@@ -1572,22 +1220,19 @@ describe("createAdminServer", () => {
       },
     };
 
-    const { handle, proactiveStore, ownerAuth, otherUserAuth } =
+    const { proactiveStore, otherUserAuth, api, apiJson, patchSettings } =
       await startTestAdminServer({
         nowMs: () => now,
         proactiveTriggerClient,
       });
 
-    // Unauthenticated & non-owner rejected
-    const unauth = await fetch(`${handle.url}/api/proactive/triggers`);
-    expect(unauth.status).toBe(401);
+    expect((await api("/api/proactive/triggers", { auth: null })).status).toBe(
+      401,
+    );
+    expect(
+      (await api("/api/proactive/triggers", { auth: otherUserAuth })).status,
+    ).toBe(403);
 
-    const forbidden = await fetch(`${handle.url}/api/proactive/triggers`, {
-      headers: { Authorization: otherUserAuth },
-    });
-    expect(forbidden.status).toBe(403);
-
-    // Seed trigger records
     proactiveStore!.record({
       threadKey: "-1001",
       chatId: -1001,
@@ -1644,168 +1289,110 @@ describe("createAdminServer", () => {
       },
     });
 
-    // GET /api/state includes proactiveSummary
-    const stateRes = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(stateRes.status).toBe(200);
-    const state = (await stateRes.json()) as AdminStateResponse;
-    expect(state.proactiveSummary).toEqual({
+    const state = await apiJson<AdminStateResponse>("/api/state");
+    expect(state.status).toBe(200);
+    expect(state.body.proactiveSummary).toEqual({
       configured: true,
       totalEvaluated: 3,
       triggeredCount: 1,
       errorCount: 1,
       lastEvaluatedAt: now,
-      byAction: {
-        react: 0,
-        reply_world: 1,
-        reply_memory: 0,
-        reply_social: 0,
-      },
+      byAction: { react: 0, reply_world: 1, reply_memory: 0, reply_social: 0 },
     });
 
-    // GET /api/proactive/triggers with filters
-    const allRes = await fetch(`${handle.url}/api/proactive/triggers`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(allRes.status).toBe(200);
-    const allBody = (await allRes.json()) as AdminProactiveTriggersResponse;
-    expect(allBody.configured).toBe(true);
-    expect(allBody.health).toEqual({
+    const all = await apiJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+    );
+    expect(all.status).toBe(200);
+    expect(all.body.configured).toBe(true);
+    expect(all.body.health).toEqual({
       configured: true,
       available: true,
       variant: "tiny-v1",
       latencyMs: 7,
       error: null,
     });
-    expect(allBody.triggers.map((t) => t.telegramMessageId)).toEqual([3, 2, 1]);
+    expect(all.body.triggers.map((t) => t.telegramMessageId)).toEqual([
+      3, 2, 1,
+    ]);
 
-    const triggeredRes = await fetch(
-      `${handle.url}/api/proactive/triggers?triggeredOnly=1&limit=10`,
-      { headers: { Authorization: ownerAuth } },
+    const triggered = await apiJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers?triggeredOnly=1&limit=10",
     );
-    const triggeredBody =
-      (await triggeredRes.json()) as AdminProactiveTriggersResponse;
-    expect(triggeredBody.triggers.map((t) => t.telegramMessageId)).toEqual([
+    expect(triggered.body.triggers.map((t) => t.telegramMessageId)).toEqual([
       3, 2,
     ]);
 
-    const threadRes = await fetch(
-      `${handle.url}/api/proactive/triggers?threadKey=-1001&limit=1`,
-      { headers: { Authorization: ownerAuth } },
+    const thread = await apiJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers?threadKey=-1001&limit=1",
     );
-    const threadBody =
-      (await threadRes.json()) as AdminProactiveTriggersResponse;
-    expect(threadBody.triggers.map((t) => t.telegramMessageId)).toEqual([2]);
+    expect(thread.body.triggers.map((t) => t.telegramMessageId)).toEqual([2]);
 
-    // PATCH /api/settings validates proactive keys
-    const badPatch = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        proactiveMode: "active",
-        proactiveReactThreshold: 3,
-      }),
+    const badPatch = await patchSettings<AdminErrorResponse>({
+      proactiveMode: "active",
+      proactiveReactThreshold: 3,
     });
     expect(badPatch.status).toBe(400);
-    const badPatchBody = (await badPatch.json()) as {
-      fieldErrors?: Record<string, string>;
-    };
-    expect(badPatchBody.fieldErrors?.proactiveMode).toBeDefined();
-    expect(badPatchBody.fieldErrors?.proactiveReactThreshold).toBeDefined();
+    expect(badPatch.body.fieldErrors?.proactiveMode).toBeDefined();
+    expect(badPatch.body.fieldErrors?.proactiveReactThreshold).toBeDefined();
 
-    const goodPatch = await fetch(`${handle.url}/api/settings`, {
-      method: "PATCH",
-      headers: {
-        Authorization: ownerAuth,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        proactiveMode: "shadow",
-        proactiveSocialThreshold: 42,
-        proactiveLogSilent: true,
-      }),
+    const goodPatch = await patchSettings({
+      proactiveMode: "shadow",
+      proactiveSocialThreshold: 42,
+      proactiveLogSilent: true,
     });
     expect(goodPatch.status).toBe(200);
-    const goodPatchBody = (await goodPatch.json()) as AdminSettingsResponse;
-    expect(goodPatchBody.settings.proactiveMode).toBe("shadow");
-    expect(goodPatchBody.settings.proactiveSocialThreshold).toBe(42);
-    expect(goodPatchBody.settings.proactiveLogSilent).toBe(true);
-
-    // DELETE /api/proactive/triggers clears log
-    const clearRes = await fetch(`${handle.url}/api/proactive/triggers`, {
-      method: "DELETE",
-      headers: { Authorization: ownerAuth },
+    expect(goodPatch.body.settings).toMatchObject({
+      proactiveMode: "shadow",
+      proactiveSocialThreshold: 42,
+      proactiveLogSilent: true,
     });
-    expect(clearRes.status).toBe(200);
-    const clearBody =
-      (await clearRes.json()) as AdminClearProactiveTriggersResponse;
-    expect(clearBody.cleared).toBe(3);
-    expect(clearBody.summary.totalEvaluated).toBe(0);
-    expect(clearBody.summary.configured).toBe(true);
+
+    const clear = await apiJson<AdminClearProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+      { method: "DELETE" },
+    );
+    expect(clear.status).toBe(200);
+    expect(clear.body.cleared).toBe(3);
+    expect(clear.body.summary.totalEvaluated).toBe(0);
+    expect(clear.body.summary.configured).toBe(true);
   });
 
   test("handles omitted proactiveStore and proactiveTriggerClient gracefully", async () => {
-    const { handle, ownerAuth } = await startTestAdminServer({
+    const { apiJson } = await startTestAdminServer({
       withProactiveStore: false,
     });
 
-    const stateRes = await fetch(`${handle.url}/api/state`, {
-      headers: { Authorization: ownerAuth },
-    });
-    const state = (await stateRes.json()) as AdminStateResponse;
-    expect(state.proactiveSummary).toEqual({
+    const emptySummary = {
       configured: false,
       totalEvaluated: 0,
       triggeredCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
-      byAction: {
-        react: 0,
-        reply_world: 0,
-        reply_memory: 0,
-        reply_social: 0,
-      },
-    });
+      byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },
+    };
 
-    const listRes = await fetch(`${handle.url}/api/proactive/triggers`, {
-      headers: { Authorization: ownerAuth },
-    });
-    expect(listRes.status).toBe(200);
-    const listBody = (await listRes.json()) as AdminProactiveTriggersResponse;
-    expect(listBody.configured).toBe(false);
-    expect(listBody.health).toEqual({
+    const state = await apiJson<AdminStateResponse>("/api/state");
+    expect(state.body.proactiveSummary).toEqual(emptySummary);
+
+    const list = await apiJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+    );
+    expect(list.status).toBe(200);
+    expect(list.body.configured).toBe(false);
+    expect(list.body.health).toEqual({
       configured: false,
       available: false,
       variant: null,
       latencyMs: null,
       error: null,
     });
-    expect(listBody.triggers).toEqual([]);
+    expect(list.body.triggers).toEqual([]);
 
-    const clearRes = await fetch(`${handle.url}/api/proactive/triggers`, {
+    const clear = await apiJson("/api/proactive/triggers", {
       method: "DELETE",
-      headers: { Authorization: ownerAuth },
     });
-    expect(clearRes.status).toBe(200);
-    expect(await clearRes.json()).toEqual({
-      cleared: 0,
-      summary: {
-        configured: false,
-        totalEvaluated: 0,
-        triggeredCount: 0,
-        errorCount: 0,
-        lastEvaluatedAt: null,
-        byAction: {
-          react: 0,
-          reply_world: 0,
-          reply_memory: 0,
-          reply_social: 0,
-        },
-      },
-    });
+    expect(clear.status).toBe(200);
+    expect(clear.body).toEqual({ cleared: 0, summary: emptySummary });
   });
 });

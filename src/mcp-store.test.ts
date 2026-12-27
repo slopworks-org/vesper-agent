@@ -1,8 +1,26 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { McpServerStore, McpValidationError, maskSecret } from "./mcp-store.ts";
+import {
+  type CreateMcpServerInput,
+  McpServerStore,
+  McpValidationError,
+  maskSecret,
+} from "./mcp-store.ts";
 
 const BASE_NOW = 1_750_000_000_000;
+const EXAMPLE_URL = "https://example.com/mcp";
+
+function withStore(
+  fn: (store: McpServerStore, tick: (ms?: number) => number) => void,
+): void {
+  let now = BASE_NOW;
+  const db = new Database(":memory:");
+  try {
+    fn(new McpServerStore(db, () => now), (ms = 0) => (now += ms));
+  } finally {
+    db.close();
+  }
+}
 
 describe("maskSecret", () => {
   test("masks secret strings safely without leaking short values", () => {
@@ -15,11 +33,7 @@ describe("maskSecret", () => {
 
 describe("McpServerStore", () => {
   test("creates, lists, updates (preserving/clearing secrets), records discovery, and summarizes servers", () => {
-    let now = BASE_NOW;
-    const db = new Database(":memory:");
-    try {
-      const store = new McpServerStore(db, () => now);
-
+    withStore((store, tick) => {
       const created = store.create({
         name: "Linear MCP",
         url: "https://mcp.linear.app/sse",
@@ -31,43 +45,41 @@ describe("McpServerStore", () => {
       });
 
       expect(created.id).toMatch(/^linear-mcp-[0-9a-f]{6}$/);
-      expect(created.name).toBe("Linear MCP");
-      expect(created.enabled).toBe(true);
-      expect(created.authHeaderName).toBe("Authorization");
-      expect(created.authHeaderValue).toBe("Bearer secret-token-9876");
-      expect(created.toolList).toEqual(["list_issues", "create_issue"]);
-      expect(created.lastStatus).toBe("unknown");
-      expect(created.cachedTools).toEqual([]);
+      expect(created).toMatchObject({
+        name: "Linear MCP",
+        enabled: true,
+        authHeaderName: "Authorization",
+        authHeaderValue: "Bearer secret-token-9876",
+        toolList: ["list_issues", "create_issue"],
+        lastStatus: "unknown",
+        cachedTools: [],
+      });
 
       // Update without authHeaderValue preserves existing secret
-      now += 1_000;
-      const updated1 = store.update(created.id, {
+      tick(1_000);
+      expect(
+        store.update(created.id, { name: "Linear Prod", timeoutMs: 20_000 }),
+      ).toMatchObject({
         name: "Linear Prod",
         timeoutMs: 20_000,
+        authHeaderValue: "Bearer secret-token-9876",
       });
-      expect(updated1?.name).toBe("Linear Prod");
-      expect(updated1?.timeoutMs).toBe(20_000);
-      expect(updated1?.authHeaderValue).toBe("Bearer secret-token-9876");
 
-      // Clearing authHeaderValue with empty string clears it
-      now += 1_000;
-      const updated2 = store.update(created.id, {
-        authHeaderValue: "",
-      });
-      expect(updated2?.authHeaderValue).toBeNull();
-
-      // Setting a new secret and then clearing authHeaderValue with null
-      const updated3 = store.update(created.id, {
-        authHeaderValue: "Bearer new-secret",
-      });
-      expect(updated3?.authHeaderValue).toBe("Bearer new-secret");
-      const updated4 = store.update(created.id, {
-        authHeaderValue: null,
-      });
-      expect(updated4?.authHeaderValue).toBeNull();
+      // Clearing authHeaderValue with empty string or null clears it
+      tick(1_000);
+      expect(
+        store.update(created.id, { authHeaderValue: "" })?.authHeaderValue,
+      ).toBeNull();
+      expect(
+        store.update(created.id, { authHeaderValue: "Bearer new-secret" })
+          ?.authHeaderValue,
+      ).toBe("Bearer new-secret");
+      expect(
+        store.update(created.id, { authHeaderValue: null })?.authHeaderValue,
+      ).toBeNull();
 
       // Record successful discovery
-      now += 5_000;
+      tick(5_000);
       const discovered = store.recordDiscoveryResult(created.id, {
         ok: true,
         tools: [
@@ -78,9 +90,11 @@ describe("McpServerStore", () => {
           },
         ],
       });
-      expect(discovered?.lastStatus).toBe("ok");
-      expect(discovered?.lastError).toBeNull();
-      expect(discovered?.lastCheckedAt).toBe(now);
+      expect(discovered).toMatchObject({
+        lastStatus: "ok",
+        lastError: null,
+        lastCheckedAt: tick(),
+      });
       expect(discovered?.cachedTools).toHaveLength(1);
 
       // Record failed discovery on a second server
@@ -101,165 +115,108 @@ describe("McpServerStore", () => {
         errorCount: 1,
         cachedToolCount: 1,
       });
-
       expect(store.list()).toHaveLength(2);
       expect(store.delete(second.id)).toBe(true);
       expect(store.delete(second.id)).toBe(false);
       expect(store.getById(second.id)).toBeNull();
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("validates input fields and throws McpValidationError", () => {
-    const db = new Database(":memory:");
-    try {
-      const store = new McpServerStore(db, () => BASE_NOW);
-
-      expect(() =>
-        store.create({ name: "   ", url: "https://example.com/mcp" }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
-          name: "x".repeat(81),
-          url: "https://example.com/mcp",
-        }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({ name: "Bad Proto", url: "ftp://example.com/mcp" }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
-          name: "Creds",
-          url: "https://user:pass@example.com/mcp",
-        }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
-          name: "Low Timeout",
-          url: "https://example.com/mcp",
-          timeoutMs: 500,
-        }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
-          name: "High Timeout",
-          url: "https://example.com/mcp",
-          timeoutMs: 120_000,
-        }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
+    withStore((store) => {
+      const invalidCases: CreateMcpServerInput[] = [
+        { name: "   ", url: EXAMPLE_URL },
+        { name: "x".repeat(81), url: EXAMPLE_URL },
+        { name: "Bad Proto", url: "ftp://example.com/mcp" },
+        { name: "Creds", url: "https://user:pass@example.com/mcp" },
+        { name: "Low Timeout", url: EXAMPLE_URL, timeoutMs: 500 },
+        { name: "High Timeout", url: EXAMPLE_URL, timeoutMs: 120_000 },
+        {
           name: "Bad Header",
-          url: "https://example.com/mcp",
+          url: EXAMPLE_URL,
           authHeaderName: "Invalid Header!",
-        }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
+        },
+        {
           name: "Missing Header Name",
-          url: "https://example.com/mcp",
+          url: EXAMPLE_URL,
           authHeaderValue: "secret",
-        }),
-      ).toThrow(McpValidationError);
-
-      expect(() =>
-        store.create({
+        },
+        {
           name: "Too Many Tools",
-          url: "https://example.com/mcp",
+          url: EXAMPLE_URL,
           toolList: Array.from({ length: 101 }, (_, i) => `tool_${i}`),
-        }),
-      ).toThrow(McpValidationError);
-
-      const reservedHeaders = [
-        "host",
-        "Host",
-        "Content-Length",
-        "Transfer-Encoding",
-        "Connection",
-        "Content-Type",
-        "Accept",
-        "Mcp-Session-Id",
-        "MCP-Protocol-Version",
+        },
+        ...[
+          "host",
+          "Host",
+          "Content-Length",
+          "Transfer-Encoding",
+          "Connection",
+          "Content-Type",
+          "Accept",
+          "Mcp-Session-Id",
+          "MCP-Protocol-Version",
+        ].map((authHeaderName) => ({
+          name: "Reserved Header",
+          url: EXAMPLE_URL,
+          authHeaderName,
+          authHeaderValue: "secret",
+        })),
       ];
-      for (const headerName of reservedHeaders) {
-        expect(() =>
-          store.create({
-            name: "Reserved Header",
-            url: "https://example.com/mcp",
-            authHeaderName: headerName,
-            authHeaderValue: "secret",
-          }),
-        ).toThrow(McpValidationError);
+      for (const input of invalidCases) {
+        expect(() => store.create(input)).toThrow(McpValidationError);
       }
 
-      const validServer = store.create({
-        name: "Valid Server",
-        url: "https://example.com/mcp",
-      });
+      const valid = store.create({ name: "Valid Server", url: EXAMPLE_URL });
       expect(() =>
-        store.update(validServer.id, {
+        store.update(valid.id, {
           authHeaderName: "content-type",
           authHeaderValue: "text/plain",
         }),
       ).toThrow(McpValidationError);
-    } finally {
-      db.close();
-    }
+    });
   });
 
   test("resets cached discovery state when server URL changes, but preserves it on non-URL updates", () => {
-    let now = BASE_NOW;
-    const db = new Database(":memory:");
-    try {
-      const store = new McpServerStore(db, () => now);
+    withStore((store, tick) => {
       const server = store.create({
         name: "Docs MCP",
         url: "https://mcp-a.example.com/rpc",
       });
 
-      now += 1_000;
+      tick(1_000);
       store.recordDiscoveryResult(server.id, {
         ok: true,
         tools: [{ name: "search_docs", description: "Search docs" }],
       });
 
       // Updating name or passing the same URL preserves cached discovery
-      now += 1_000;
+      tick(1_000);
       const sameUrl = store.update(server.id, {
         name: "Docs MCP Renamed",
         url: "https://mcp-a.example.com/rpc",
       });
-      expect(sameUrl?.lastStatus).toBe("ok");
-      expect(sameUrl?.lastCheckedAt).toBe(BASE_NOW + 1_000);
+      expect(sameUrl).toMatchObject({
+        lastStatus: "ok",
+        lastCheckedAt: BASE_NOW + 1_000,
+      });
       expect(sameUrl?.cachedTools).toHaveLength(1);
 
       // Record an error state too so we verify lastError is cleared on URL change
-      now += 1_000;
-      store.recordDiscoveryResult(server.id, {
-        ok: false,
-        error: "HTTP 502",
-      });
+      tick(1_000);
+      store.recordDiscoveryResult(server.id, { ok: false, error: "HTTP 502" });
 
       // Changing the URL resets cached tools, status, error, and lastCheckedAt
-      now += 1_000;
-      const moved = store.update(server.id, {
+      tick(1_000);
+      expect(
+        store.update(server.id, { url: "https://mcp-b.example.com/rpc" }),
+      ).toMatchObject({
         url: "https://mcp-b.example.com/rpc",
+        cachedTools: [],
+        lastStatus: "unknown",
+        lastError: null,
+        lastCheckedAt: null,
       });
-      expect(moved?.url).toBe("https://mcp-b.example.com/rpc");
-      expect(moved?.cachedTools).toEqual([]);
-      expect(moved?.lastStatus).toBe("unknown");
-      expect(moved?.lastError).toBeNull();
-      expect(moved?.lastCheckedAt).toBeNull();
-    } finally {
-      db.close();
-    }
+    });
   });
 });
