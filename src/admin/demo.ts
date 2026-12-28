@@ -8,7 +8,10 @@ import {
   KarmaStore,
 } from "../karma-store.ts";
 import { McpServerStore } from "../mcp-store.ts";
-import { ProactiveTriggerStore } from "../proactive-store.ts";
+import {
+  type ProactiveTriggerOutcome,
+  ProactiveTriggerStore,
+} from "../proactive-store.ts";
 import type {
   ProactiveAction,
   ProactiveTriggerClient,
@@ -320,7 +323,7 @@ function seedDemoData(
       "Keep replies crisp, direct, and grounded in what the group actually discussed. Use concise bullet points when summarizing action items.",
     allowedChatIds: [-1002145980112, -1002145980205],
     allowedUserIds: [201_100_001, 201_100_002, 201_100_003],
-    proactiveMode: "shadow",
+    proactiveMode: "live",
   });
 
   const users = {
@@ -555,22 +558,25 @@ Liam|eng|mild|provocation|0.78|4d|try reading the thread first
     dueAt: now + parseDurationMs("26h"),
   });
 
-  // Realistic proactive trigger log records across all 5 actions
+  // Realistic proactive trigger log records showcasing live outcomes & badges
   for (const [
     t,
     msgId,
     sender,
     action,
+    outcome,
+    reason,
     probs,
     lat,
     ago,
     excerpt,
   ] of parseTable(`
-eng|501|Maya|reply_world|0.12,0.78,0.18,0.09|41|3m|Does SQLite WAL mode auto-checkpoint during long read transactions, or should we tune wal_autocheckpoint?
-eng|502|Liam|reply_memory|0.08,0.22,0.71,0.05|36|14m|Wait, what prompt cache key format did we settle on last week for compacted threads?
-design|503|Elena|react|0.64,0.06,0.04,0.27|33|28m|Just hit zero layout shift across all 12 screens in dark mode!
-design|504|Noah|reply_social|0.34,0.09,0.03,0.56|39|52m|Deploying on a Friday evening with zero coffee left, wish me luck
-ops|505|Maya|silent|0.19,0.04,0.07,0.11|29|95m|Sounds good, moving the ticket to Done.
+eng|501|Maya|reply_world|acted||0.12,0.78,0.18,0.09|41|3m|Does SQLite WAL mode auto-checkpoint during long read transactions, or should we tune wal_autocheckpoint?
+design|502|Elena|react|acted|🔥|0.64,0.06,0.04,0.27|33|11m|Just hit zero layout shift across all 12 screens in dark mode!
+design|503|Noah|reply_social|vetoed|LLM chose to stay silent|0.34,0.09,0.03,0.56|39|24m|Deploying on a Friday evening with zero coffee left, wish me luck
+design|504|Elena|react|cooldown|React cooldown (12m left)|0.58,0.05,0.03,0.19|31|36m|Finally green on CI too!
+eng|505|Liam|reply_memory|shadow||0.08,0.22,0.71,0.05|36|52m|Wait, what prompt cache key format did we settle on last week for compacted threads?
+ops|506|Maya|silent|silent||0.19,0.04,0.07,0.11|29|95m|Sounds good, moving the ticket to Done.
 `)) {
     const info = threads[t as DemoThread];
     const [react, reply_world, reply_memory, reply_social] = probs!
@@ -587,7 +593,8 @@ ops|505|Maya|silent|0.19,0.04,0.07,0.11|29|95m|Sounds good, moving the ticket to
       senderName: sender!,
       messageExcerpt: excerpt!,
       action: act,
-      outcome: act === "silent" ? "silent" : "shadow",
+      outcome: outcome as ProactiveTriggerOutcome,
+      reason: reason || null,
       probabilities: {
         react: react!,
         reply_world: reply_world!,

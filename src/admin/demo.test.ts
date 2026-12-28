@@ -213,13 +213,14 @@ describe("startDemoAdminServer", () => {
     expect(reminders.status).toBe(200);
     expect(reminders.body.reminders).toHaveLength(2);
 
-    expect(state.settings.proactiveMode).toBe("shadow");
+    expect(state.settings.proactiveMode).toBe("live");
     expect(state.proactiveSummary).toMatchObject({
       configured: true,
-      totalEvaluated: 5,
-      triggeredCount: 4,
+      totalEvaluated: 6,
+      triggeredCount: 5,
+      actedCount: 2,
       errorCount: 0,
-      byAction: { react: 1, reply_world: 1, reply_memory: 1, reply_social: 1 },
+      byAction: { react: 2, reply_world: 1, reply_memory: 1, reply_social: 1 },
     });
 
     const proactive = await getJson<AdminProactiveTriggersResponse>(
@@ -234,14 +235,16 @@ describe("startDemoAdminServer", () => {
       latencyMs: 38,
       error: null,
     });
-    expect(proactive.body.triggers).toHaveLength(5);
-    expect(proactive.body.triggers.map((t) => t.action)).toEqual([
-      "reply_world",
-      "reply_memory",
-      "react",
-      "reply_social",
-      "silent",
+    expect(proactive.body.triggers).toHaveLength(6);
+    expect(proactive.body.triggers.map((t) => [t.action, t.outcome])).toEqual([
+      ["reply_world", "acted"],
+      ["react", "acted"],
+      ["reply_social", "vetoed"],
+      ["react", "cooldown"],
+      ["reply_memory", "shadow"],
+      ["silent", "silent"],
     ]);
+    expect(proactive.body.triggers[1]?.reason).toBe("🔥");
   });
 
   test("supports empty mode with zero threads, zero known users, and empty allowlists", async () => {
@@ -282,6 +285,7 @@ describe("startDemoAdminServer", () => {
       configured: false,
       totalEvaluated: 0,
       triggeredCount: 0,
+      actedCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
       byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },

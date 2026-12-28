@@ -9,7 +9,7 @@ export type ProactiveAction =
 
 export type ProactiveActiveAction = Exclude<ProactiveAction, "silent">;
 
-export type ProactiveMode = "off" | "shadow";
+export type ProactiveMode = "off" | "shadow" | "live";
 
 export interface ProactiveProbabilities {
   react: number;

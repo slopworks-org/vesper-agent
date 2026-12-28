@@ -38,6 +38,26 @@ function getTriggerBadge(item: AdminProactiveTriggerRecord): {
   }
 }
 
+function getOutcomeBadge(
+  item: AdminProactiveTriggerRecord,
+): { label: string; className: string } | null {
+  switch (item.outcome) {
+    case "acted":
+      return { label: "Acted", className: "tg-pill tg-pill--ok" };
+    case "vetoed":
+      return { label: "Vetoed", className: "tg-pill tg-pill--warn" };
+    case "cooldown":
+      return { label: "Cooldown", className: "tg-pill tg-pill--warn" };
+    case "shadow":
+      return { label: "Shadow", className: "tg-pill tg-pill--muted" };
+    case "skipped":
+      return { label: "Skipped", className: "tg-pill tg-pill--muted" };
+    case "silent":
+    case "error":
+      return null;
+  }
+}
+
 function formatTriggerContextSummary(
   item: AdminProactiveTriggerRecord,
 ): string {
@@ -174,7 +194,7 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
         createRadioRow({
           label: "Shadow Mode",
           subtitle:
-            "Evaluates group messages and logs trigger decisions without sending replies or reactions.",
+            "Evaluates group messages and logs trigger decisions without acting.",
           selected: draft.proactiveMode === "shadow",
           onSelect: () => {
             if (draft.proactiveMode !== "shadow") {
@@ -182,11 +202,21 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
             }
           },
         }),
+        createRadioRow({
+          label: "Live Mode",
+          subtitle: "Sends reactions and proactive replies",
+          selected: draft.proactiveMode === "live",
+          onSelect: () => {
+            if (draft.proactiveMode !== "live") {
+              ctx.updateDraft("proactiveMode", "live", { rerender: true });
+            }
+          },
+        }),
       ],
       errorKeys: ["proactiveMode"],
       errorFooter: ctx.errors.proactiveMode,
       footer:
-        "Shadow Mode lets you calibrate thresholds on real group chats before enabling live participation.",
+        "Shadow Mode lets you calibrate thresholds on real group chats before enabling Live Mode.",
     }),
   );
 
@@ -270,7 +300,9 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
       value:
         proactiveSummary.totalEvaluated === 0
           ? "None yet"
-          : `${proactiveSummary.triggeredCount} triggered · ${proactiveSummary.totalEvaluated} logged`,
+          : proactiveSummary.actedCount > 0
+            ? `${proactiveSummary.actedCount} acted · ${proactiveSummary.triggeredCount} triggered · ${proactiveSummary.totalEvaluated} logged`
+            : `${proactiveSummary.triggeredCount} triggered · ${proactiveSummary.totalEvaluated} logged`,
     }),
   );
 
@@ -341,6 +373,49 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
         errorFooter: firstError(ctx.errors, headErrorKeys),
         footer:
           "Higher thresholds make the bot quieter. All four scores are always logged for threshold tuning.",
+      }),
+    );
+
+    const cooldownErrorKeys = [
+      "proactiveReactCooldownMinutes",
+      "proactiveReplyCooldownMinutes",
+    ] as const;
+
+    container.appendChild(
+      createSection({
+        header: "Cooldowns",
+        rows: [
+          createStepperRow({
+            label: "React Cooldown",
+            value: draft.proactiveReactCooldownMinutes,
+            min: 0,
+            max: 1440,
+            step: 5,
+            suffix: "m",
+            onChange: (next) => {
+              ctx.updateDraft("proactiveReactCooldownMinutes", next, {
+                rerender: true,
+              });
+            },
+          }),
+          createStepperRow({
+            label: "Reply Cooldown",
+            value: draft.proactiveReplyCooldownMinutes,
+            min: 0,
+            max: 1440,
+            step: 5,
+            suffix: "m",
+            onChange: (next) => {
+              ctx.updateDraft("proactiveReplyCooldownMinutes", next, {
+                rerender: true,
+              });
+            },
+          }),
+        ],
+        errorKeys: cooldownErrorKeys,
+        errorFooter: firstError(ctx.errors, cooldownErrorKeys),
+        footer:
+          "Minimum gap per chat in Live mode between proactive reactions or replies (0 = no cooldown).",
       }),
     );
 
@@ -425,6 +500,12 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
       const left = el("span", "tg-karma-event-left");
       const badge = getTriggerBadge(item);
       left.appendChild(el("span", badge.className, badge.label));
+      const outcomeBadge = getOutcomeBadge(item);
+      if (outcomeBadge) {
+        left.appendChild(
+          el("span", outcomeBadge.className, outcomeBadge.label),
+        );
+      }
       left.appendChild(el("span", "", formatTriggerContextSummary(item)));
 
       meta.append(left, el("span", "", formatRelativeTime(item.createdAt)));
@@ -436,6 +517,10 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
           : item.messageExcerpt;
       if (bodyText) {
         entry.appendChild(el("div", "tg-event-body", bodyText));
+      }
+
+      if (item.outcome !== "error" && item.reason) {
+        entry.appendChild(el("div", "tg-proactive-reason", item.reason));
       }
 
       entry.appendChild(createScoresLine(item));

@@ -1295,6 +1295,7 @@ describe("createAdminServer", () => {
       configured: true,
       totalEvaluated: 3,
       triggeredCount: 1,
+      actedCount: 0,
       errorCount: 1,
       lastEvaluatedAt: now,
       byAction: { react: 0, reply_world: 1, reply_memory: 0, reply_social: 0 },
@@ -1337,14 +1338,18 @@ describe("createAdminServer", () => {
     expect(badPatch.body.fieldErrors?.proactiveReactThreshold).toBeDefined();
 
     const goodPatch = await patchSettings({
-      proactiveMode: "shadow",
+      proactiveMode: "live",
       proactiveSocialThreshold: 42,
+      proactiveReactCooldownMinutes: 20,
+      proactiveReplyCooldownMinutes: 45,
       proactiveLogSilent: true,
     });
     expect(goodPatch.status).toBe(200);
     expect(goodPatch.body.settings).toMatchObject({
-      proactiveMode: "shadow",
+      proactiveMode: "live",
       proactiveSocialThreshold: 42,
+      proactiveReactCooldownMinutes: 20,
+      proactiveReplyCooldownMinutes: 45,
       proactiveLogSilent: true,
     });
 
@@ -1367,6 +1372,7 @@ describe("createAdminServer", () => {
       configured: false,
       totalEvaluated: 0,
       triggeredCount: 0,
+      actedCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
       byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },

@@ -772,13 +772,15 @@ describe("RuntimeSettingsStore", () => {
       expect(DEFAULT_RUNTIME_SETTINGS).toMatchObject({
         proactiveMode: "off",
         proactiveReactEnabled: true,
-        proactiveReactThreshold: 40,
+        proactiveReactThreshold: 35,
         proactiveWorldEnabled: true,
         proactiveWorldThreshold: 50,
         proactiveMemoryEnabled: true,
         proactiveMemoryThreshold: 40,
         proactiveSocialEnabled: true,
         proactiveSocialThreshold: 35,
+        proactiveReactCooldownMinutes: 15,
+        proactiveReplyCooldownMinutes: 30,
         proactiveLogSilent: false,
       });
       expect(store.getSnapshot().overriddenKeys).toEqual([]);
@@ -796,6 +798,12 @@ describe("RuntimeSettingsStore", () => {
         ["proactiveWorldThreshold", 50.5],
         ["proactiveMemoryThreshold", 0],
         ["proactiveSocialThreshold", "35"],
+        ["proactiveReactCooldownMinutes", -1],
+        ["proactiveReactCooldownMinutes", 1441],
+        ["proactiveReactCooldownMinutes", 10.5],
+        ["proactiveReplyCooldownMinutes", -5],
+        ["proactiveReplyCooldownMinutes", 2000],
+        ["proactiveReplyCooldownMinutes", "30"],
       ] as const) {
         expect(
           store.validatePatch({ [key]: val }).fieldErrors[key],
@@ -803,7 +811,7 @@ describe("RuntimeSettingsStore", () => {
       }
 
       const updated = store.update({
-        proactiveMode: "shadow",
+        proactiveMode: "live",
         proactiveReactEnabled: false,
         proactiveReactThreshold: 5,
         proactiveWorldEnabled: false,
@@ -812,9 +820,12 @@ describe("RuntimeSettingsStore", () => {
         proactiveMemoryThreshold: 55,
         proactiveSocialEnabled: false,
         proactiveSocialThreshold: 60,
+        proactiveReactCooldownMinutes: 0,
+        proactiveReplyCooldownMinutes: 1440,
         proactiveLogSilent: true,
       });
-      expect(updated.overriddenKeys).toHaveLength(10);
+      expect(updated.overriddenKeys).toHaveLength(12);
+      expect(updated.settings.proactiveMode).toBe("live");
 
       const reloaded = new RuntimeSettingsStore(db);
       expect(reloaded.get()).toEqual(updated.settings);
@@ -825,9 +836,11 @@ describe("RuntimeSettingsStore", () => {
       const partial = reloaded.reset([
         "proactiveMode",
         "proactiveSocialThreshold",
+        "proactiveReactCooldownMinutes",
       ]);
       expect(partial.settings.proactiveMode).toBe("off");
       expect(partial.settings.proactiveSocialThreshold).toBe(35);
+      expect(partial.settings.proactiveReactCooldownMinutes).toBe(15);
       expect(partial.overriddenKeys).not.toContain("proactiveMode");
       expect(partial.overriddenKeys).toContain("proactiveLogSilent");
 

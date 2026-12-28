@@ -560,6 +560,7 @@ export async function createAdminServer(
     ...(options.proactiveStore?.getSummary() ?? {
       totalEvaluated: 0,
       triggeredCount: 0,
+      actedCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
       byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },

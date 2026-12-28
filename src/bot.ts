@@ -38,7 +38,19 @@ import {
 } from "./karma-store.ts";
 import { type LogFields, type Logger, serializeError } from "./log.ts";
 import { MediaGroupBuffer } from "./media-group-buffer.ts";
-import type { ProactiveTriggerStore } from "./proactive-store.ts";
+import {
+  buildProactiveReactionPrompt,
+  buildProactiveReplyGuidance,
+  formatProactiveCooldownReason,
+  isProactiveSkipResponse,
+  parseReactionChoice,
+  type ProactiveCooldownCategory,
+  type ProactiveReplyAction,
+} from "./proactive-live.ts";
+import type {
+  ProactiveTriggerOutcome,
+  ProactiveTriggerStore,
+} from "./proactive-store.ts";
 import {
   buildHydratedProactiveWindowMessages,
   getProactivePreFilterSkipReason,
@@ -173,9 +185,12 @@ export interface CreateBotOptions {
   proactiveTriggerClient?: ProactiveTriggerClient | undefined;
   proactiveStore?: ProactiveTriggerStore | undefined;
   maxConcurrentProactiveEvals?: number | undefined;
+  proactiveReplyDebounceMs?: number | undefined;
+  nowMs?: (() => number) | undefined;
 }
 
 const DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS = 2;
+const DEFAULT_PROACTIVE_REPLY_DEBOUNCE_MS = 20_000;
 const DEFAULT_IMAGE_PREFETCH_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_IMAGE_PREFETCH_CONCURRENCY = 2;
 
@@ -535,12 +550,17 @@ interface PendingProactiveEvaluation {
   chatTitle: string | undefined;
   senderId: number | undefined;
   senderName: string;
+  botId: number;
+  botUsername: string | undefined;
+  targetEventSeq: number | null;
+  targetEventSeqs: readonly number[];
   targetMessage: ProactiveWindowMessage;
   windowSnapshot: ProactiveWindowMessage[];
   settings: RuntimeSettings;
 }
 
 interface BotRuntime {
+  bot: Bot;
   agent: Agent;
   store: ChatThreadStore;
   downloader: ImageDownloader;
@@ -560,7 +580,12 @@ interface BotRuntime {
   inFlightProactiveEvaluations: number;
   inFlightProactiveThreads: Set<string>;
   pendingProactiveEvaluations: Map<string, PendingProactiveEvaluation>;
+  activeProactiveAborts: Map<string, AbortController>;
+  lastProactiveReactAt: Map<string, number>;
+  lastProactiveReplyAt: Map<string, number>;
+  proactiveReplyDebounceMs: number;
   maxConcurrentProactiveEvals: number;
+  stopping: boolean;
   threadCoordinator: ThreadSteeringCoordinator<ThreadQueueItem>;
   shouldDetachUpdates: () => boolean;
 }
@@ -1840,6 +1865,7 @@ function resolveReplyCandidate(
     senderName: string;
     chatTitle: string | undefined;
     botId: number;
+    botUsername: string | undefined;
     primaryVoice?: ExtractedVoiceMetadata | null | undefined;
   };
 
@@ -1857,6 +1883,7 @@ function resolveReplyCandidate(
       senderName: item.senderName,
       chatTitle: item.chatTitle,
       botId: item.ctx.me.id,
+      botUsername: item.ctx.me.username,
       primaryVoice: item.primaryVoice,
     };
   } else {
@@ -1892,6 +1919,7 @@ function resolveReplyCandidate(
       senderName: rep.senderName,
       chatTitle: getChatTitle(rep.message.chat),
       botId: rep.ctx.me.id,
+      botUsername: rep.ctx.me.username,
     };
   }
 
@@ -2133,10 +2161,555 @@ function recordProactiveIncomingMessage(
   );
 }
 
-async function runProactiveShadowEvaluation(
+function isProactiveActiveMode(
+  mode: RuntimeSettings["proactiveMode"],
+): boolean {
+  return mode === "shadow" || mode === "live";
+}
+
+function getProactiveNowMs(runtime: BotRuntime): number {
+  return (runtime.options.nowMs ?? Date.now)();
+}
+
+function getLastProactiveActedAt(
   runtime: BotRuntime,
-  params: Omit<PendingProactiveEvaluation, "epoch">,
+  threadKey: string,
+  category: ProactiveCooldownCategory,
+): number | null {
+  const map =
+    category === "react"
+      ? runtime.lastProactiveReactAt
+      : runtime.lastProactiveReplyAt;
+  const inMemory = map.get(threadKey);
+  if (inMemory !== undefined) return inMemory;
+  return (
+    runtime.options.proactiveStore?.getLastActedAt(threadKey, category) ?? null
+  );
+}
+
+function getProactiveCooldownRemainingMs(
+  runtime: BotRuntime,
+  threadKey: string,
+  category: ProactiveCooldownCategory,
+  settings: RuntimeSettings,
+  nowMs: number,
+): number {
+  const cooldownMinutes =
+    category === "react"
+      ? settings.proactiveReactCooldownMinutes
+      : settings.proactiveReplyCooldownMinutes;
+  if (cooldownMinutes <= 0) return 0;
+  const lastActedAt = getLastProactiveActedAt(runtime, threadKey, category);
+  if (lastActedAt === null) return 0;
+  const remaining = lastActedAt + cooldownMinutes * 60_000 - nowMs;
+  return remaining > 0 ? remaining : 0;
+}
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function buildToolExecutionContext(
+  runtime: BotRuntime,
+  params: {
+    threadKey: string;
+    chatId: number;
+    topicId: number | null;
+    messageId: number;
+    senderId: number | undefined;
+    senderName: string | undefined;
+  },
+): ToolExecutionContext {
+  const ownerId = runtime.options.ownerId ?? runtime.options.admin?.ownerId;
+  return {
+    threadKey: params.threadKey,
+    chatId: params.chatId,
+    topicId: params.topicId,
+    messageId: params.messageId,
+    ...(params.senderId !== undefined ? { senderId: params.senderId } : {}),
+    ...(params.senderName !== undefined
+      ? { senderName: params.senderName }
+      : {}),
+    isOwner: ownerId !== undefined && params.senderId === ownerId,
+  };
+}
+
+interface PrefixRollbackGuard {
+  captureAndCommit(
+    snapshotEpoch: number,
+    pendingCommit?: (() => void) | undefined,
+  ): void;
+  markCommitted(): void;
+  markPersisted(): void;
+  rollbackIfNeeded(): void;
+}
+
+function createPrefixRollbackGuard(
+  runtime: BotRuntime,
+  threadKey: string,
+): PrefixRollbackGuard {
+  let prefixCommitted = false;
+  let assistantPersisted = false;
+  let preTurnPrefixScopeKey: string | undefined;
+  let preTurnPrefixScope: ReturnType<ImagePromptPrefixCache["snapshotScope"]>;
+  let preTurnPromptPrefix: PromptPrefixThreadSnapshot | undefined;
+  let promptPrefixSnapshotted = false;
+
+  return {
+    captureAndCommit(snapshotEpoch, pendingCommit) {
+      preTurnPrefixScopeKey = `${threadKey}:${snapshotEpoch}`;
+      preTurnPrefixScope = runtime.imagePrefixCache.snapshotScope(
+        preTurnPrefixScopeKey,
+      );
+      preTurnPromptPrefix =
+        runtime.options.prefixGuard?.snapshotThread(threadKey);
+      promptPrefixSnapshotted = true;
+      if (pendingCommit) {
+        pendingCommit();
+        prefixCommitted = true;
+      }
+    },
+    markCommitted() {
+      prefixCommitted = true;
+    },
+    markPersisted() {
+      assistantPersisted = true;
+    },
+    rollbackIfNeeded() {
+      if (assistantPersisted) return;
+      if (prefixCommitted && preTurnPrefixScopeKey !== undefined) {
+        runtime.imagePrefixCache.restoreScope(
+          preTurnPrefixScopeKey,
+          preTurnPrefixScope,
+        );
+        prefixCommitted = false;
+      }
+      if (promptPrefixSnapshotted) {
+        runtime.options.prefixGuard?.restoreThread(
+          threadKey,
+          preTurnPromptPrefix,
+        );
+        promptPrefixSnapshotted = false;
+      }
+    },
+  };
+}
+
+async function resolvePromptMessagesForProactive(
+  runtime: BotRuntime,
+  params: {
+    threadKey: string;
+    snapshotEpoch: number;
+    messages: Parameters<typeof resolvePromptMessagesForAgent>[0];
+    pinnedTelegramMessageIds: ReadonlySet<number>;
+    pinnedEventSeqs: ReadonlySet<number>;
+    onPrefixCommit: (commit: () => void) => void;
+  },
+): Promise<AgentMessage[]> {
+  const mediaSettings = getEffectiveMediaSettings(runtime.options);
+  return await resolvePromptMessagesForAgent(params.messages, {
+    downloader: runtime.downloader,
+    pinnedTelegramMessageIds:
+      params.pinnedTelegramMessageIds.size > 0
+        ? params.pinnedTelegramMessageIds
+        : undefined,
+    pinnedEventSeqs:
+      params.pinnedEventSeqs.size > 0 ? params.pinnedEventSeqs : undefined,
+    maxImagesPerRequest: mediaSettings.maxImagesPerRequest,
+    maxTotalImageBytesPerRequest: mediaSettings.maxTotalImageBytesPerRequest,
+    imagesEnabled: mediaSettings.imagesEnabled,
+    imageDetail: mediaSettings.imageDetail,
+    prefixCache: runtime.imagePrefixCache,
+    prefixScopeKey: `${params.threadKey}:${params.snapshotEpoch}`,
+    onPrefixCommit: params.onPrefixCommit,
+  });
+}
+
+interface ProactiveConcurrencySlot {
+  releaseForSleep(): void;
+  reacquireAfterSleep(): void;
+}
+
+async function executeProactiveLiveReact(
+  runtime: BotRuntime,
+  params: PendingProactiveEvaluation,
+  recordLiveOutcome: (
+    outcome: ProactiveTriggerOutcome,
+    reason: string | null,
+  ) => void,
 ): Promise<void> {
+  if (runtime.stopping) return;
+  const now = getProactiveNowMs(runtime);
+  const remainingMs = getProactiveCooldownRemainingMs(
+    runtime,
+    params.threadKey,
+    "react",
+    params.settings,
+    now,
+  );
+  if (remainingMs > 0) {
+    recordLiveOutcome(
+      "cooldown",
+      formatProactiveCooldownReason("react", remainingMs),
+    );
+    return;
+  }
+
+  if (!runtime.agent.pickReaction) {
+    recordLiveOutcome("skipped", "Reaction picker unavailable");
+    return;
+  }
+
+  if (runtime.stopping) return;
+  const rawChoice = await runtime.agent.pickReaction({
+    threadKey: params.threadKey,
+    prompt: buildProactiveReactionPrompt(
+      params.windowSnapshot,
+      params.targetMessage,
+    ),
+  });
+  if (runtime.stopping) return;
+  const emoji = rawChoice !== null ? parseReactionChoice(rawChoice) : null;
+  if (!emoji) {
+    recordLiveOutcome("vetoed", "No fitting reaction");
+    return;
+  }
+
+  await runtime.withThreadLock(params.threadKey, async () => {
+    if (runtime.stopping) return;
+    const latestSettings =
+      runtime.options.settingsStore?.get() ?? DEFAULT_RUNTIME_SETTINGS;
+    if (latestSettings.proactiveMode !== "live") {
+      recordLiveOutcome("skipped", "Proactive live mode disabled");
+      return;
+    }
+    if (!areRepliesEnabled(runtime.options)) {
+      recordLiveOutcome("skipped", "Replies disabled");
+      return;
+    }
+    if (runtime.store.getThreadEpoch(params.threadKey) !== params.epoch) {
+      recordLiveOutcome("skipped", "Thread cleared");
+      return;
+    }
+    const lockNow = getProactiveNowMs(runtime);
+    const lockRemainingMs = getProactiveCooldownRemainingMs(
+      runtime,
+      params.threadKey,
+      "react",
+      latestSettings,
+      lockNow,
+    );
+    if (lockRemainingMs > 0) {
+      recordLiveOutcome(
+        "cooldown",
+        formatProactiveCooldownReason("react", lockRemainingMs),
+      );
+      return;
+    }
+
+    await runtime.bot.api.setMessageReaction(
+      params.chatId,
+      params.targetMessage.msgId,
+      [{ type: "emoji", emoji }],
+    );
+    runtime.lastProactiveReactAt.set(params.threadKey, lockNow);
+    recordLiveOutcome("acted", emoji);
+  });
+}
+
+async function executeProactiveLiveReply(
+  runtime: BotRuntime,
+  params: PendingProactiveEvaluation,
+  effectiveAction: ProactiveReplyAction,
+  concurrencySlot: ProactiveConcurrencySlot,
+  recordLiveOutcome: (
+    outcome: ProactiveTriggerOutcome,
+    reason: string | null,
+  ) => void,
+): Promise<void> {
+  if (runtime.stopping) return;
+  const { logger } = runtime.options;
+  const now = getProactiveNowMs(runtime);
+  const remainingMs = getProactiveCooldownRemainingMs(
+    runtime,
+    params.threadKey,
+    "reply",
+    params.settings,
+    now,
+  );
+  if (remainingMs > 0) {
+    recordLiveOutcome(
+      "cooldown",
+      formatProactiveCooldownReason("reply", remainingMs),
+    );
+    return;
+  }
+
+  const debounceMs = runtime.proactiveReplyDebounceMs;
+  if (
+    (effectiveAction === "reply_world" || effectiveAction === "reply_memory") &&
+    debounceMs > 0
+  ) {
+    if (runtime.stopping) return;
+    const controller = new AbortController();
+    runtime.activeProactiveAborts.set(params.threadKey, controller);
+    let completed: boolean;
+    concurrencySlot.releaseForSleep();
+    try {
+      completed = await sleepWithSignal(debounceMs, controller.signal);
+    } finally {
+      if (runtime.activeProactiveAborts.get(params.threadKey) === controller) {
+        runtime.activeProactiveAborts.delete(params.threadKey);
+      }
+      concurrencySlot.reacquireAfterSleep();
+    }
+    if (runtime.stopping) return;
+    if (runtime.pendingProactiveEvaluations.has(params.threadKey)) {
+      logger?.debug("proactive_live_superseded_debounce", {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        messageId: params.targetMessage.msgId,
+        action: effectiveAction,
+      });
+      return;
+    }
+    if (!completed) {
+      logger?.debug("proactive_live_aborted_debounce", {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        messageId: params.targetMessage.msgId,
+        action: effectiveAction,
+      });
+      return;
+    }
+  }
+
+  if (runtime.stopping) return;
+  await runtime.withThreadLock(params.threadKey, async () => {
+    if (runtime.stopping) return;
+    const latestSettings =
+      runtime.options.settingsStore?.get() ?? DEFAULT_RUNTIME_SETTINGS;
+    if (latestSettings.proactiveMode !== "live") {
+      recordLiveOutcome("skipped", "Proactive live mode disabled");
+      return;
+    }
+    if (!areRepliesEnabled(runtime.options)) {
+      recordLiveOutcome("skipped", "Replies disabled");
+      return;
+    }
+    if (runtime.store.getThreadEpoch(params.threadKey) !== params.epoch) {
+      recordLiveOutcome("skipped", "Thread cleared");
+      return;
+    }
+    if (runtime.pendingProactiveEvaluations.has(params.threadKey)) {
+      logger?.debug("proactive_live_superseded_lock", {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        messageId: params.targetMessage.msgId,
+        action: effectiveAction,
+      });
+      return;
+    }
+    const lastAssistantSeq = runtime.store.getLastAssistantSeqInEpoch(
+      params.threadKey,
+    );
+    if (
+      lastAssistantSeq !== null &&
+      params.targetEventSeq !== null &&
+      lastAssistantSeq > params.targetEventSeq
+    ) {
+      recordLiveOutcome("skipped", "Bot already replied after target message");
+      return;
+    }
+
+    const lockNow = getProactiveNowMs(runtime);
+    const lockRemainingMs = getProactiveCooldownRemainingMs(
+      runtime,
+      params.threadKey,
+      "reply",
+      latestSettings,
+      lockNow,
+    );
+    if (lockRemainingMs > 0) {
+      recordLiveOutcome(
+        "cooldown",
+        formatProactiveCooldownReason("reply", lockRemainingMs),
+      );
+      return;
+    }
+
+    const karmaGate = evaluateKarmaGate(runtime, {
+      threadKey: params.threadKey,
+      senderId: params.senderId,
+      senderName: params.senderName,
+      silent: true,
+    });
+    if (!karmaGate.allowed || karmaGate.karmaTone?.coolTone) {
+      recordLiveOutcome("skipped", "Sender restricted by karma");
+      return;
+    }
+
+    try {
+      const { reason } = await compactThreadIfNeeded(
+        runtime.store,
+        runtime.agent,
+        params.threadKey,
+        { thresholdRatio: DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO },
+      );
+      if (reason === "compacted") {
+        runtime.backgroundCompaction.recordSuccess(params.threadKey);
+      } else if (reason === "empty-summary") {
+        runtime.backgroundCompaction.recordFailure(params.threadKey);
+      }
+    } catch (error) {
+      runtime.backgroundCompaction.recordFailure(params.threadKey);
+      logErr(
+        logger,
+        "warn",
+        "compaction_failed",
+        "Failed to compact thread context:",
+        error,
+        { threadKey: params.threadKey },
+      );
+    }
+
+    if (runtime.stopping) return;
+
+    const prefixRollback = createPrefixRollbackGuard(runtime, params.threadKey);
+    try {
+      const snapshot = runtime.store.getPromptSnapshot(params.threadKey);
+      let pendingPrefixCommit: (() => void) | undefined;
+      const pinnedReplyIds =
+        params.targetMessage.replyToId != null
+          ? new Set<number>([params.targetMessage.replyToId])
+          : new Set<number>();
+      const pinnedEventSeqs = new Set<number>(params.targetEventSeqs);
+      const baseMessages = await resolvePromptMessagesForProactive(runtime, {
+        threadKey: params.threadKey,
+        snapshotEpoch: snapshot.epoch,
+        messages: snapshot.messages,
+        pinnedTelegramMessageIds: pinnedReplyIds,
+        pinnedEventSeqs,
+        onPrefixCommit: (commit) => {
+          pendingPrefixCommit = commit;
+        },
+      });
+      if (runtime.stopping) return;
+      const guidance = buildProactiveReplyGuidance(
+        effectiveAction,
+        params.senderName,
+        params.targetMessage.text,
+      );
+      const messages = appendTextSuffixToLastMessage(
+        baseMessages,
+        guidance,
+        true,
+      );
+      const toolContext = buildToolExecutionContext(runtime, {
+        threadKey: params.threadKey,
+        chatId: params.chatId,
+        topicId: params.topicId,
+        messageId: params.targetMessage.msgId,
+        senderId: params.senderId,
+        senderName: params.senderName,
+      });
+
+      prefixRollback.captureAndCommit(snapshot.epoch, pendingPrefixCommit);
+      const answer = await runtime.agent.reply({
+        sessionId: `tg:${params.threadKey}`,
+        cacheKey: `tg:${params.threadKey}:e${snapshot.epoch}`,
+        messages,
+        botUsername: params.botUsername,
+        toolContext,
+        suppressPrefixCommitOn: isProactiveSkipResponse,
+      });
+
+      if (isProactiveSkipResponse(answer)) {
+        recordLiveOutcome("vetoed", "LLM chose to stay silent");
+        return;
+      }
+
+      const topicOpts =
+        params.topicId !== null
+          ? { message_thread_id: params.topicId }
+          : undefined;
+      const firstChunkOptions: Parameters<Bot["api"]["sendMessage"]>[2] = {
+        ...topicOpts,
+        ...makeReplyParams(params.targetMessage.msgId),
+      };
+      const sendResult = await sendRichOrPlainChunks({
+        text: answer,
+        logger,
+        fallbackEvent: "proactive_rich_message_fallback",
+        fallbackConsoleMessage:
+          "Proactive rich message rejected, falling back to plain text:",
+        fallbackFields: { threadKey: params.threadKey },
+        sendRich: (markdown, isFirst) =>
+          runtime.bot.api.sendRichMessage(
+            params.chatId,
+            { markdown },
+            isFirst ? firstChunkOptions : topicOpts,
+          ),
+        sendPlain: (chunk, isFirst) =>
+          runtime.bot.api.sendMessage(
+            params.chatId,
+            chunk,
+            isFirst ? firstChunkOptions : topicOpts,
+          ),
+      });
+      if (sendResult.empty) {
+        recordLiveOutcome("vetoed", "LLM chose to stay silent");
+        return;
+      }
+
+      const assistantEvent = persistAssistantEvent(runtime, {
+        threadKey: params.threadKey,
+        content: answer,
+        sentMessage: sendResult.firstSentMessage,
+        botId: params.botId,
+        replyToMessageId: params.targetMessage.msgId,
+        onPersisted: () => {
+          prefixRollback.markPersisted();
+        },
+      });
+      runtime.lastProactiveReplyAt.set(
+        params.threadKey,
+        getProactiveNowMs(runtime),
+      );
+      if (assistantEvent.inserted && assistantEvent.seq !== null) {
+        runtime.backgroundCompaction.schedule(
+          params.threadKey,
+          assistantEvent.seq,
+        );
+      }
+      recordLiveOutcome("acted", null);
+    } finally {
+      prefixRollback.rollbackIfNeeded();
+    }
+  });
+}
+
+async function runProactiveEvaluation(
+  runtime: BotRuntime,
+  params: PendingProactiveEvaluation,
+  concurrencySlot: ProactiveConcurrencySlot,
+): Promise<void> {
+  if (runtime.stopping) return;
   const {
     proactiveTriggerClient: client,
     proactiveStore,
@@ -2145,6 +2718,7 @@ async function runProactiveShadowEvaluation(
   if (!client || !proactiveStore) return;
 
   const s = params.settings;
+  const isLive = s.proactiveMode === "live";
   const thresholds: ProactiveThresholds = {
     react: s.proactiveReactThreshold / 100,
     reply_world: s.proactiveWorldThreshold / 100,
@@ -2168,46 +2742,125 @@ async function runProactiveShadowEvaluation(
     messageExcerpt: params.targetMessage.text,
   };
 
+  let predictedAction: "silent" | ProactiveActiveAction = "silent";
+  let predictedProbabilities = {
+    react: 0,
+    reply_world: 0,
+    reply_memory: 0,
+    reply_social: 0,
+  };
+  let predictedLatencyMs: number | null = null;
+  let predictedVariant: string | null = null;
+
   try {
     const result = await client.predict(params.windowSnapshot, thresholds);
     const effectiveAction = result.skippedReason
       ? "silent"
       : selectProactiveAction(result.probabilities, thresholds, enabledFlags);
-    const outcome = result.skippedReason
-      ? "skipped"
-      : effectiveAction === "silent"
-        ? "silent"
-        : "shadow";
     const latencyMs = Math.round(result.latencyMs);
+    predictedAction = effectiveAction;
+    predictedProbabilities = result.probabilities;
+    predictedLatencyMs = latencyMs;
+    predictedVariant = result.variant;
 
-    if (outcome === "shadow" || s.proactiveLogSilent) {
+    if (result.skippedReason || effectiveAction === "silent") {
+      const outcome: ProactiveTriggerOutcome = result.skippedReason
+        ? "skipped"
+        : "silent";
+      if (s.proactiveLogSilent) {
+        proactiveStore.record({
+          ...baseRecord,
+          action: effectiveAction,
+          outcome,
+          reason: result.skippedReason,
+          probabilities: result.probabilities,
+          latencyMs,
+          modelVariant: result.variant,
+        });
+      }
+      logger?.debug(
+        isLive ? "proactive_live_evaluated" : "proactive_shadow_evaluated",
+        {
+          threadKey: params.threadKey,
+          chatId: params.chatId,
+          topicId: params.topicId,
+          messageId: params.targetMessage.msgId,
+          action: effectiveAction,
+          outcome,
+          latencyMs,
+          variant: result.variant,
+          reason: result.skippedReason,
+        },
+      );
+      return;
+    }
+
+    if (!isLive) {
       proactiveStore.record({
         ...baseRecord,
         action: effectiveAction,
-        outcome,
+        outcome: "shadow",
         reason: result.skippedReason,
         probabilities: result.probabilities,
         latencyMs,
         modelVariant: result.variant,
       });
-    }
-
-    logger?.[outcome === "shadow" ? "info" : "debug"](
-      "proactive_shadow_evaluated",
-      {
+      logger?.info("proactive_shadow_evaluated", {
         threadKey: params.threadKey,
         chatId: params.chatId,
         topicId: params.topicId,
         messageId: params.targetMessage.msgId,
         action: effectiveAction,
-        outcome,
+        outcome: "shadow",
         latencyMs,
         variant: result.variant,
-        ...(outcome === "shadow"
-          ? { probabilities: result.probabilities }
-          : { reason: result.skippedReason }),
-      },
-    );
+        probabilities: result.probabilities,
+      });
+      return;
+    }
+
+    const recordLiveOutcome = (
+      outcome: ProactiveTriggerOutcome,
+      reason: string | null,
+    ): void => {
+      proactiveStore.record({
+        ...baseRecord,
+        action: effectiveAction,
+        outcome,
+        reason,
+        probabilities: result.probabilities,
+        latencyMs,
+        modelVariant: result.variant,
+        createdAt: getProactiveNowMs(runtime),
+      });
+      logger?.[outcome === "acted" ? "info" : "debug"](
+        "proactive_live_evaluated",
+        {
+          threadKey: params.threadKey,
+          chatId: params.chatId,
+          topicId: params.topicId,
+          messageId: params.targetMessage.msgId,
+          action: effectiveAction,
+          outcome,
+          latencyMs,
+          variant: result.variant,
+          probabilities: result.probabilities,
+          ...(reason !== null ? { reason } : {}),
+        },
+      );
+    };
+
+    if (effectiveAction === "react") {
+      await executeProactiveLiveReact(runtime, params, recordLiveOutcome);
+    } else {
+      await executeProactiveLiveReply(
+        runtime,
+        params,
+        effectiveAction,
+        concurrencySlot,
+        recordLiveOutcome,
+      );
+    }
   } catch (error) {
     const safeReason = sanitizeReplyErrorMessage(error, [
       runtime.botToken,
@@ -2215,29 +2868,28 @@ async function runProactiveShadowEvaluation(
     logErr(
       logger,
       "warn",
-      "proactive_shadow_failed",
-      "Proactive shadow evaluation failed:",
+      isLive ? "proactive_live_failed" : "proactive_shadow_failed",
+      isLive
+        ? "Proactive live evaluation failed:"
+        : "Proactive shadow evaluation failed:",
       error,
       {
         threadKey: params.threadKey,
         chatId: params.chatId,
         messageId: params.targetMessage.msgId,
+        ...(isLive ? { action: predictedAction } : {}),
       },
     );
     try {
       proactiveStore.record({
         ...baseRecord,
-        action: "silent",
+        action: predictedAction,
         outcome: "error",
         reason: safeReason,
-        probabilities: {
-          react: 0,
-          reply_world: 0,
-          reply_memory: 0,
-          reply_social: 0,
-        },
-        latencyMs: null,
-        modelVariant: null,
+        probabilities: predictedProbabilities,
+        latencyMs: predictedLatencyMs,
+        modelVariant: predictedVariant,
+        ...(isLive ? { createdAt: getProactiveNowMs(runtime) } : {}),
       });
     } catch {
       // Never let error-log persistence failures escape background task handling.
@@ -2261,19 +2913,21 @@ function hasLeadingOtherUserTextMention(
   );
 }
 
-function scheduleProactiveShadowEvaluation(
+function scheduleProactiveEvaluation(
   runtime: BotRuntime,
   threadKey: string,
   item: ThreadQueueItem,
+  insertedSeqs: readonly number[],
 ): void {
   if (
+    runtime.stopping ||
     !runtime.options.proactiveTriggerClient ||
     !runtime.options.proactiveStore
   )
     return;
   const settings =
     runtime.options.settingsStore?.get() ?? DEFAULT_RUNTIME_SETTINGS;
-  if (settings.proactiveMode !== "shadow") return;
+  if (!isProactiveActiveMode(settings.proactiveMode)) return;
 
   const candidate = resolveReplyCandidate(
     runtime,
@@ -2315,6 +2969,8 @@ function scheduleProactiveShadowEvaluation(
   if (windowSnapshot.length === 0) return;
 
   const { chatId, topicId } = parseThreadKey(threadKey);
+  const targetEventSeq =
+    insertedSeqs.length > 0 ? Math.max(...insertedSeqs) : null;
   const evalParams: PendingProactiveEvaluation = {
     threadKey,
     epoch,
@@ -2323,6 +2979,10 @@ function scheduleProactiveShadowEvaluation(
     chatTitle: candidate.chatTitle,
     senderId: candidate.senderId,
     senderName: candidate.senderName,
+    botId: candidate.botId,
+    botUsername: candidate.botUsername,
+    targetEventSeq,
+    targetEventSeqs: [...insertedSeqs],
     targetMessage,
     windowSnapshot,
     settings,
@@ -2331,6 +2991,11 @@ function scheduleProactiveShadowEvaluation(
   if (runtime.inFlightProactiveThreads.has(threadKey)) {
     const previous = runtime.pendingProactiveEvaluations.get(threadKey);
     runtime.pendingProactiveEvaluations.set(threadKey, evalParams);
+    const activeAbort = runtime.activeProactiveAborts.get(threadKey);
+    if (activeAbort) {
+      activeAbort.abort();
+      runtime.activeProactiveAborts.delete(threadKey);
+    }
     if (previous) {
       runtime.options.logger?.debug("proactive_shadow_superseded", {
         threadKey,
@@ -2359,20 +3024,40 @@ function scheduleProactiveShadowEvaluation(
 
   runtime.inFlightProactiveThreads.add(threadKey);
   runtime.inFlightProactiveEvaluations += 1;
+  let holdsConcurrencySlot = true;
+  const releaseSlot = (): void => {
+    if (!holdsConcurrencySlot) return;
+    holdsConcurrencySlot = false;
+    runtime.inFlightProactiveEvaluations = Math.max(
+      0,
+      runtime.inFlightProactiveEvaluations - 1,
+    );
+  };
+  const acquireSlot = (): void => {
+    if (holdsConcurrencySlot) return;
+    holdsConcurrencySlot = true;
+    runtime.inFlightProactiveEvaluations += 1;
+  };
+  const concurrencySlot: ProactiveConcurrencySlot = {
+    releaseForSleep: releaseSlot,
+    reacquireAfterSleep: acquireSlot,
+  };
+
   void runtime.trackTask(
     (async () => {
       let current: PendingProactiveEvaluation | undefined = evalParams;
       try {
         while (current) {
-          await runProactiveShadowEvaluation(runtime, current);
+          await runProactiveEvaluation(runtime, current, concurrencySlot);
           const next = runtime.pendingProactiveEvaluations.get(threadKey);
           runtime.pendingProactiveEvaluations.delete(threadKey);
           const latestSettings =
             runtime.options.settingsStore?.get() ?? DEFAULT_RUNTIME_SETTINGS;
           current =
+            !runtime.stopping &&
             next &&
             next.epoch === runtime.store.getThreadEpoch(threadKey) &&
-            latestSettings.proactiveMode === "shadow" &&
+            isProactiveActiveMode(latestSettings.proactiveMode) &&
             areRepliesEnabled(runtime.options)
               ? { ...next, settings: latestSettings }
               : undefined;
@@ -2380,10 +3065,7 @@ function scheduleProactiveShadowEvaluation(
       } finally {
         runtime.inFlightProactiveThreads.delete(threadKey);
         runtime.pendingProactiveEvaluations.delete(threadKey);
-        runtime.inFlightProactiveEvaluations = Math.max(
-          0,
-          runtime.inFlightProactiveEvaluations - 1,
-        );
+        releaseSlot();
       }
     })(),
   );
@@ -3098,29 +3780,7 @@ async function runThreadTurn(
       ),
   });
 
-  let prefixCommitted = false;
-  let assistantPersisted = false;
-  let preTurnPrefixScopeKey: string | undefined;
-  let preTurnPrefixScope: ReturnType<ImagePromptPrefixCache["snapshotScope"]>;
-  let preTurnPromptPrefix: PromptPrefixThreadSnapshot | undefined;
-  let promptPrefixSnapshotted = false;
-  const rollbackPrefixIfNeeded = (): void => {
-    if (assistantPersisted) return;
-    if (prefixCommitted && preTurnPrefixScopeKey !== undefined) {
-      runtime.imagePrefixCache.restoreScope(
-        preTurnPrefixScopeKey,
-        preTurnPrefixScope,
-      );
-      prefixCommitted = false;
-    }
-    if (promptPrefixSnapshotted) {
-      runtime.options.prefixGuard?.restoreThread(
-        threadKey,
-        preTurnPromptPrefix,
-      );
-      promptPrefixSnapshotted = false;
-    }
-  };
+  const prefixRollback = createPrefixRollbackGuard(runtime, threadKey);
 
   const resolveVoicesAndKarma = async (
     prep: UnpreparedBatchState,
@@ -3289,18 +3949,14 @@ async function runThreadTurn(
       }
 
       const { chatId, topicId } = parseThreadKey(threadKey);
-      const ownerId = runtime.options.ownerId ?? runtime.options.admin?.ownerId;
-      const toolContext: ToolExecutionContext = {
+      const toolContext = buildToolExecutionContext(runtime, {
         threadKey,
         chatId,
         topicId,
         messageId: replyTargetMessageId,
-        ...(activeSenderId !== undefined ? { senderId: activeSenderId } : {}),
-        ...(activeSenderName !== undefined
-          ? { senderName: activeSenderName }
-          : {}),
-        isOwner: ownerId !== undefined && activeSenderId === ownerId,
-      };
+        senderId: activeSenderId,
+        senderName: activeSenderName,
+      });
 
       const consumeSteeringMessages =
         activeSenderId !== undefined
@@ -3395,7 +4051,7 @@ async function runThreadTurn(
                   isIncremental: true,
                   onPrefixCommit: (commit) => {
                     commit();
-                    prefixCommitted = true;
+                    prefixRollback.markCommitted();
                   },
                   fallbackOnError: () => [
                     { role: "user", content: promptMessage.content },
@@ -3425,17 +4081,7 @@ async function runThreadTurn(
             }
           : undefined;
 
-      preTurnPrefixScopeKey = `${threadKey}:${snapshotEpoch}`;
-      preTurnPrefixScope = runtime.imagePrefixCache.snapshotScope(
-        preTurnPrefixScopeKey,
-      );
-      preTurnPromptPrefix =
-        runtime.options.prefixGuard?.snapshotThread(threadKey);
-      promptPrefixSnapshotted = true;
-      if (pendingPrefixCommit) {
-        pendingPrefixCommit();
-        prefixCommitted = true;
-      }
+      prefixRollback.captureAndCommit(snapshotEpoch, pendingPrefixCommit);
 
       currentStage = "llm";
       let agentFailedStage: "tool_resolve" | "llm" | undefined;
@@ -3510,7 +4156,7 @@ async function runThreadTurn(
       botId: latestCtx.me.id,
       replyToMessageId: replyTargetMessageId,
       onPersisted: () => {
-        assistantPersisted = true;
+        prefixRollback.markPersisted();
       },
     });
 
@@ -3545,7 +4191,7 @@ async function runThreadTurn(
     }
     throw error;
   } finally {
-    rollbackPrefixIfNeeded();
+    prefixRollback.rollbackIfNeeded();
     const snapshot = collector.finalize({
       outcome: turnOutcome,
       ...(turnFailure !== undefined ? { failedStage: turnFailure.stage } : {}),
@@ -3908,7 +4554,12 @@ export function createBot(
         asTrigger: false,
       });
       if (result.insertedSeqs.length > 0) {
-        scheduleProactiveShadowEvaluation(runtime, threadKey, item);
+        scheduleProactiveEvaluation(
+          runtime,
+          threadKey,
+          item,
+          result.insertedSeqs,
+        );
         schedulePassiveImagePrefetch(
           runtime,
           threadKey,
@@ -3918,6 +4569,11 @@ export function createBot(
     },
     onTurn: (threadKey, initialBatch, handle) => {
       runtime.pendingProactiveEvaluations.delete(threadKey);
+      const activeAbort = runtime.activeProactiveAborts.get(threadKey);
+      if (activeAbort) {
+        activeAbort.abort();
+        runtime.activeProactiveAborts.delete(threadKey);
+      }
       return runThreadTurn(runtime, threadKey, initialBatch, handle);
     },
     onDetachedError: (threadKey, error) =>
@@ -3957,6 +4613,7 @@ export function createBot(
   });
 
   const runtime: BotRuntime = {
+    bot,
     agent,
     store,
     downloader,
@@ -3977,6 +4634,15 @@ export function createBot(
     inFlightProactiveEvaluations: 0,
     inFlightProactiveThreads: new Set(),
     pendingProactiveEvaluations: new Map(),
+    activeProactiveAborts: new Map(),
+    lastProactiveReactAt: new Map(),
+    lastProactiveReplyAt: new Map(),
+    proactiveReplyDebounceMs: Math.max(
+      0,
+      Math.trunc(
+        options.proactiveReplyDebounceMs ?? DEFAULT_PROACTIVE_REPLY_DEBOUNCE_MS,
+      ),
+    ),
     maxConcurrentProactiveEvals: Math.max(
       1,
       Math.trunc(
@@ -3984,6 +4650,7 @@ export function createBot(
           DEFAULT_MAX_CONCURRENT_PROACTIVE_EVALS,
       ),
     ),
+    stopping: false,
     threadCoordinator,
     shouldDetachUpdates,
   };
@@ -4048,6 +4715,7 @@ export function createBot(
   const originalStart = bot.start.bind(bot);
   bot.start = async (startOptions) => {
     if (pollingActive) return originalStart(startOptions);
+    runtime.stopping = false;
     pollingActive = true;
     try {
       await originalStart(startOptions);
@@ -4056,15 +4724,31 @@ export function createBot(
     }
   };
 
+  const cancelProactiveWork = (): void => {
+    runtime.pendingProactiveEvaluations.clear();
+    for (const controller of runtime.activeProactiveAborts.values()) {
+      controller.abort();
+    }
+    runtime.activeProactiveAborts.clear();
+  };
+
   const originalStop = bot.stop.bind(bot);
   let stopLock: Promise<void> = Promise.resolve();
   bot.stop = (): Promise<void> => {
     const run = stopLock
       .catch(() => {})
       .then(async () => {
+        const wasPolling = pollingActive;
+        if (wasPolling) {
+          runtime.stopping = true;
+          cancelProactiveWork();
+        }
         try {
           await originalStop();
         } finally {
+          if (wasPolling) {
+            cancelProactiveWork();
+          }
           await drainPendingWork();
         }
       });

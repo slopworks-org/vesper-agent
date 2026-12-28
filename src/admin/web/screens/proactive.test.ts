@@ -203,22 +203,75 @@ describe("Home screen Proactive Mode row", () => {
     )!;
     expect(idleShadowVal.textContent).toBe("Shadow");
     expect(idleShadowVal.classList.contains("tg-row-value--accent")).toBe(true);
+
+    const idleLiveH = createHarness({
+      renderMode: "home",
+      settings: { proactiveMode: "live" },
+      dataOverrides: {
+        proactiveSummary: makeSummary({ configured: true }),
+      },
+    });
+    const idleLiveVal = getProactiveNavRow(idleLiveH.root).querySelector(
+      ".tg-row-value",
+    )!;
+    expect(idleLiveVal.textContent).toBe("Live");
+    expect(idleLiveVal.classList.contains("tg-row-value--ok")).toBe(true);
+
+    const actedLiveH = createHarness({
+      renderMode: "home",
+      settings: { proactiveMode: "live" },
+      dataOverrides: {
+        proactiveSummary: makeSummary({
+          configured: true,
+          totalEvaluated: 6,
+          triggeredCount: 5,
+          actedCount: 3,
+        }),
+      },
+    });
+    const actedLiveVal = getProactiveNavRow(actedLiveH.root).querySelector(
+      ".tg-row-value",
+    )!;
+    expect(actedLiveVal.textContent).toBe("Live · 3");
+    expect(actedLiveVal.classList.contains("tg-row-value--ok")).toBe(true);
+
+    const liveErrH = createHarness({
+      renderMode: "home",
+      settings: { proactiveMode: "live" },
+      dataOverrides: {
+        proactiveSummary: makeSummary({
+          configured: true,
+          totalEvaluated: 2,
+          triggeredCount: 0,
+          actedCount: 0,
+          errorCount: 2,
+        }),
+      },
+    });
+    const liveErrVal = getProactiveNavRow(liveErrH.root).querySelector(
+      ".tg-row-value",
+    )!;
+    expect(liveErrVal.textContent).toBe("Error");
+    expect(liveErrVal.classList.contains("tg-row-value--destructive")).toBe(
+      true,
+    );
   });
 });
 
 describe("renderProactiveScreen", () => {
-  test("hides Trigger Heads and Logging when mode is Off and reveals them when switching to Shadow Mode", () => {
+  test("hides Trigger Heads, Cooldowns, and Logging when mode is Off and reveals them when switching to Shadow or Live Mode", () => {
     const h = createHarness({ settings: { proactiveMode: "off" } });
     expect(findSectionByHeader(h.root, "Mode")).toBeDefined();
     expect(findSectionByHeader(h.root, "Classifier Service")).toBeDefined();
     expect(
       findSectionByHeader(h.root, "Trigger Heads & Thresholds"),
     ).toBeUndefined();
+    expect(findSectionByHeader(h.root, "Cooldowns")).toBeUndefined();
     expect(findSectionByHeader(h.root, "Logging")).toBeUndefined();
     expect(findSectionByHeader(h.root, "Recent Trigger Log")).toBeDefined();
 
     // Switch radio to Shadow Mode
-    const modeSection = findSectionByHeader(h.root, "Mode")!;
+    let modeSection = findSectionByHeader(h.root, "Mode")!;
     const shadowRadio = modeSection
       .querySelectorAll('[role="radio"]')
       .find(
@@ -231,7 +284,19 @@ describe("renderProactiveScreen", () => {
     expect(
       findSectionByHeader(h.root, "Trigger Heads & Thresholds"),
     ).toBeDefined();
+    expect(findSectionByHeader(h.root, "Cooldowns")).toBeDefined();
     expect(findSectionByHeader(h.root, "Logging")).toBeDefined();
+
+    // Switch radio to Live Mode
+    modeSection = findSectionByHeader(h.root, "Mode")!;
+    const liveRadio = modeSection
+      .querySelectorAll('[role="radio"]')
+      .find(
+        (btn) =>
+          btn.querySelector(".tg-row-label")?.textContent === "Live Mode",
+      )!;
+    liveRadio.click();
+    expect(h.ctx.data.draft.proactiveMode).toBe("live");
   });
 
   test("renders Classifier Service health states (checking, not configured, connected, unavailable)", () => {
@@ -306,6 +371,24 @@ describe("renderProactiveScreen", () => {
       "4 triggered · 5 logged",
     );
 
+    const actedH = createHarness({
+      dataOverrides: {
+        proactiveSummary: makeSummary({
+          configured: true,
+          totalEvaluated: 6,
+          triggeredCount: 5,
+          actedCount: 2,
+        }),
+        proactiveHealth: connectedHealth,
+      },
+    });
+    expect(
+      findInfoRowValue(
+        findSectionByHeader(actedH.root, "Classifier Service")!,
+        "Logged Triggers",
+      )?.textContent,
+    ).toBe("2 acted · 5 triggered · 6 logged");
+
     const unavailableH = createHarness({
       dataOverrides: {
         proactiveSummary: makeSummary({ configured: true }),
@@ -350,12 +433,23 @@ describe("renderProactiveScreen", () => {
     )!;
     expect(headsSection.querySelectorAll(".tg-stepper")).toHaveLength(4);
 
-    // Step Reactions threshold up by 5%
+    // Step Reactions threshold up by 5% (default 35 -> 40)
     const plusBtn = headsSection.querySelector(
       '[aria-label="Increase Reactions Threshold"]',
     )!;
     plusBtn.click();
-    expect(h.ctx.data.draft.proactiveReactThreshold).toBe(45);
+    expect(h.ctx.data.draft.proactiveReactThreshold).toBe(40);
+
+    // Adjust Cooldown steppers
+    const cooldownSection = findSectionByHeader(h.root, "Cooldowns")!;
+    cooldownSection
+      .querySelector('[aria-label="Increase React Cooldown"]')!
+      .click();
+    expect(h.ctx.data.draft.proactiveReactCooldownMinutes).toBe(20);
+    findSectionByHeader(h.root, "Cooldowns")!
+      .querySelector('[aria-label="Decrease Reply Cooldown"]')!
+      .click();
+    expect(h.ctx.data.draft.proactiveReplyCooldownMinutes).toBe(25);
 
     // Toggle Reactions off -> hides its stepper
     headsSection = findSectionByHeader(h.root, "Trigger Heads & Thresholds")!;
@@ -467,7 +561,7 @@ describe("renderProactiveScreen", () => {
     expect(logSection.querySelectorAll(".tg-event-item")).toHaveLength(2);
     expect(
       logSection.querySelectorAll(".tg-pill").map((p) => p.textContent),
-    ).toEqual(["World", "Error"]);
+    ).toEqual(["World", "Shadow", "Error"]);
 
     // Switch back to "All Logged" -> triggers server query with filter: "all"
     const allChip = logSection
@@ -534,5 +628,91 @@ describe("renderProactiveScreen", () => {
     expect(logSection.textContent).toContain("Refresh Failed");
     expect(logSection.textContent).toContain("Request failed with status 502.");
     expect(logSection.querySelectorAll(".tg-event-item")).toHaveLength(1);
+  });
+
+  test("renders live outcome pills (Acted, Vetoed, Cooldown, Skipped) and reason text in Recent Trigger Log", () => {
+    const h = createHarness({
+      settings: { proactiveMode: "live" },
+      dataOverrides: {
+        proactiveSummary: makeSummary({
+          configured: true,
+          totalEvaluated: 4,
+          triggeredCount: 4,
+          actedCount: 1,
+        }),
+        proactiveTriggers: [
+          makeTrigger({
+            id: 1,
+            action: "react",
+            outcome: "acted",
+            reason: "🔥",
+            messageExcerpt: "Shipped zero-downtime deploy!",
+          }),
+          makeTrigger({
+            id: 2,
+            action: "reply_social",
+            outcome: "vetoed",
+            reason: "LLM chose to stay silent",
+            messageExcerpt: "Friday deploy vibes",
+          }),
+          makeTrigger({
+            id: 3,
+            action: "react",
+            outcome: "cooldown",
+            reason: "React cooldown (12m left)",
+            messageExcerpt: "Another win",
+          }),
+          makeTrigger({
+            id: 4,
+            action: "reply_world",
+            outcome: "skipped",
+            reason: "Thread cleared",
+            messageExcerpt: "Stale question",
+          }),
+        ],
+      },
+    });
+
+    const logSection = findSectionByHeader(h.root, "Recent Trigger Log (4)")!;
+    const items = logSection.querySelectorAll(".tg-event-item");
+    expect(items).toHaveLength(4);
+
+    expect(
+      items[0]!.querySelectorAll(".tg-pill").map((p) => p.textContent),
+    ).toEqual(["React", "Acted"]);
+    expect(
+      items[0]!
+        .querySelectorAll(".tg-pill")[1]!
+        .classList.contains("tg-pill--ok"),
+    ).toBe(true);
+    expect(items[0]!.querySelector(".tg-proactive-reason")?.textContent).toBe(
+      "🔥",
+    );
+
+    expect(
+      items[1]!.querySelectorAll(".tg-pill").map((p) => p.textContent),
+    ).toEqual(["Social", "Vetoed"]);
+    expect(
+      items[1]!
+        .querySelectorAll(".tg-pill")[1]!
+        .classList.contains("tg-pill--warn"),
+    ).toBe(true);
+    expect(items[1]!.querySelector(".tg-proactive-reason")?.textContent).toBe(
+      "LLM chose to stay silent",
+    );
+
+    expect(
+      items[2]!.querySelectorAll(".tg-pill").map((p) => p.textContent),
+    ).toEqual(["React", "Cooldown"]);
+    expect(items[2]!.querySelector(".tg-proactive-reason")?.textContent).toBe(
+      "React cooldown (12m left)",
+    );
+
+    expect(
+      items[3]!.querySelectorAll(".tg-pill").map((p) => p.textContent),
+    ).toEqual(["World", "Skipped"]);
+    expect(items[3]!.querySelector(".tg-proactive-reason")?.textContent).toBe(
+      "Thread cleared",
+    );
   });
 });

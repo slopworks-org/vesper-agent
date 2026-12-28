@@ -233,6 +233,7 @@ export function createDefaultProactiveSummary(): AdminProactiveSummary {
     configured: false,
     totalEvaluated: 0,
     triggeredCount: 0,
+    actedCount: 0,
     errorCount: 0,
     lastEvaluatedAt: null,
     byAction: {
