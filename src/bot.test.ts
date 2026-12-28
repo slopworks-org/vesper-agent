@@ -2,11 +2,14 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { Bot, BotError, GrammyError } from "grammy";
 import type { BotFullInfo, MessageEntity, Update } from "grammy/types";
 import { RuntimeSettingsStore } from "./admin/settings-store.ts";
-import type {
-  Agent,
-  AgentMessage,
-  AgentReplyRequest,
-  AgentSummarizeRequest,
+import {
+  type Agent,
+  type AgentMessage,
+  type AgentReactionRequest,
+  type AgentReplyRequest,
+  type AgentSummarizeRequest,
+  createAgent,
+  type ModelClient,
 } from "./agent.ts";
 import {
   type AudioTranscriber,
@@ -35,9 +38,14 @@ import type {
   ProactiveTriggerClient,
   ProactiveWindowMessage,
 } from "./proactive-trigger.ts";
+import { PromptPrefixGuard } from "./prompt-prefix-guard.ts";
 import type { StoredReminder } from "./reminder-store.ts";
 import type { AudioDownloader } from "./telegram-audio.ts";
-import { TELEGRAM_STANDARD_API_MAX_FILE_BYTES } from "./telegram-media.ts";
+import {
+  type ImageDownloader,
+  ImagePromptPrefixCache,
+  TELEGRAM_STANDARD_API_MAX_FILE_BYTES,
+} from "./telegram-media.ts";
 import {
   MAX_PLAIN_MESSAGE_CHARS,
   MAX_RICH_MESSAGE_CHARS,
@@ -672,7 +680,7 @@ const mockImageOk = (idOrDataUrl: string, byteLength = 100) => ({
 type TestAgentInput =
   | string
   | ((req: AgentReplyRequest, turn: number) => string | Promise<string>)
-  | (Pick<Agent, "reply"> & Partial<Pick<Agent, "summarize">>);
+  | (Pick<Agent, "reply"> & Partial<Pick<Agent, "summarize" | "pickReaction">>);
 
 type SetupTestBotOptions = {
   token?: string | undefined;
@@ -682,6 +690,7 @@ type SetupTestBotOptions = {
   failChatAction?: boolean | undefined;
   storeOptions?: ChatThreadStoreOptions | undefined;
   summarize?: string | Agent["summarize"] | undefined;
+  pickReaction?: Agent["pickReaction"] | undefined;
   settings?: Record<string, unknown> | undefined;
   botOptions?:
     | CreateBotOptions
@@ -723,12 +732,17 @@ function setupTestBot(
           (async () => {
             throw new Error("Unexpected summarize call");
           }));
+  const pickReactionFn =
+    typeof agent === "object" && agent.pickReaction
+      ? agent.pickReaction
+      : options.pickReaction;
   const fullAgent: Agent = {
     async reply(req) {
       requests.push(req);
       return replyFn(req, requests.length);
     },
     summarize: summarizeFn,
+    ...(pickReactionFn ? { pickReaction: pickReactionFn } : {}),
   };
   let settingsStore: RuntimeSettingsStore | undefined;
   if (options.settings !== undefined) {
@@ -7837,5 +7851,883 @@ describe("reply hot-path latency optimizations", () => {
         expect(store.hasActiveEventWithAttachments("-1003", 7)).toBe(true);
       },
     );
+  });
+});
+
+function createLiveProactiveHarness(options?: {
+  store?: ChatThreadStore;
+  predictFn?: (
+    messages: readonly ProactiveWindowMessage[],
+    thresholds: ProactiveThresholds,
+  ) => Promise<ProactivePredictResult> | ProactivePredictResult;
+  replyFn?: TestAgentInput;
+  pickReaction?: Agent["pickReaction"] | null;
+  karmaStore?: boolean;
+  settingsPatch?: Record<string, unknown>;
+  logger?: Logger;
+  maxConcurrentProactiveEvals?: number;
+  proactiveReplyDebounceMs?: number;
+  nowMs?: () => number;
+  prefixGuard?: PromptPrefixGuard;
+  imagePrefixCache?: ImagePromptPrefixCache;
+  downloadImage?: ImageDownloader;
+  onApiCall?: SetupTestBotOptions["onApiCall"];
+}) {
+  const store = options?.store ?? new ChatThreadStore(":memory:");
+  const proactiveStore = new ProactiveTriggerStore(store.getDatabase(), {
+    nowMs: options?.nowMs,
+  });
+  const karmaStore = options?.karmaStore
+    ? new KarmaStore(store.getDatabase(), options?.nowMs)
+    : undefined;
+  const predictCalls: Array<{
+    messages: ProactiveWindowMessage[];
+    thresholds: ProactiveThresholds;
+  }> = [];
+  const reactionRequests: AgentReactionRequest[] = [];
+  const proactiveTriggerClient: ProactiveTriggerClient = {
+    async predict(messages, thresholds) {
+      predictCalls.push({
+        messages: messages.map((m) => ({ ...m })),
+        thresholds: { ...thresholds },
+      });
+      if (options?.predictFn) return options.predictFn(messages, thresholds);
+      return shadowPred("react", { react: 0.82, reply_social: 0.1 }, 12);
+    },
+    async checkHealth() {
+      return {
+        configured: true,
+        available: true,
+        variant: "tiny-v1",
+        latencyMs: 5,
+        error: null,
+      };
+    },
+  };
+  const pickReaction: Agent["pickReaction"] | undefined =
+    options?.pickReaction === null
+      ? undefined
+      : async (req) => {
+          reactionRequests.push(req);
+          if (options?.pickReaction) {
+            return options.pickReaction(req);
+          }
+          return "🔥";
+        };
+
+  const { bot, calls, requests, send, settingsStore } = setupTestBot(
+    options?.replyFn ?? "Proactive bot reply!",
+    {
+      token: "test-token-proactive-live",
+      store,
+      sentDate: 1_700_000_050,
+      summarize: "- summary",
+      pickReaction,
+      settings: { proactiveMode: "live", ...options?.settingsPatch },
+      onApiCall: options?.onApiCall,
+      botOptions: {
+        karmaStore,
+        karmaNowMs: options?.nowMs,
+        proactiveStore,
+        proactiveTriggerClient,
+        maxConcurrentProactiveEvals: options?.maxConcurrentProactiveEvals,
+        proactiveReplyDebounceMs: options?.proactiveReplyDebounceMs ?? 0,
+        nowMs: options?.nowMs,
+        prefixGuard: options?.prefixGuard,
+        imagePrefixCache: options?.imagePrefixCache,
+        downloadImage: options?.downloadImage,
+        logger: options?.logger,
+      },
+    },
+  );
+  return {
+    bot,
+    store,
+    settingsStore: settingsStore!,
+    proactiveStore,
+    karmaStore,
+    predictCalls,
+    reactionRequests,
+    requests,
+    calls,
+    send,
+  };
+}
+
+describe("proactive live mode", () => {
+  test("live react calls setMessageReaction, logs acted with emoji, and enforces react cooldown without extra LLM calls", async () => {
+    let now = 1_750_000_000_000;
+    const h = createLiveProactiveHarness({
+      nowMs: () => now,
+      settingsPatch: { proactiveReactCooldownMinutes: 15 },
+      predictFn: () =>
+        shadowPred("react", { react: 0.85, reply_social: 0.1 }, 10),
+      pickReaction: async () => "🔥",
+    });
+    try {
+      await h.send(
+        textMsg(1, "We just hit zero errors in prod!", u(101, "Alice")),
+      );
+      await h.bot.stop();
+
+      const reactCalls = callsOf(h.calls, "setMessageReaction");
+      expect(reactCalls).toHaveLength(1);
+      expect(reactCalls[0]!.payload).toEqual({
+        chat_id: -1001,
+        message_id: 1,
+        reaction: [{ type: "emoji", emoji: "🔥" }],
+      });
+      expect(h.reactionRequests).toHaveLength(1);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 1,
+        action: "react",
+        outcome: "acted",
+        reason: "🔥",
+      });
+
+      // Second react 3 minutes later is blocked by cooldown without calling pickReaction
+      now += 3 * 60_000;
+      await h.send(textMsg(2, "Another huge win!", u(102, "Bob")));
+      await h.bot.stop();
+
+      expect(callsOf(h.calls, "setMessageReaction")).toHaveLength(1);
+      expect(h.reactionRequests).toHaveLength(1);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 2,
+        action: "react",
+        outcome: "cooldown",
+        reason: "React cooldown (12m left)",
+      });
+
+      // Clearing logs in Admin UI does NOT bypass active in-memory cooldown
+      h.proactiveStore.clear();
+      now += 2 * 60_000;
+      await h.send(textMsg(3, "Still within cooldown", u(102, "Bob")));
+      await h.bot.stop();
+      expect(callsOf(h.calls, "setMessageReaction")).toHaveLength(1);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 3,
+        action: "react",
+        outcome: "cooldown",
+        reason: "React cooldown (10m left)",
+      });
+
+      // Once cooldown expires, reaction succeeds again
+      now += 10 * 60_000;
+      await h.send(textMsg(4, "Cooldown expired now!", u(102, "Bob")));
+      await h.bot.stop();
+      expect(callsOf(h.calls, "setMessageReaction")).toHaveLength(2);
+      expect(h.reactionRequests).toHaveLength(2);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 4,
+        action: "react",
+        outcome: "acted",
+        reason: "🔥",
+      });
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("live react logs vetoed on null choice, skipped when pickReaction unavailable, and error on Telegram failure", async () => {
+    // 1. Vetoed reaction
+    const vetoH = createLiveProactiveHarness({
+      predictFn: () => shadowPred("react", { react: 0.8 }, 10),
+      pickReaction: async () => null,
+    });
+    try {
+      await vetoH.send(textMsg(1, "Meh message", u(101, "Alice")));
+      await vetoH.bot.stop();
+      expect(callsOf(vetoH.calls, "setMessageReaction")).toHaveLength(0);
+      expect(vetoH.proactiveStore.listRecent()[0]).toMatchObject({
+        action: "react",
+        outcome: "vetoed",
+        reason: "No fitting reaction",
+      });
+    } finally {
+      await vetoH.bot.stop();
+      vetoH.store.close();
+    }
+
+    // 2. Reaction picker unavailable
+    const noPickerH = createLiveProactiveHarness({
+      predictFn: () => shadowPred("react", { react: 0.8 }, 10),
+      pickReaction: null,
+    });
+    try {
+      await noPickerH.send(textMsg(1, "No picker available", u(101, "Alice")));
+      await noPickerH.bot.stop();
+      expect(callsOf(noPickerH.calls, "setMessageReaction")).toHaveLength(0);
+      expect(noPickerH.proactiveStore.listRecent()[0]).toMatchObject({
+        action: "react",
+        outcome: "skipped",
+        reason: "Reaction picker unavailable",
+      });
+    } finally {
+      await noPickerH.bot.stop();
+      noPickerH.store.close();
+    }
+
+    // 3. Telegram API error on setMessageReaction
+    const { logger, warnLogs } = createTestLogger();
+    const errH = createLiveProactiveHarness({
+      logger,
+      predictFn: () => shadowPred("react", { react: 0.8 }, 10),
+      pickReaction: async () => "🔥",
+      onApiCall: (method) => {
+        if (method === "setMessageReaction") {
+          throw new Error("Bad Request: REACTION_INVALID");
+        }
+        return undefined;
+      },
+    });
+    try {
+      await errH.send(
+        textMsg(1, "Deleted or restricted chat", u(101, "Alice")),
+      );
+      await errH.bot.stop();
+      expect(errH.proactiveStore.listRecent()[0]).toMatchObject({
+        action: "react",
+        outcome: "error",
+      });
+      expect(errH.proactiveStore.listRecent()[0]!.reason).toContain(
+        "REACTION_INVALID",
+      );
+      expect(logsOf(warnLogs, "proactive_live_failed")).toHaveLength(1);
+    } finally {
+      await errH.bot.stop();
+      errH.store.close();
+    }
+  });
+
+  test("live reply_world sends reply with reply_parameters and topicId, persists assistant event, avoids typing, and enforces reply cooldown", async () => {
+    let now = 1_750_000_000_000;
+    const h = createLiveProactiveHarness({
+      nowMs: () => now,
+      settingsPatch: { proactiveReplyCooldownMinutes: 30 },
+      predictFn: () =>
+        shadowPred("reply_world", { reply_world: 0.88, react: 0.1 }, 14),
+      replyFn: "SQLite WAL checkpoints automatically at 1000 pages by default.",
+    });
+    try {
+      await h.send(
+        textMsg(10, "Does SQLite WAL auto-checkpoint?", u(101, "Alice"), {
+          isTopicMessage: true,
+          messageThreadId: 77,
+        }),
+      );
+      await h.bot.stop();
+
+      // No typing indicator sent for proactive reply
+      expect(callsOf(h.calls, "sendChatAction")).toHaveLength(0);
+
+      const sent = sentReplyCalls(h.calls);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.payload).toMatchObject({
+        chat_id: -1001,
+        message_thread_id: 77,
+        reply_parameters: {
+          message_id: 10,
+          allow_sending_without_reply: true,
+        },
+      });
+
+      // Ephemeral guidance appended to prompt, NOT persisted to chat_events
+      expect(h.requests).toHaveLength(1);
+      expect(allText(h.requests[0]!.messages)).toContain("[[SKIP]]");
+      const threadEvents = h.store.getThreadDetail("-1001:77")!.recentEvents;
+      expect(threadEvents.map((e) => e.role)).toEqual(["user", "assistant"]);
+      expect(threadEvents[0]!.content).not.toContain("[[SKIP]]");
+      expect(threadEvents[1]!.content).toBe(
+        "SQLite WAL checkpoints automatically at 1000 pages by default.",
+      );
+
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        threadKey: "-1001:77",
+        telegramMessageId: 10,
+        action: "reply_world",
+        outcome: "acted",
+        reason: null,
+      });
+
+      // Second reply 6 minutes later blocked by reply cooldown without calling agent.reply
+      now += 6 * 60_000;
+      await h.send(
+        textMsg(11, "Another factual question?", u(102, "Bob"), {
+          isTopicMessage: true,
+          messageThreadId: 77,
+        }),
+      );
+      await h.bot.stop();
+
+      expect(h.requests).toHaveLength(1);
+      expect(sentReplyCalls(h.calls)).toHaveLength(1);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 11,
+        action: "reply_world",
+        outcome: "cooldown",
+        reason: "Reply cooldown (24m left)",
+      });
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("live reply LLM veto ([[SKIP]]) stays silent, does not persist or consume cooldown, and leaves prefix caches clean", async () => {
+    let now = 1_750_000_000_000;
+    const prefixGuard = new PromptPrefixGuard({ mode: "throw" });
+    const imagePrefixCache = new ImagePromptPrefixCache();
+    let replyTurn = 0;
+
+    const h = createLiveProactiveHarness({
+      nowMs: () => now,
+      prefixGuard,
+      imagePrefixCache,
+      downloadImage: downloadMockImage,
+      settingsPatch: { proactiveReplyCooldownMinutes: 30 },
+      predictFn: () =>
+        shadowPred("reply_social", { reply_social: 0.72, react: 0.1 }, 10),
+      replyFn: async (req) => {
+        replyTurn += 1;
+        if (replyTurn === 1) return "Initial normal reply";
+        if (replyTurn === 2) {
+          expect(req.suppressPrefixCommitOn?.("[[SKIP]]")).toBe(true);
+          return "[[SKIP]]";
+        }
+        return "Second proactive reply succeeds!";
+      },
+    });
+    try {
+      // Turn 1: direct mention establishes baseline
+      await h.send(mentionMsg(1, "@vesper_agent_bot hello!", u(101, "Alice")));
+      expect(sentReplyCalls(h.calls)).toHaveLength(1);
+
+      // Snapshot prefix caches before vetoed proactive turn
+      const snapshotBeforeVeto = imagePrefixCache.snapshotScope("-1001:1");
+
+      // Turn 2: passive photo with caption triggers reply_social -> LLM returns [[SKIP]]
+      await h.send(
+        photoMsg(2, "p-veto", "u-veto", {
+          from: u(102, "Bob"),
+          caption: "Friday deployment meme",
+        }),
+      );
+      await h.bot.stop();
+
+      expect(sentReplyCalls(h.calls)).toHaveLength(1);
+      expect(h.store.getThreadDetail("-1001")!.recentEvents.at(-1)?.role).toBe(
+        "user",
+      );
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 2,
+        action: "reply_social",
+        outcome: "vetoed",
+        reason: "LLM chose to stay silent",
+      });
+      // Image prefix cache rolled back cleanly on veto
+      expect(imagePrefixCache.snapshotScope("-1001:1")).toEqual(
+        snapshotBeforeVeto,
+      );
+
+      // Turn 3: cooldown was NOT consumed by the veto, so immediate next proactive reply proceeds!
+      now += 10_000;
+      await h.send(textMsg(3, "Actually that's pretty funny", u(103, "Cara")));
+      await h.bot.stop();
+
+      expect(sentReplyCalls(h.calls)).toHaveLength(2);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 3,
+        action: "reply_social",
+        outcome: "acted",
+      });
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("reply_world debounce is superseded immediately by a newer passive message without waiting full debounce window", async () => {
+    const { logger, debugLogs } = createTestLogger();
+    const h = createLiveProactiveHarness({
+      logger,
+      proactiveReplyDebounceMs: 5_000,
+      predictFn: (messages) =>
+        messages.at(-1)?.msgId === 1
+          ? shadowPred(
+              "reply_world",
+              { reply_world: 0.85, reply_social: 0.1 },
+              5,
+            )
+          : shadowPred("silent", undefined, 5),
+      replyFn: "Should not reply to superseded msg 1",
+    });
+    try {
+      const startedAt = performance.now();
+      await h.send(textMsg(1, "Anyone know the Redis port?", u(101, "Alice")));
+      // Wait briefly so predict(1) completes and enters the 5s debounce sleep
+      await Bun.sleep(15);
+      // Bob answers before debounce expires -> must abort sleep immediately
+      await h.send(textMsg(2, "It's 6379!", u(102, "Bob")));
+      await h.bot.stop();
+      const elapsedMs = performance.now() - startedAt;
+
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(h.predictCalls).toHaveLength(2);
+      expect(h.predictCalls[1]!.messages.map((m) => m.msgId)).toEqual([1, 2]);
+      expect(
+        logsOf(debugLogs, "proactive_live_superseded_debounce"),
+      ).toHaveLength(1);
+      expect(logsOf(debugLogs, "proactive_live_aborted_debounce")).toHaveLength(
+        0,
+      );
+      expect(h.requests).toHaveLength(0);
+      expect(sentReplyCalls(h.calls)).toHaveLength(0);
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("sleeping debounce timers release the global concurrency slot so other chats are not starved", async () => {
+    const { logger, debugLogs } = createTestLogger();
+    const h = createLiveProactiveHarness({
+      logger,
+      maxConcurrentProactiveEvals: 2,
+      proactiveReplyDebounceMs: 5_000,
+      predictFn: (messages) => {
+        const last = messages.at(-1)!;
+        if (last.msgId === 1 || last.msgId === 2) {
+          return shadowPred(
+            "reply_world",
+            { reply_world: 0.88, reply_social: 0.1 },
+            5,
+          );
+        }
+        return shadowPred("react", { react: 0.88, reply_social: 0.1 }, 5);
+      },
+      pickReaction: async () => "🔥",
+    });
+    try {
+      // Fill both debounce slots across chats -1001 and -1002
+      await h.send(
+        textMsg(1, "Chat 1 factual question?", u(101, "Alice"), {
+          chatId: -1001,
+        }),
+        textMsg(2, "Chat 2 factual question?", u(102, "Bob"), {
+          chatId: -1002,
+        }),
+      );
+      await Bun.sleep(20);
+      expect(h.predictCalls).toHaveLength(2);
+
+      // Chat 3 arrives while chats 1 & 2 are sleeping in 5s debounce
+      await h.send(
+        textMsg(3, "Chat 3 huge win!", u(103, "Cara"), { chatId: -1003 }),
+      );
+      await Bun.sleep(20);
+
+      // Chat 3 was NOT dropped and reacted immediately!
+      expect(h.predictCalls).toHaveLength(3);
+      expect(logsOf(debugLogs, "proactive_shadow_dropped_busy")).toHaveLength(
+        0,
+      );
+      expect(callsOf(h.calls, "setMessageReaction")).toHaveLength(1);
+      expect(callsOf(h.calls, "setMessageReaction")[0]!.payload).toMatchObject({
+        chat_id: -1003,
+        message_id: 3,
+      });
+
+      // Cancel chats 1 & 2 debounces cleanly via direct mentions so bot.stop() returns immediately
+      await h.send(
+        mentionMsg(4, "@vesper_agent_bot ping", u(101, "Alice"), {
+          chatId: -1001,
+        }),
+        mentionMsg(5, "@vesper_agent_bot ping", u(102, "Bob"), {
+          chatId: -1002,
+        }),
+      );
+      await h.bot.stop();
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("calling bot.stop() while polling aborts 20s debounce immediately and prevents in-flight predict from executing proactive actions", async () => {
+    const predict1Started = createDeferred<void>();
+    const predict2Gate = createDeferred<ProactivePredictResult>();
+    const predict2Started = createDeferred<void>();
+    let pollCount = 0;
+
+    const h = createLiveProactiveHarness({
+      proactiveReplyDebounceMs: 20_000,
+      predictFn: (messages) => {
+        const last = messages.at(-1)!;
+        if (last.msgId === 1) {
+          predict1Started.resolve();
+          return shadowPred(
+            "reply_world",
+            { reply_world: 0.88, reply_social: 0.1 },
+            5,
+          );
+        }
+        predict2Started.resolve();
+        return predict2Gate.promise;
+      },
+      pickReaction: async () => "🔥",
+      replyFn: "Should never send after stop",
+      onApiCall: async (method, _payload, signal) => {
+        if (method === "getUpdates") {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return {
+              ok: true,
+              result: [
+                textMsg(1, "Will sleep in 20s debounce", u(101, "Alice"), {
+                  updateId: 1,
+                  chatId: -1001,
+                }),
+                textMsg(2, "In-flight predict during stop", u(102, "Bob"), {
+                  updateId: 2,
+                  chatId: -1002,
+                }),
+              ],
+            };
+          }
+          if (signal && !signal.aborted) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 25);
+              signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+          } else {
+            await Bun.sleep(25);
+          }
+          return { ok: true, result: [] };
+        }
+        return undefined;
+      },
+    });
+    try {
+      const startPromise = h.bot.start();
+      await Promise.all([predict1Started.promise, predict2Started.promise]);
+      // Let chat 1 enter its 20s debounce sleep while chat 2 awaits predict2Gate
+      await Bun.sleep(20);
+
+      const stopStartedAt = performance.now();
+      const stopPromise = h.bot.stop();
+      // Resolve chat 2's in-flight predict AFTER stop began -> must bail without acting
+      predict2Gate.resolve(
+        shadowPred("react", { react: 0.9, reply_social: 0.1 }, 5),
+      );
+      await stopPromise;
+      await startPromise;
+      const stopElapsedMs = performance.now() - stopStartedAt;
+
+      expect(stopElapsedMs).toBeLessThan(1_000);
+      expect(h.requests).toHaveLength(0);
+      expect(h.reactionRequests).toHaveLength(0);
+      expect(sentReplyCalls(h.calls)).toHaveLength(0);
+      expect(callsOf(h.calls, "setMessageReaction")).toHaveLength(0);
+    } finally {
+      predict2Gate.resolve(shadowPred("silent"));
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("reply_memory debounce is cancelled immediately when a direct trigger arrives", async () => {
+    const { logger, debugLogs } = createTestLogger();
+    const h = createLiveProactiveHarness({
+      logger,
+      proactiveReplyDebounceMs: 5_000,
+      predictFn: () =>
+        shadowPred(
+          "reply_memory",
+          { reply_memory: 0.84, reply_social: 0.1 },
+          5,
+        ),
+      replyFn: "Direct mention answer",
+    });
+    try {
+      await h.send(
+        textMsg(1, "Wait what did we decide last week?", u(101, "Alice")),
+      );
+      await Bun.sleep(15);
+
+      // Direct trigger arrives while proactive reply is sleeping in debounce
+      await h.send(
+        mentionMsg(
+          2,
+          "@vesper_agent_bot remind us what we decided",
+          u(102, "Bob"),
+        ),
+      );
+      await h.bot.stop();
+
+      expect(logsOf(debugLogs, "proactive_live_aborted_debounce")).toHaveLength(
+        1,
+      );
+      // Only the direct turn replied; proactive reply did not duplicate
+      expect(h.requests).toHaveLength(1);
+      expect(sentReplyCalls(h.calls)).toHaveLength(1);
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("restart-safe cooldown falls back to proactiveStore.getLastActedAt across bot restarts", async () => {
+    const sharedStore = new ChatThreadStore(":memory:");
+    let now = 1_750_000_000_000;
+
+    // First bot instance acts with a reaction
+    const h1 = createLiveProactiveHarness({
+      store: sharedStore,
+      nowMs: () => now,
+      settingsPatch: { proactiveReactCooldownMinutes: 15 },
+      predictFn: () => shadowPred("react", { react: 0.85 }, 10),
+      pickReaction: async () => "👍",
+    });
+    await h1.send(textMsg(1, "Great launch!", u(101, "Alice")));
+    await h1.bot.stop();
+    expect(callsOf(h1.calls, "setMessageReaction")).toHaveLength(1);
+
+    // Second bot instance starts fresh on the same SQLite DB 5 minutes later
+    now += 5 * 60_000;
+    const h2 = createLiveProactiveHarness({
+      store: sharedStore,
+      nowMs: () => now,
+      settingsPatch: { proactiveReactCooldownMinutes: 15 },
+      predictFn: () => shadowPred("react", { react: 0.85 }, 10),
+      pickReaction: async () => "🔥",
+    });
+    try {
+      await h2.send(textMsg(2, "Another launch!", u(102, "Bob")));
+      await h2.bot.stop();
+
+      expect(callsOf(h2.calls, "setMessageReaction")).toHaveLength(0);
+      expect(h2.reactionRequests).toHaveLength(0);
+      expect(h2.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 2,
+        action: "react",
+        outcome: "cooldown",
+        reason: "React cooldown (10m left)",
+      });
+    } finally {
+      await h2.bot.stop();
+      sharedStore.close();
+    }
+  });
+
+  test("live reply skips users currently in karma warning tone", async () => {
+    const now = 1_750_000_000_000;
+    const h = createLiveProactiveHarness({
+      karmaStore: true,
+      nowMs: () => now,
+      predictFn: () => shadowPred("reply_social", { reply_social: 0.8 }, 10),
+      replyFn: "Should not chime in on warned user",
+    });
+    try {
+      // Drop user 202 into warning tier (score <= 35, > 15)
+      for (let i = 0; i < 4; i += 1) {
+        h.karmaStore!.recordOffense(
+          {
+            userId: 202,
+            senderName: "WarnedUser",
+            threadKey: "-1001",
+            severity: "moderate",
+            category: "insult",
+            confidence: 0.9,
+            excerpt: `rude ${i}`,
+          },
+          DEFAULT_KARMA_POLICY,
+          now - (10 - i) * 1_000,
+        );
+      }
+
+      await h.send(textMsg(1, "Haha whatever", u(202, "WarnedUser")));
+      await h.bot.stop();
+
+      expect(h.requests).toHaveLength(0);
+      expect(sentReplyCalls(h.calls)).toHaveLength(0);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 1,
+        action: "reply_social",
+        outcome: "skipped",
+        reason: "Sender restricted by karma",
+      });
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("live reply is skipped if an assistant event was persisted after target message while predict was in flight", async () => {
+    const predictGate = Promise.withResolvers<ProactivePredictResult>();
+    const h = createLiveProactiveHarness({
+      predictFn: () => predictGate.promise,
+      replyFn: "Bot reply",
+    });
+    try {
+      await h.send(
+        textMsg(1, "Passive message before direct turn", u(101, "Alice")),
+      );
+      expect(h.predictCalls).toHaveLength(1);
+
+      // Direct mention arrives and completes while predict(1) is still in-flight
+      await h.send(
+        mentionMsg(2, "@vesper_agent_bot quick answer", u(102, "Bob")),
+      );
+      expect(sentReplyCalls(h.calls)).toHaveLength(1);
+
+      // Now predict(1) resolves with reply_social (no debounce)
+      predictGate.resolve(
+        shadowPred("reply_social", { reply_social: 0.85, react: 0.1 }, 12),
+      );
+      await h.bot.stop();
+
+      // Proactive reply did NOT send on top of the direct reply
+      expect(h.requests).toHaveLength(1);
+      expect(sentReplyCalls(h.calls)).toHaveLength(1);
+      expect(h.proactiveStore.listRecent()[0]).toMatchObject({
+        telegramMessageId: 1,
+        action: "reply_social",
+        outcome: "skipped",
+        reason: "Bot already replied after target message",
+      });
+    } finally {
+      predictGate.resolve(shadowPred("silent"));
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("end-to-end PromptPrefixGuard(throw) with real createAgent stays intact across live reply veto and acted turns", async () => {
+    const prefixGuard = new PromptPrefixGuard({ mode: "throw" });
+    const answers = [
+      // (a) Thread -1001: normal -> veto [[SKIP]] -> normal
+      "Normal reply A1",
+      "[[SKIP]]",
+      "Normal reply A2",
+      // (b) Thread -1002: normal -> acted proactive -> normal -> follow-up normal
+      "Normal reply B1",
+      "Helpful proactive B2",
+      "Normal reply B3",
+      "Normal reply B4",
+    ];
+    let callIndex = 0;
+    const fakeModelClient: ModelClient = {
+      callModel() {
+        const text = answers[callIndex++] ?? "fallback";
+        return {
+          async getText() {
+            return text;
+          },
+        };
+      },
+    };
+    const realAgent = createAgent(
+      {
+        apiKey: "test-key",
+        model: "deepseek/deepseek-v4.1-flash",
+        prefixGuard,
+      },
+      fakeModelClient,
+    );
+
+    const h = createLiveProactiveHarness({
+      replyFn: realAgent,
+      prefixGuard,
+      settingsPatch: { proactiveReplyCooldownMinutes: 0 },
+      predictFn: () =>
+        shadowPred("reply_social", { reply_social: 0.85, react: 0.1 }, 5),
+    });
+    try {
+      // (a) Thread -1001: normal turn -> proactive veto [[SKIP]] -> normal turn
+      await h.send(
+        mentionMsg(1, "@vesper_agent_bot hello A1", u(101, "Alice"), {
+          chatId: -1001,
+        }),
+      );
+      const snapshotAfterA1 = prefixGuard.snapshotThread("-1001");
+      expect(snapshotAfterA1?.messageHashes).toHaveLength(1);
+
+      await h.send(
+        textMsg(2, "Passive message vetoed by LLM", u(102, "Bob"), {
+          chatId: -1001,
+        }),
+      );
+      await h.bot.stop();
+      // Prefix snapshot is completely untouched after [[SKIP]] veto
+      expect(prefixGuard.snapshotThread("-1001")).toEqual(snapshotAfterA1);
+      expect(
+        h.proactiveStore.listRecent({ threadKey: "-1001" })[0],
+      ).toMatchObject({ outcome: "vetoed" });
+
+      await h.send(
+        mentionMsg(3, "@vesper_agent_bot follow up A2", u(101, "Alice"), {
+          chatId: -1001,
+        }),
+      );
+      expect(prefixGuard.snapshotThread("-1001")?.messageHashes).toHaveLength(
+        3,
+      );
+
+      // (b) Thread -1002: normal -> proactive acted (with ephemeral guidance) -> normal -> normal
+      await h.send(
+        mentionMsg(10, "@vesper_agent_bot hello B1", u(101, "Alice"), {
+          chatId: -1002,
+        }),
+      );
+      expect(prefixGuard.snapshotThread("-1002")?.messageHashes).toHaveLength(
+        1,
+      );
+
+      await h.send(
+        textMsg(11, "Passive message acted on proactively", u(102, "Bob"), {
+          chatId: -1002,
+        }),
+      );
+      await h.bot.stop();
+      expect(prefixGuard.snapshotThread("-1002")?.messageHashes).toHaveLength(
+        3,
+      );
+      expect(
+        h.proactiveStore.listRecent({ threadKey: "-1002" })[0],
+      ).toMatchObject({ outcome: "acted" });
+
+      // Next normal turn sees M2 without ephemeral guidance (at index 2 = prevLen - 1) -> zero mutation error
+      await h.send(
+        mentionMsg(12, "@vesper_agent_bot follow up B3", u(101, "Alice"), {
+          chatId: -1002,
+        }),
+      );
+      expect(prefixGuard.snapshotThread("-1002")?.messageHashes).toHaveLength(
+        5,
+      );
+
+      // Follow-up normal turn verifies committed clean M2 hash matches permanently
+      await h.send(
+        mentionMsg(13, "@vesper_agent_bot follow up B4", u(102, "Bob"), {
+          chatId: -1002,
+        }),
+      );
+      expect(prefixGuard.snapshotThread("-1002")?.messageHashes).toHaveLength(
+        7,
+      );
+      expect(callIndex).toBe(7);
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
   });
 });

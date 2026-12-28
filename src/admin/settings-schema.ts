@@ -92,6 +92,8 @@ export interface RuntimeSettings {
   proactiveMemoryThreshold: number;
   proactiveSocialEnabled: boolean;
   proactiveSocialThreshold: number;
+  proactiveReactCooldownMinutes: number;
+  proactiveReplyCooldownMinutes: number;
   proactiveLogSilent: boolean;
 }
 
@@ -148,7 +150,7 @@ const VALID_SERVICE_TIERS = new Set<AgentServiceTier>([
   "ultrafast",
 ]);
 
-const VALID_PROACTIVE_MODES = new Set<ProactiveMode>(["off", "shadow"]);
+const VALID_PROACTIVE_MODES = new Set<ProactiveMode>(["off", "shadow", "live"]);
 
 type SettingSpec<T = unknown> =
   | { kind: "boolean"; default: boolean }
@@ -396,16 +398,18 @@ const SETTING_SPECS: {
   proactiveMode: enumSpec(
     "off",
     VALID_PROACTIVE_MODES,
-    "Proactive mode must be one of: off, shadow.",
+    "Proactive mode must be one of: off, shadow, live.",
   ),
   proactiveReactEnabled: bool(),
-  proactiveReactThreshold: int(40, 5, 99, "Proactive react threshold"),
+  proactiveReactThreshold: int(35, 5, 99, "Proactive react threshold"),
   proactiveWorldEnabled: bool(),
   proactiveWorldThreshold: int(50, 5, 99, "Proactive world reply threshold"),
   proactiveMemoryEnabled: bool(),
   proactiveMemoryThreshold: int(40, 5, 99, "Proactive memory reply threshold"),
   proactiveSocialEnabled: bool(),
   proactiveSocialThreshold: int(35, 5, 99, "Proactive social reply threshold"),
+  proactiveReactCooldownMinutes: int(15, 0, 1_440, "Proactive react cooldown"),
+  proactiveReplyCooldownMinutes: int(30, 0, 1_440, "Proactive reply cooldown"),
   proactiveLogSilent: bool(false),
 };
 

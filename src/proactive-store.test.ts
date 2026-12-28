@@ -43,6 +43,7 @@ describe("ProactiveTriggerStore", () => {
       expect(store.getSummary()).toEqual({
         totalEvaluated: 0,
         triggeredCount: 0,
+        actedCount: 0,
         errorCount: 0,
         lastEvaluatedAt: null,
         byAction: {
@@ -116,6 +117,7 @@ describe("ProactiveTriggerStore", () => {
       expect(store.getSummary()).toEqual({
         totalEvaluated: 4,
         triggeredCount: 2,
+        actedCount: 0,
         errorCount: 1,
         lastEvaluatedAt: tick(),
         byAction: {
@@ -172,6 +174,150 @@ describe("ProactiveTriggerStore", () => {
         store.listRecent({ limit: 10 }).map((r) => r.telegramMessageId),
       ).toEqual([5, 4, 3]);
       expect(store.getSummary().totalEvaluated).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("tracks live outcomes (acted, vetoed, cooldown), actedCount, and per-thread getLastActedAt by category", () => {
+    const { db, store, tick, rec } = createHarness();
+    try {
+      expect(store.getLastActedAt("-1001", "react")).toBeNull();
+      expect(store.getLastActedAt("-1001", "reply")).toBeNull();
+
+      // Shadow/vetoed/cooldown do not set actedCount or getLastActedAt
+      rec({
+        telegramMessageId: 1,
+        messageExcerpt: "shadow react",
+        action: "react",
+        outcome: "shadow",
+      });
+      tick(1_000);
+      rec({
+        telegramMessageId: 2,
+        messageExcerpt: "vetoed reply",
+        action: "reply_social",
+        outcome: "vetoed",
+        reason: "LLM chose to stay silent",
+      });
+      tick(1_000);
+      rec({
+        telegramMessageId: 3,
+        messageExcerpt: "cooldown react",
+        action: "react",
+        outcome: "cooldown",
+        reason: "React cooldown (10m left)",
+      });
+
+      expect(store.getSummary().actedCount).toBe(0);
+      expect(store.getLastActedAt("-1001", "react")).toBeNull();
+      expect(store.getLastActedAt("-1001", "reply")).toBeNull();
+
+      // Acted react in thread -1001
+      const reactTs = tick(1_000);
+      rec({
+        telegramMessageId: 4,
+        messageExcerpt: "nice win!",
+        action: "react",
+        outcome: "acted",
+        reason: "🔥",
+      });
+      expect(store.getLastActedAt("-1001", "react")).toBe(reactTs);
+      expect(store.getLastActedAt("-1001", "reply")).toBeNull();
+      expect(store.getLastActedAt("-1002", "react")).toBeNull();
+
+      // Acted reply_world in thread -1001
+      const worldTs = tick(5_000);
+      rec({
+        telegramMessageId: 5,
+        messageExcerpt: "how does WAL work?",
+        action: "reply_world",
+        outcome: "acted",
+      });
+      expect(store.getLastActedAt("-1001", "reply")).toBe(worldTs);
+      expect(store.getLastActedAt("-1001", "react")).toBe(reactTs);
+
+      // Newer acted reply_memory updates reply timestamp; different thread stays isolated
+      const memoryTs = tick(5_000);
+      rec({
+        telegramMessageId: 6,
+        messageExcerpt: "what did we pick earlier?",
+        action: "reply_memory",
+        outcome: "acted",
+      });
+      tick(5_000);
+      const otherThreadReplyTs = tick(1_000);
+      rec({
+        threadKey: "-1002",
+        chatId: -1002,
+        telegramMessageId: 7,
+        messageExcerpt: "other chat reply",
+        action: "reply_social",
+        outcome: "acted",
+      });
+
+      expect(store.getLastActedAt("-1001", "reply")).toBe(memoryTs);
+      expect(store.getLastActedAt("-1002", "reply")).toBe(otherThreadReplyTs);
+      expect(store.getLastActedAt("-1002", "react")).toBeNull();
+
+      const summary = store.getSummary();
+      expect(summary.totalEvaluated).toBe(7);
+      expect(summary.triggeredCount).toBe(7);
+      expect(summary.actedCount).toBe(4);
+
+      // triggeredOnly includes shadow, acted, vetoed, cooldown
+      expect(
+        store
+          .listRecent({ triggeredOnly: true })
+          .map((r) => [r.telegramMessageId, r.outcome]),
+      ).toEqual([
+        [7, "acted"],
+        [6, "acted"],
+        [5, "acted"],
+        [4, "acted"],
+        [3, "cooldown"],
+        [2, "vetoed"],
+        [1, "shadow"],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("excludes outcome=error records with non-silent action from triggeredCount and byAction", () => {
+    const { db, store, tick, rec } = createHarness();
+    try {
+      rec({
+        telegramMessageId: 1,
+        messageExcerpt: "react failed",
+        action: "react",
+        outcome: "error",
+        reason: "Bad Request: REACTION_INVALID",
+      });
+      tick(1_000);
+      rec({
+        telegramMessageId: 2,
+        messageExcerpt: "world reply failed",
+        action: "reply_world",
+        outcome: "error",
+        reason: "OpenRouter 503",
+      });
+
+      expect(store.getSummary()).toEqual({
+        totalEvaluated: 2,
+        triggeredCount: 0,
+        actedCount: 0,
+        errorCount: 2,
+        lastEvaluatedAt: tick(),
+        byAction: {
+          react: 0,
+          reply_world: 0,
+          reply_memory: 0,
+          reply_social: 0,
+        },
+      });
+      // Errors still appear in triggeredOnly view
+      expect(store.listRecent({ triggeredOnly: true })).toHaveLength(2);
     } finally {
       db.close();
     }

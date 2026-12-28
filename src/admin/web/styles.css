@@ -1888,6 +1888,13 @@ html:has(.tg-endpoint-dialog[open]) {
 
 /* Proactive Mode Trigger Log */
 
+.tg-proactive-reason {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--subtitle);
+  overflow-wrap: anywhere;
+}
+
 .tg-proactive-scores {
   font-size: 11.5px;
   line-height: 1.35;

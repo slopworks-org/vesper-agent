@@ -672,7 +672,7 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
 
   test("diffs and validates proactive mode settings and default proactive summary", () => {
     const patch: Partial<RuntimeSettings> = {
-      proactiveMode: "shadow",
+      proactiveMode: "live",
       proactiveReactEnabled: false,
       proactiveReactThreshold: 55,
       proactiveWorldEnabled: false,
@@ -681,6 +681,8 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
       proactiveMemoryThreshold: 45,
       proactiveSocialEnabled: false,
       proactiveSocialThreshold: 50,
+      proactiveReactCooldownMinutes: 20,
+      proactiveReplyCooldownMinutes: 45,
       proactiveLogSilent: true,
     };
     expect(diffKeys(patch)).toEqual(Object.keys(patch).toSorted());
@@ -691,20 +693,25 @@ describe("tools settings cloning, diffing, validation, and summary helpers", () 
       proactiveWorldThreshold: 100,
       proactiveMemoryThreshold: 40.5,
       proactiveSocialThreshold: Number.NaN,
+      proactiveReactCooldownMinutes: -1,
+      proactiveReplyCooldownMinutes: 1441,
     });
-    (invalid as unknown as Record<string, unknown>).proactiveMode = "live";
+    (invalid as unknown as Record<string, unknown>).proactiveMode = "active";
     expectErrorKeys(validateDraftSettings(invalid), [
       "proactiveMode",
       "proactiveReactThreshold",
       "proactiveWorldThreshold",
       "proactiveMemoryThreshold",
       "proactiveSocialThreshold",
+      "proactiveReactCooldownMinutes",
+      "proactiveReplyCooldownMinutes",
     ]);
 
     expect(createDefaultProactiveSummary()).toEqual({
       configured: false,
       totalEvaluated: 0,
       triggeredCount: 0,
+      actedCount: 0,
       errorCount: 0,
       lastEvaluatedAt: null,
       byAction: { react: 0, reply_world: 0, reply_memory: 0, reply_social: 0 },

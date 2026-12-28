@@ -9,7 +9,8 @@ import {
   truncateCodePoints,
 } from "./sqlite-helpers.ts";
 
-type ProactiveTriggerOutcome = "shadow" | "silent" | "skipped" | "error";
+export type ProactiveTriggerOutcome =
+  "shadow" | "acted" | "vetoed" | "cooldown" | "silent" | "skipped" | "error";
 
 export interface RecordProactiveTriggerInput {
   threadKey: string;
@@ -51,6 +52,7 @@ export interface ProactiveTriggerRecord {
 export interface ProactiveLogSummary {
   totalEvaluated: number;
   triggeredCount: number;
+  actedCount: number;
   errorCount: number;
   lastEvaluatedAt: number | null;
   byAction: {
@@ -97,12 +99,17 @@ interface ProactiveTriggerRow {
 interface SummaryRow {
   total_evaluated: number;
   triggered_count: number | null;
+  acted_count: number | null;
   error_count: number | null;
   last_evaluated_at: number | null;
   count_react: number | null;
   count_world: number | null;
   count_memory: number | null;
   count_social: number | null;
+}
+
+interface LastActedRow {
+  last_acted_at: number | null;
 }
 
 type InsertTriggerParams = [
@@ -249,14 +256,29 @@ export class ProactiveTriggerStore {
       summary: db.prepare<SummaryRow, []>(`
         SELECT
           COUNT(*) AS total_evaluated,
-          SUM(CASE WHEN action != 'silent' THEN 1 ELSE 0 END) AS triggered_count,
+          SUM(CASE WHEN action != 'silent' AND outcome != 'error' THEN 1 ELSE 0 END) AS triggered_count,
+          SUM(CASE WHEN outcome = 'acted' THEN 1 ELSE 0 END) AS acted_count,
           SUM(CASE WHEN outcome = 'error' THEN 1 ELSE 0 END) AS error_count,
           MAX(created_at) AS last_evaluated_at,
-          SUM(CASE WHEN action = 'react' THEN 1 ELSE 0 END) AS count_react,
-          SUM(CASE WHEN action = 'reply_world' THEN 1 ELSE 0 END) AS count_world,
-          SUM(CASE WHEN action = 'reply_memory' THEN 1 ELSE 0 END) AS count_memory,
-          SUM(CASE WHEN action = 'reply_social' THEN 1 ELSE 0 END) AS count_social
+          SUM(CASE WHEN action = 'react' AND outcome != 'error' THEN 1 ELSE 0 END) AS count_react,
+          SUM(CASE WHEN action = 'reply_world' AND outcome != 'error' THEN 1 ELSE 0 END) AS count_world,
+          SUM(CASE WHEN action = 'reply_memory' AND outcome != 'error' THEN 1 ELSE 0 END) AS count_memory,
+          SUM(CASE WHEN action = 'reply_social' AND outcome != 'error' THEN 1 ELSE 0 END) AS count_social
         FROM proactive_trigger_logs
+      `),
+      lastActedReact: db.prepare<LastActedRow, [string]>(`
+        SELECT MAX(created_at) AS last_acted_at
+        FROM proactive_trigger_logs
+        WHERE thread_key = ?
+          AND outcome = 'acted'
+          AND action = 'react'
+      `),
+      lastActedReply: db.prepare<LastActedRow, [string]>(`
+        SELECT MAX(created_at) AS last_acted_at
+        FROM proactive_trigger_logs
+        WHERE thread_key = ?
+          AND outcome = 'acted'
+          AND action IN ('reply_world', 'reply_memory', 'reply_social')
       `),
       deleteAll: db.prepare<never, []>("DELETE FROM proactive_trigger_logs"),
     };
@@ -323,6 +345,7 @@ export class ProactiveTriggerStore {
     return {
       totalEvaluated: row?.total_evaluated ?? 0,
       triggeredCount: row?.triggered_count ?? 0,
+      actedCount: row?.acted_count ?? 0,
       errorCount: row?.error_count ?? 0,
       lastEvaluatedAt: row?.last_evaluated_at ?? null,
       byAction: {
@@ -332,6 +355,17 @@ export class ProactiveTriggerStore {
         reply_social: row?.count_social ?? 0,
       },
     };
+  }
+
+  getLastActedAt(
+    threadKey: string,
+    category: "react" | "reply",
+  ): number | null {
+    const stmt =
+      category === "react"
+        ? this.stmts.lastActedReact
+        : this.stmts.lastActedReply;
+    return stmt.get(threadKey)?.last_acted_at ?? null;
   }
 
   clear(): number {

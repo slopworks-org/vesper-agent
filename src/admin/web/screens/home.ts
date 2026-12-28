@@ -108,9 +108,13 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         : proactiveSummary.errorCount > 0 &&
             proactiveSummary.triggeredCount === 0
           ? "Error"
-          : proactiveSummary.triggeredCount > 0
-            ? `Shadow · ${proactiveSummary.triggeredCount}`
-            : "Shadow";
+          : draft.proactiveMode === "live"
+            ? proactiveSummary.actedCount > 0
+              ? `Live · ${proactiveSummary.actedCount}`
+              : "Live"
+            : proactiveSummary.triggeredCount > 0
+              ? `Shadow · ${proactiveSummary.triggeredCount}`
+              : "Shadow";
   const proactiveTone: ValueTone =
     draft.proactiveMode === "off"
       ? "default"
@@ -119,7 +123,9 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         : proactiveSummary.errorCount > 0 &&
             proactiveSummary.triggeredCount === 0
           ? "destructive"
-          : "accent";
+          : draft.proactiveMode === "live"
+            ? "ok"
+            : "accent";
 
   container.appendChild(
     createSection({

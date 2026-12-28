@@ -17,6 +17,8 @@ import {
   type ModelClient,
   type SummaryMode,
 } from "./agent.ts";
+import { isProactiveSkipResponse } from "./proactive-live.ts";
+import { PromptPrefixGuard } from "./prompt-prefix-guard.ts";
 import type { AgentReplyTelemetry } from "./reply-telemetry.ts";
 import type {
   ResolvedToolSet,
@@ -2597,5 +2599,125 @@ describe("createAgent tool integration", () => {
     expect(captured?.failedStage).toBe("tool_resolve");
     expect(captured?.toolResolveMs).toBeGreaterThanOrEqual(0);
     expect(captured?.llmTotalMs).toBe(0);
+  });
+
+  test("pickReaction uses compaction profile, separate session/cacheKey, no tools, no prefixGuard touch, and parses emoji choices", async () => {
+    const prefixGuard = new PromptPrefixGuard({ mode: "throw" });
+    const responses = ["🔥", "❤️", "NONE", "not an emoji 🚀"];
+    const { requests, client } = mockTextClient(
+      (_req, attempt) => responses[attempt - 1] ?? "NONE",
+    );
+
+    const agent = makeAgent(client, {
+      model: "openai/gpt-5.4",
+      compactionModel: "google/gemini-2.5-flash",
+      compactionProvider: "google-ai-studio",
+      compactionProviderAllowFallbacks: false,
+      compactionReasoningEffort: "none",
+      compactionServiceTier: "flex",
+      prefixGuard,
+    });
+
+    expect(
+      await agent.pickReaction!({ threadKey: "-1001", prompt: "Msg 1" }),
+    ).toBe("🔥");
+    expect(
+      await agent.pickReaction!({ threadKey: "-1001", prompt: "Msg 2" }),
+    ).toBe("❤");
+    expect(
+      await agent.pickReaction!({ threadKey: "-1001", prompt: "Msg 3" }),
+    ).toBeNull();
+    expect(
+      await agent.pickReaction!({ threadKey: "-1001", prompt: "Msg 4" }),
+    ).toBeNull();
+
+    expect(requests).toHaveLength(4);
+    expect(requests[0]).toMatchObject({
+      model: "google/gemini-2.5-flash",
+      provider: {
+        order: ["google-ai-studio"],
+        only: ["google-ai-studio"],
+        allowFallbacks: false,
+      },
+      reasoning: { enabled: false },
+      serviceTier: "flex",
+      sessionId: "tg:-1001:proactive-react",
+      promptCacheKey: "tg:proactive:react",
+    });
+    expect(requests[0]!.tools).toBeUndefined();
+    expect(prefixGuard.snapshotThread("-1001")).toBeUndefined();
+  });
+
+  test("pickReaction falls back without reasoning override on 400/422 rejection", async () => {
+    await withSilencedWarn(async () => {
+      const { requests, client } = mockTextClient((_req, attempt) => {
+        if (attempt === 1) {
+          throw httpError(400, "Reasoning not supported");
+        }
+        return "👍";
+      });
+      const agent = makeAgent(client, {
+        compactionReasoningEffort: "low",
+      });
+
+      const emoji = await agent.pickReaction!({
+        threadKey: "-1009",
+        prompt: "Nice job",
+      });
+      expect(emoji).toBe("👍");
+      expect(requests).toHaveLength(2);
+      expect(requests[0]!.reasoning).toEqual({ effort: "low" });
+      expect(requests[1]!.reasoning).toBeUndefined();
+    });
+  });
+
+  test("suppressPrefixCommitOn prevents PromptPrefixGuard commit on [[SKIP]] while committing normal answers", async () => {
+    const prefixGuard = new PromptPrefixGuard({ mode: "throw" });
+    const answers = ["First answer", "[[SKIP]]", "Normal second answer"];
+    const { client } = mockTextClient(
+      (_req, attempt) => answers[attempt - 1] ?? "ok",
+    );
+    const agent = makeAgent(client, { prefixGuard });
+
+    // Turn 1: normal reply commits 1 message
+    expect(
+      await agent.reply(
+        replyReq([{ role: "user", content: "Alice: hi" }], {
+          suppressPrefixCommitOn: isProactiveSkipResponse,
+        }),
+      ),
+    ).toBe("First answer");
+    const afterTurn1 = prefixGuard.snapshotThread("-1001");
+    expect(afterTurn1?.messageHashes).toHaveLength(1);
+
+    // Turn 2: proactive veto [[SKIP]] with 3 messages must NOT commit
+    expect(
+      await agent.reply(
+        replyReq(
+          [
+            { role: "user", content: "Alice: hi" },
+            { role: "assistant", content: "First answer" },
+            { role: "user", content: "Bob: maybe proactive\n\n[guidance]" },
+          ],
+          { suppressPrefixCommitOn: isProactiveSkipResponse },
+        ),
+      ),
+    ).toBe("[[SKIP]]");
+    expect(prefixGuard.snapshotThread("-1001")).toEqual(afterTurn1);
+
+    // Turn 3: normal reply with different 3rd message succeeds and commits 3 messages
+    expect(
+      await agent.reply(
+        replyReq(
+          [
+            { role: "user", content: "Alice: hi" },
+            { role: "assistant", content: "First answer" },
+            { role: "user", content: "Bob: maybe proactive\nCara: @bot help" },
+          ],
+          { suppressPrefixCommitOn: isProactiveSkipResponse },
+        ),
+      ),
+    ).toBe("Normal second answer");
+    expect(prefixGuard.snapshotThread("-1001")?.messageHashes).toHaveLength(3);
   });
 });
