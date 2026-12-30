@@ -105,7 +105,7 @@ const FORWARD_CLAUSE_END_RE =
   /, \d{4}-\d{2}-\d{2}(?=$|; (?:via |reply to |external reply to ))/;
 const DATE_SUFFIX_RE = /, \d{4}-\d{2}-\d{2}$/;
 const VIA_USERNAME_RE = /^@[a-zA-Z0-9_]+$/;
-const VOICE_SUFFIX_RE = / \[voice \d+:\d{2}\]$/;
+const VOICE_SUFFIX_RE = / \[(?:voice|video note) \d+:\d{2}\]$/;
 const FORWARDED_REPLY_TARGET_SUFFIX_RE =
   / \((?:forwarded from .+|linked channel post(?:, by .+)?), \d{4}-\d{2}-\d{2}\)$/;
 
@@ -492,7 +492,9 @@ export function buildHydratedProactiveWindowMessages(
         ? options.resolveCachedVoiceTranscript(event.primaryVoiceFileUniqueId)
         : null);
     const media = event.hasPrimaryVoice
-      ? "voice_message"
+      ? parsed.inferredMedia === "video_message"
+        ? "video_message"
+        : "voice_message"
       : ((event.primaryAttachmentKind
           ? ATTACHMENT_KIND_TO_PROACTIVE_MEDIA[event.primaryAttachmentKind]
           : null) ?? parsed.inferredMedia);

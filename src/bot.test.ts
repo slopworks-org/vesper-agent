@@ -4019,7 +4019,7 @@ describe("toolContext and deliverReminder", () => {
         [
           "[voice 0:04]",
           "[audio]",
-          "[video note]",
+          "[voice 0:06]",
           "[document: notes.pdf]",
           "[sticker]",
           "[sticker]",
@@ -4411,18 +4411,6 @@ describe("voice messages lazy transcription", () => {
             caption: "track",
             extra: {
               audio: { file_id: "a1", file_unique_id: "ua1", duration: 60 },
-            },
-          },
-          {
-            id: 13,
-            offset: 12,
-            extra: {
-              video_note: {
-                file_id: "vn1",
-                file_unique_id: "uvn1",
-                length: 240,
-                duration: 15,
-              },
             },
           },
           {
@@ -6912,6 +6900,7 @@ function createShadowHarness(options?: {
   maxConcurrentProactiveEvals?: number;
   voiceTranscriptCache?: VoiceTranscriptLruCache;
   audioTranscriber?: AudioTranscriber;
+  eagerAudioTranscription?: boolean;
   downloadAudio?: AudioDownloader;
 }) {
   const store = options?.store ?? new ChatThreadStore(":memory:");
@@ -6960,6 +6949,7 @@ function createShadowHarness(options?: {
         maxConcurrentProactiveEvals: options?.maxConcurrentProactiveEvals,
         voiceTranscriptCache: options?.voiceTranscriptCache,
         audioTranscriber: options?.audioTranscriber,
+        eagerAudioTranscription: options?.eagerAudioTranscription,
         downloadAudio: options?.downloadAudio,
         mediaGroupDebounceMs: 10,
         mediaGroupMaxWaitMs: 50,
@@ -7871,6 +7861,9 @@ function createLiveProactiveHarness(options?: {
   prefixGuard?: PromptPrefixGuard;
   imagePrefixCache?: ImagePromptPrefixCache;
   downloadImage?: ImageDownloader;
+  downloadAudio?: AudioDownloader;
+  audioTranscriber?: AudioTranscriber;
+  eagerAudioTranscription?: boolean;
   onApiCall?: SetupTestBotOptions["onApiCall"];
 }) {
   const store = options?.store ?? new ChatThreadStore(":memory:");
@@ -7936,6 +7929,9 @@ function createLiveProactiveHarness(options?: {
         prefixGuard: options?.prefixGuard,
         imagePrefixCache: options?.imagePrefixCache,
         downloadImage: options?.downloadImage,
+        downloadAudio: options?.downloadAudio,
+        audioTranscriber: options?.audioTranscriber,
+        eagerAudioTranscription: options?.eagerAudioTranscription,
         logger: options?.logger,
       },
     },
@@ -8729,5 +8725,784 @@ describe("proactive live mode", () => {
       await h.bot.stop();
       h.store.close();
     }
+  });
+});
+
+describe("eager local ASR", () => {
+  test("transcribes passive voice messages immediately on arrival without a trigger and enforces safety caps", async () => {
+    const transcribed: string[] = [];
+    const downloaded: string[] = [];
+
+    await withTestBot(
+      "unused",
+      {
+        botOptions: {
+          eagerAudioTranscription: true,
+          maxAudioDurationSec: 30,
+          maxAudioBytes: 5_000,
+          downloadAudio: async (voice) => {
+            downloaded.push(voice.fileUniqueId);
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber((req) => {
+            transcribed.push(req.fileName);
+            return "spoken passively";
+          }),
+        },
+      },
+      async ({ bot, store, send, requests }) => {
+        const baseTime = 1_700_000_000;
+        await send(
+          voiceMsg(1, "vf-ok", "vu-ok", 10, baseTime, { fileSize: 1_000 }),
+        );
+        await send(
+          voiceMsg(2, "vf-long", "vu-long", 90, baseTime + 1, {
+            fileSize: 1_000,
+          }),
+        );
+        await send(
+          voiceMsg(3, "vf-big", "vu-big", 10, baseTime + 2, {
+            fileSize: 9_000,
+          }),
+        );
+        while (
+          store.getActivePrimaryVoiceForMessage("-1001", 1)
+            ?.transcriptStatus === "pending"
+        ) {
+          await Bun.sleep(5);
+        }
+        await bot.stop();
+
+        expect(requests).toHaveLength(0);
+        expect(downloaded).toEqual(["vu-ok"]);
+        expect(transcribed).toHaveLength(1);
+
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 1)).toMatchObject(
+          {
+            transcriptStatus: "done",
+            transcriptText: "spoken passively",
+          },
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "skipped",
+            transcriptError: "too_long",
+          },
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 3)).toMatchObject(
+          {
+            transcriptStatus: "skipped",
+            transcriptError: "too_large",
+          },
+        );
+
+        const content = snapMsgs(store)[0]?.content ?? "";
+        expect(content).toContain("Alice: [voice 0:10]: spoken passively");
+        expect(content).toContain(
+          "Alice: [voice 1:30 (too long to transcribe)]",
+        );
+        expect(content).toContain(
+          "Alice: [voice 0:10 (too large to transcribe)]",
+        );
+      },
+    );
+  });
+
+  test("defers proactive evaluation until eager voice transcription completes and passes spoken transcript", async () => {
+    const transcribeStarted = createDeferred<void>();
+    const transcribeGate = createDeferred<void>();
+    const predictDone = createDeferred<void>();
+    const h = createShadowHarness({
+      eagerAudioTranscription: true,
+      predictFn: async () => {
+        predictDone.resolve();
+        return {
+          ...shadowPred("reply_social", undefined, 10),
+          variant: "rubert-tiny2",
+        };
+      },
+      downloadAudio: async () => mockAudioOk(),
+      audioTranscriber: mockTranscriber(async () => {
+        transcribeStarted.resolve();
+        await transcribeGate.promise;
+        return "does anyone know the deploy schedule";
+      }),
+    });
+    try {
+      await h.send(voiceMsg(10, "vf-pro", "vu-pro", 8, 1_700_000_000));
+      await transcribeStarted.promise;
+      expect(h.predictCalls).toHaveLength(0);
+
+      transcribeGate.resolve();
+      await predictDone.promise;
+      await h.bot.stop();
+
+      expect(h.predictCalls).toHaveLength(1);
+      expect(h.predictCalls[0]?.messages.at(-1)).toMatchObject({
+        msgId: 10,
+        media: "voice_message",
+        text: "does anyone know the deploy schedule",
+      });
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("deduplicates in-flight eager transcription when a trigger arrives before completion", async () => {
+    const started = createDeferred<void>();
+    const gate = createDeferred<void>();
+    const replyDone = createDeferred<void>();
+    let downloadCount = 0;
+    let transcribeCount = 0;
+
+    await withTestBot(
+      () => {
+        replyDone.resolve();
+        return "Got it!";
+      },
+      {
+        botOptions: {
+          detachUpdates: true,
+          eagerAudioTranscription: true,
+          downloadAudio: async () => {
+            downloadCount += 1;
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber(async () => {
+            transcribeCount += 1;
+            started.resolve();
+            await gate.promise;
+            return "in-flight voice transcript";
+          }),
+        },
+      },
+      async ({ bot, send, requests }) => {
+        await send(voiceMsg(20, "vf-inf", "vu-inf", 12, 1_700_000_000));
+        await started.promise;
+
+        await send(
+          mentionMsg(21, "@vesper_agent_bot respond to that", u(102, "Bob"), {
+            replyToMessage: makeReplyMsg({
+              messageId: 20,
+              from: u(101, "Alice"),
+              voice: voiceRef("vf-inf", "vu-inf", 12),
+            }),
+          }),
+        );
+        // Allow trigger to reach in-flight await before releasing gate.
+        await Bun.sleep(20);
+        gate.resolve();
+        await replyDone.promise;
+        await bot.stop();
+
+        expect(downloadCount).toBe(1);
+        expect(transcribeCount).toBe(1);
+        expect(requests).toHaveLength(1);
+        const promptText = requests[0]?.messages
+          .map((m) => (typeof m.content === "string" ? m.content : ""))
+          .join("\n");
+        expect(promptText).toContain("in-flight voice transcript");
+      },
+    );
+  });
+
+  test("preserves prior prompt-cache prefix when unrelated assistant reply finishes before eager transcription, and still attaches transcript on later reply", async () => {
+    const started = createDeferred<void>();
+    const gate = createDeferred<void>();
+    const prefixGuard = new PromptPrefixGuard({ mode: "throw" });
+
+    await withTestBot(
+      (_req, turn) => `Reply ${turn}`,
+      {
+        botOptions: {
+          detachUpdates: true,
+          eagerAudioTranscription: true,
+          prefixGuard,
+          downloadAudio: async () => mockAudioOk(),
+          audioTranscriber: mockTranscriber(async () => {
+            started.resolve();
+            await gate.promise;
+            return "late eager transcript";
+          }),
+        },
+      },
+      async ({ bot, store, send, requests }) => {
+        // Passive voice starts eager transcription and blocks.
+        await send(voiceMsg(30, "vf-late", "vu-late", 12, 1_700_000_000));
+        await started.promise;
+
+        // Simulate an assistant reply committed before eager job resolves.
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "assistant",
+          role: "assistant",
+          content: "Earlier assistant reply",
+          telegramMessageId: 31,
+        });
+
+        gate.resolve();
+        while (
+          store.getActivePrimaryVoiceForMessage("-1001", 30)
+            ?.transcriptStatus === "pending"
+        ) {
+          await Bun.sleep(5);
+        }
+
+        const voiceRow = store.getActivePrimaryVoiceForMessage("-1001", 30);
+        expect(voiceRow?.transcriptStatus).toBe("done");
+        expect(voiceRow?.transcriptText).toBe("late eager transcript");
+        expect(voiceRow?.prefixRenderedLine).toBe("[voice 0:12]");
+        expect(voiceRow?.prefixRenderedEpoch).toBe(
+          store.getThreadEpoch("-1001"),
+        );
+
+        const priorSnapshot = snapMsgs(store);
+        expect(priorSnapshot[0]?.content).toContain("Alice: [voice 0:12]");
+        expect(priorSnapshot[0]?.content).not.toContain(
+          "late eager transcript",
+        );
+
+        // Turn 2 replies directly to voice 30 -> prior row stays frozen, tail gets transcript.
+        await send(
+          mentionMsg(32, "@vesper_agent_bot what did she say?", u(102, "Bob"), {
+            replyToMessage: makeReplyMsg({
+              messageId: 30,
+              from: u(101, "Alice"),
+              voice: voiceRef("vf-late", "vu-late", 12),
+            }),
+          }),
+        );
+        await bot.stop();
+
+        expect(requests).toHaveLength(1);
+        expect(requests[0]?.messages[0]?.content).toContain(
+          "Alice: [voice 0:12]",
+        );
+        expect(requests[0]?.messages[0]?.content).not.toContain(
+          "late eager transcript",
+        );
+        expect(requests[0]?.messages.at(-1)?.content).toContain(
+          "[replied voice 0:12]: late eager transcript",
+        );
+      },
+    );
+  });
+
+  test("bypasses passive lookback, per-trigger count, and total duration caps when eagerAudioTranscription is true", async () => {
+    const baseTime = 1_700_000_000;
+    const runScenario = async (eager: boolean): Promise<string[]> => {
+      const transcribedIds: string[] = [];
+      await withTestBot(
+        "Summary!",
+        {
+          settings: { passiveAudioLookbackCount: 1 },
+          botOptions: {
+            eagerAudioTranscription: eager,
+            maxAudioPerTrigger: 2,
+            maxTotalAudioDurationPerTriggerSec: 150,
+            maxAudioDurationSec: 300,
+            passiveAudioLookbackWindowMs: 60_000,
+            downloadAudio: async (voice) => {
+              transcribedIds.push(voice.fileUniqueId);
+              return mockAudioOk();
+            },
+            audioTranscriber: mockTranscriber("hello"),
+          },
+        },
+        async ({ bot, store, send }) => {
+          // Pre-populate 4 passive voices older than the lookback window directly in store
+          // so we test resolveVoicesForTrigger cap behavior independently of onPassive.
+          for (let i = 1; i <= 4; i += 1) {
+            store.appendEvent({
+              threadKey: "-1001",
+              kind: "message",
+              role: "user",
+              content: "Alice:",
+              telegramMessageId: i,
+              senderId: 101,
+              senderName: "Alice",
+              createdAt: (baseTime - 3_600 + i) * 1000,
+              voices: [
+                {
+                  fileId: `vf-${i}`,
+                  fileUniqueId: `vu-${i}`,
+                  duration: 60,
+                  sourceRole: "primary",
+                  originTelegramMessageId: i,
+                  transcriptStatus: "pending",
+                },
+              ],
+            });
+          }
+          await send(
+            mentionMsg(10, "@vesper_agent_bot summarize", u(102, "Bob"), {
+              date: baseTime,
+            }),
+          );
+          await bot.stop();
+        },
+      );
+      return transcribedIds;
+    };
+
+    const lazyIds = await runScenario(false);
+    expect(lazyIds).toEqual([]);
+
+    const eagerIds = await runScenario(true);
+    expect(eagerIds.toSorted()).toEqual(["vu-1", "vu-2", "vu-3", "vu-4"]);
+  });
+
+  test("ingests and transcribes incoming group video_note messages and labels replies to video_note", async () => {
+    const transcribed: string[] = [];
+
+    await withTestBot(
+      "Watched!",
+      {
+        botOptions: {
+          eagerAudioTranscription: true,
+          downloadAudio: async (voice) => ({
+            ...mockAudioOk(),
+            format: "m4a",
+            mimeType: "audio/mp4",
+            fileName: `${voice.fileUniqueId}.m4a`,
+          }),
+          audioTranscriber: mockTranscriber((req) => {
+            transcribed.push(req.fileName);
+            return "circle video message text";
+          }),
+        },
+      },
+      async ({ bot, store, send, requests }) => {
+        await send(
+          makeGroupUpdate({
+            updateId: 1,
+            messageId: 50,
+            date: 1_700_000_000,
+            from: u(101, "Alice"),
+            extra: {
+              video_note: {
+                file_id: "vn-file-1",
+                file_unique_id: "uvn-1",
+                length: 240,
+                duration: 14,
+                file_size: 4_000,
+              },
+            },
+          }),
+        );
+        while (
+          store.getActivePrimaryVoiceForMessage("-1001", 50)
+            ?.transcriptStatus === "pending"
+        ) {
+          await Bun.sleep(5);
+        }
+        await bot.stop();
+
+        expect(transcribed).toEqual(["uvn-1.m4a"]);
+        expect(
+          store.getActivePrimaryVoiceForMessage("-1001", 50),
+        ).toMatchObject({
+          transcriptStatus: "done",
+          transcriptText: "circle video message text",
+        });
+        expect(snapMsgs(store)[0]?.content).toContain(
+          "Alice: [voice 0:14]: circle video message text",
+        );
+
+        await send(
+          mentionMsg(51, "@vesper_agent_bot thoughts?", u(102, "Bob"), {
+            replyToMessage: makeReplyMsg({
+              messageId: 50,
+              from: u(101, "Alice"),
+              extra: {
+                video_note: {
+                  file_id: "vn-file-1",
+                  file_unique_id: "uvn-1",
+                  length: 240,
+                  duration: 14,
+                  file_size: 4_000,
+                },
+              },
+            }),
+          }),
+        );
+        await bot.stop();
+
+        const promptText = requests[0]?.messages
+          .map((m) => (typeof m.content === "string" ? m.content : ""))
+          .join("\n");
+        expect(promptText).toContain("Bob (reply to Alice [video note 0:14])");
+      },
+    );
+  });
+
+  test("aborts in-flight eager background voice transcription cleanly on bot.stop() without marking failed_permanent", async () => {
+    const started = createDeferred<void>();
+    let sawAbort = false;
+
+    await withTestBot(
+      "unused",
+      {
+        botOptions: {
+          eagerAudioTranscription: true,
+          downloadAudio: async () => mockAudioOk(),
+          audioTranscriber: {
+            transcribe: async (req) => {
+              started.resolve();
+              return new Promise((_resolve, reject) => {
+                if (req.signal?.aborted) {
+                  sawAbort = true;
+                  reject(new AudioTranscriptionError("aborted", "permanent"));
+                  return;
+                }
+                req.signal?.addEventListener(
+                  "abort",
+                  () => {
+                    sawAbort = true;
+                    reject(new AudioTranscriptionError("aborted", "permanent"));
+                  },
+                  { once: true },
+                );
+              });
+            },
+          },
+        },
+      },
+      async ({ bot, store, send }) => {
+        await send(voiceMsg(60, "vf-stop", "vu-stop", 10, 1_700_000_000));
+        await started.promise;
+        await bot.stop();
+
+        expect(sawAbort).toBe(true);
+        const voiceRow = store.getActivePrimaryVoiceForMessage("-1001", 60);
+        expect(voiceRow?.transcriptStatus).toBe("pending");
+        expect(voiceRow?.transcriptAttempts).toBe(0);
+      },
+    );
+  });
+
+  test("preserves prior prompt-cache prefix when eager voice finishes mid-executeProactiveLiveReply", async () => {
+    const voiceStarted = createDeferred<void>();
+    const voiceGate = createDeferred<void>();
+    const replyStarted = createDeferred<void>();
+    const replyGate = createDeferred<void>();
+    const h = createLiveProactiveHarness({
+      prefixGuard: new PromptPrefixGuard({ mode: "throw" }),
+      eagerAudioTranscription: true,
+      predictFn: async () =>
+        shadowPred("reply_social", { reply_social: 0.9, react: 0.1 }, 10),
+      replyFn: async (_req, turn) => {
+        if (turn === 1) {
+          replyStarted.resolve();
+          await replyGate.promise;
+          return "Proactive answer!";
+        }
+        return "Normal follow-up!";
+      },
+      downloadAudio: async () => mockAudioOk(),
+      audioTranscriber: mockTranscriber(async () => {
+        voiceStarted.resolve();
+        await voiceGate.promise;
+        return "late mid-proactive transcript";
+      }),
+    });
+    try {
+      await h.send(
+        makeGroupUpdate({
+          updateId: 71,
+          messageId: 71,
+          chatId: -1002,
+          date: 1_700_000_001,
+          from: u(101, "Alice"),
+          voice: voiceRef("vf-midp", "vu-midp", 11),
+        }),
+      );
+      await voiceStarted.promise;
+
+      // Text arrives after voice 71 and triggers proactive live reply whose snapshot includes [voice 0:11].
+      await h.send(
+        textMsg(72, "What do you think?", u(102, "Bob"), {
+          chatId: -1002,
+          date: 1_700_000_002,
+        }),
+      );
+      await replyStarted.promise;
+      expect(h.requests[0]?.messages[0]?.content).toContain(
+        "Alice: [voice 0:11]",
+      );
+
+      // Voice finishes while executeProactiveLiveReply is suspended inside agent.reply (before persistAssistantEvent).
+      voiceGate.resolve();
+      while (
+        h.store.getActivePrimaryVoiceForMessage("-1002", 71)
+          ?.transcriptStatus === "pending"
+      ) {
+        await Bun.sleep(5);
+      }
+      const voiceRow = h.store.getActivePrimaryVoiceForMessage("-1002", 71);
+      expect(voiceRow?.transcriptStatus).toBe("done");
+      expect(voiceRow?.prefixRenderedLine).toBe("[voice 0:11]");
+      expect(voiceRow?.prefixRenderedEpoch).toBe(
+        h.store.getThreadEpoch("-1002"),
+      );
+
+      replyGate.resolve();
+      await h.bot.stop();
+
+      // Subsequent normal turn checks PromptPrefixGuard in strict "throw" mode -> zero mutation!
+      await h.send(
+        mentionMsg(73, "@vesper_agent_bot follow up", u(102, "Bob"), {
+          chatId: -1002,
+        }),
+      );
+      await h.bot.stop();
+      expect(h.requests).toHaveLength(2);
+      expect(h.requests[1]?.messages[0]?.content).toContain(
+        "Alice: [voice 0:11]",
+      );
+      expect(h.requests[1]?.messages[0]?.content).not.toContain(
+        "late mid-proactive transcript",
+      );
+    } finally {
+      voiceGate.resolve();
+      replyGate.resolve();
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("uses fresh thread epoch when compaction rotates epoch while eager voice job is in-flight", async () => {
+    const started = createDeferred<void>();
+    const gate = createDeferred<void>();
+    const voiceCache = new VoiceTranscriptLruCache();
+    const h = createShadowHarness({
+      eagerAudioTranscription: true,
+      voiceTranscriptCache: voiceCache,
+      downloadAudio: async () => mockAudioOk(),
+      audioTranscriber: mockTranscriber(async () => {
+        started.resolve();
+        await gate.promise;
+        return "post-compaction transcript";
+      }),
+    });
+    try {
+      await h.send(textMsg(80, "old context", u(101, "Alice")));
+      const initialEpoch = h.store.getThreadEpoch("-1001");
+      await h.send(voiceMsg(81, "vf-ep", "vu-ep", 9, 1_700_000_002));
+      await started.promise;
+
+      // Simulate compaction evicting seq 1 (event 80) and rotating epoch E -> E+1
+      // while keeping voice 81 active in the new epoch.
+      const voiceRowBefore = h.store.getActivePrimaryVoiceForMessage(
+        "-1001",
+        81,
+      );
+      expect(voiceRowBefore).not.toBeNull();
+      const commitRes = h.store.commitCompaction({
+        threadKey: "-1001",
+        expectedEpoch: initialEpoch,
+        expectedStartSeq: 1,
+        nextStartSeq: voiceRowBefore!.eventSeq,
+        supersedeIds: [],
+        insertSummaries: [
+          {
+            tier: 1,
+            seqFrom: 1,
+            seqTo: voiceRowBefore!.eventSeq - 1,
+            content: "- summary of old context",
+          },
+        ],
+      });
+      expect(commitRes.committed).toBe(true);
+      const newEpoch = h.store.getThreadEpoch("-1001");
+      expect(newEpoch).toBe(initialEpoch + 1);
+
+      // Commit an assistant reply in the new epoch so preserveRenderedPrefixForEpoch triggers.
+      h.store.appendEvent({
+        threadKey: "-1001",
+        kind: "assistant",
+        role: "assistant",
+        content: "Assistant reply in new epoch",
+        telegramMessageId: 82,
+      });
+
+      gate.resolve();
+      while (
+        h.store.getActivePrimaryVoiceForMessage("-1001", 81)
+          ?.transcriptStatus === "pending"
+      ) {
+        await Bun.sleep(5);
+      }
+
+      const voiceRowAfter = h.store.getActivePrimaryVoiceForMessage(
+        "-1001",
+        81,
+      );
+      expect(voiceRowAfter?.transcriptStatus).toBe("done");
+      expect(voiceRowAfter?.prefixRenderedEpoch).toBe(newEpoch);
+      expect(voiceRowAfter?.prefixRenderedLine).toBe("[voice 0:09]");
+      expect(voiceCache.get("-1001", newEpoch, "vu-ep")).toBe(
+        "post-compaction transcript",
+      );
+      expect(voiceCache.get("-1001", initialEpoch, "vu-ep")).toBeUndefined();
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("does not supersede newer passive message proactive evaluation when earlier deferred voice finishes", async () => {
+    const voiceStarted = createDeferred<void>();
+    const voiceGate = createDeferred<void>();
+    const msgPredictDone = createDeferred<void>();
+    const h = createShadowHarness({
+      eagerAudioTranscription: true,
+      predictFn: async (messages) => {
+        if (messages.at(-1)?.msgId === 91) {
+          msgPredictDone.resolve();
+        }
+        return {
+          ...shadowPred("reply_social", undefined, 10),
+          variant: "rubert-tiny2",
+        };
+      },
+      downloadAudio: async () => mockAudioOk(),
+      audioTranscriber: mockTranscriber(async () => {
+        voiceStarted.resolve();
+        await voiceGate.promise;
+        return "earlier voice note";
+      }),
+    });
+    try {
+      await h.send(voiceMsg(90, "vf-sup", "vu-sup", 6, 1_700_000_001));
+      await voiceStarted.promise;
+      expect(h.predictCalls).toHaveLength(0);
+
+      // Newer passive message arrives and is evaluated before voice 90 finishes.
+      await h.send(
+        textMsg(91, "newer message wins", u(102, "Bob"), {
+          date: 1_700_000_002,
+        }),
+      );
+      await msgPredictDone.promise;
+      expect(h.predictCalls).toHaveLength(1);
+      expect(h.predictCalls[0]?.messages.at(-1)?.msgId).toBe(91);
+
+      // Now earlier voice 90 finishes; it must NOT re-trigger or supersede message 91.
+      voiceGate.resolve();
+      while (
+        h.store.getActivePrimaryVoiceForMessage("-1001", 90)
+          ?.transcriptStatus === "pending"
+      ) {
+        await Bun.sleep(5);
+      }
+      await Bun.sleep(20);
+
+      expect(h.predictCalls).toHaveLength(1);
+      expect(h.proactiveStore.listRecent({ threadKey: "-1001" })).toHaveLength(
+        1,
+      );
+      expect(
+        h.proactiveStore.listRecent({ threadKey: "-1001" })[0]
+          ?.telegramMessageId,
+      ).toBe(91);
+    } finally {
+      await h.bot.stop();
+      h.store.close();
+    }
+  });
+
+  test("aborts in-flight eager background download cleanly on bot.stop() via forwarded signal without marking failed_permanent", async () => {
+    const downloadStarted = createDeferred<void>();
+    let sawAbort = false;
+
+    await withTestBot(
+      "unused",
+      {
+        botOptions: {
+          eagerAudioTranscription: true,
+          downloadAudio: async (_voice, signal) => {
+            downloadStarted.resolve();
+            return new Promise((_resolve, reject) => {
+              if (signal?.aborted) {
+                sawAbort = true;
+                reject(new Error("aborted"));
+                return;
+              }
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  sawAbort = true;
+                  reject(new Error("aborted"));
+                },
+                { once: true },
+              );
+            });
+          },
+          audioTranscriber: mockTranscriber("should not run"),
+        },
+      },
+      async ({ bot, store, send }) => {
+        await send(voiceMsg(95, "vf-dl", "vu-dl", 10, 1_700_000_000));
+        await downloadStarted.promise;
+        await bot.stop();
+
+        expect(sawAbort).toBe(true);
+        const voiceRow = store.getActivePrimaryVoiceForMessage("-1001", 95);
+        expect(voiceRow?.transcriptStatus).toBe("pending");
+        expect(voiceRow?.transcriptAttempts).toBe(0);
+      },
+    );
+  });
+
+  test("retries a transient eager failure once on a subsequent trigger under MAX_VOICE_TRANSIENT_ATTEMPTS", async () => {
+    let attempts = 0;
+
+    await withTestBot(
+      "Heard it!",
+      {
+        botOptions: {
+          eagerAudioTranscription: true,
+          downloadAudio: async () => mockAudioOk(),
+          audioTranscriber: mockTranscriber(async () => {
+            attempts += 1;
+            if (attempts === 1) {
+              throw new AudioTranscriptionError("sidecar 503", "transient", {
+                statusCode: 503,
+              });
+            }
+            return "recovered on trigger retry";
+          }),
+        },
+      },
+      async ({ bot, store, send, requests }) => {
+        await send(voiceMsg(96, "vf-ret", "vu-ret", 7, 1_700_000_000));
+        while (
+          store.getActivePrimaryVoiceForMessage("-1001", 96)
+            ?.transcriptStatus === "pending"
+        ) {
+          await Bun.sleep(5);
+        }
+
+        const afterEager = store.getActivePrimaryVoiceForMessage("-1001", 96);
+        expect(afterEager?.transcriptStatus).toBe("failed_transient");
+        expect(afterEager?.transcriptAttempts).toBe(1);
+
+        await send(
+          mentionMsg(97, "@vesper_agent_bot try again", u(102, "Bob")),
+        );
+        await bot.stop();
+
+        expect(attempts).toBe(2);
+        const afterTrigger = store.getActivePrimaryVoiceForMessage("-1001", 96);
+        expect(afterTrigger?.transcriptStatus).toBe("done");
+        expect(afterTrigger?.transcriptAttempts).toBe(2);
+        expect(afterTrigger?.transcriptText).toBe("recovered on trigger retry");
+        expect(requests[0]?.messages[0]?.content).toContain(
+          "recovered on trigger retry",
+        );
+      },
+    );
   });
 });

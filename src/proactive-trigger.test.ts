@@ -632,6 +632,25 @@ describe("buildHydratedProactiveWindowMessages", () => {
         content:
           'Dan (forwarded from Grace :), 2026-01-02; reply to Eve: "local quote"; external reply to Frank, 2026-01-01: "external quote"): final text',
       }),
+      // Video note with transcript keeps video_message media label
+      makeStoredEvent({
+        seq: 7,
+        telegramMessageId: 307,
+        senderId: 5,
+        senderName: "Eve",
+        content: "Eve: [video note]",
+        hasPrimaryVoice: true,
+        primaryVoiceTranscript: "quick circle update",
+      }),
+      // Reply to video note parses as anchored annotation
+      makeStoredEvent({
+        seq: 8,
+        telegramMessageId: 308,
+        senderId: 6,
+        senderName: "Frank",
+        replyToMessageId: 307,
+        content: "Frank (reply to Eve [video note 0:08]): got it",
+      }),
     ];
 
     const hydrated = buildHydratedProactiveWindowMessages(events);
@@ -685,6 +704,20 @@ describe("buildHydratedProactiveWindowMessages", () => {
         replyToText: "local quote",
         media: null,
         forwarded: true,
+      },
+      {
+        msgId: 307,
+        text: "quick circle update",
+        replyToText: null,
+        media: "video_message",
+        forwarded: false,
+      },
+      {
+        msgId: 308,
+        text: "got it",
+        replyToText: null,
+        media: null,
+        forwarded: false,
       },
     ]);
   });

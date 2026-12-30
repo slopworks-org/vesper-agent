@@ -13,7 +13,6 @@ import {
 import type { AdminBotInfo } from "./admin/types.ts";
 import { createAgent } from "./agent.ts";
 import {
-  createFallbackAudioTranscriber,
   createOpenRouterAudioTranscriber,
   createSidecarAudioTranscriber,
   isLikelySttModelId,
@@ -180,37 +179,30 @@ async function main(): Promise<void> {
   const transcriptionModelCatalog = createOpenRouterTranscriptionModelCatalog({
     logger,
   });
-  const openRouterAudioTranscriber = createOpenRouterAudioTranscriber({
-    apiKey: config.openRouterApiKey,
-    isSttModel: async (modelId) => {
-      const catalog = await transcriptionModelCatalog.getCatalog();
-      if (catalog.available && catalog.idSet.size > 0) {
-        return catalog.idSet.has(modelId);
-      }
-      return isLikelySttModelId(modelId);
-    },
-  });
+  const eagerAudioTranscription =
+    config.asrMode === "local" && Boolean(config.asrSidecarUrl);
   const audioTranscriber =
     config.asrMode === "local" && config.asrSidecarUrl
       ? createSidecarAudioTranscriber({
           baseUrl: config.asrSidecarUrl,
           timeoutMs: config.asrSidecarTimeoutMs,
         })
-      : config.asrMode === "fallback" && config.asrSidecarUrl
-        ? createFallbackAudioTranscriber({
-            primary: createSidecarAudioTranscriber({
-              baseUrl: config.asrSidecarUrl,
-              timeoutMs: config.asrSidecarTimeoutMs,
-            }),
-            fallback: openRouterAudioTranscriber,
-            logger,
-          })
-        : openRouterAudioTranscriber;
+      : createOpenRouterAudioTranscriber({
+          apiKey: config.openRouterApiKey,
+          isSttModel: async (modelId) => {
+            const catalog = await transcriptionModelCatalog.getCatalog();
+            if (catalog.available && catalog.idSet.size > 0) {
+              return catalog.idSet.has(modelId);
+            }
+            return isLikelySttModelId(modelId);
+          },
+        });
 
   const withThreadLock = createThreadLockRunner();
   const bot = createBot(config.telegramBotToken, agent, store, undefined, {
     settingsStore,
     audioTranscriber,
+    eagerAudioTranscription,
     ownerId: config.admin?.ownerId,
     admin: config.admin
       ? {

@@ -204,9 +204,9 @@ function parseAsrMode(
 ): AsrMode {
   const trimmed = raw?.trim().toLowerCase();
   if (!trimmed) {
-    return hasSidecarUrl ? "fallback" : "remote";
+    return hasSidecarUrl ? "local" : "remote";
   }
-  if (trimmed === "remote" || trimmed === "fallback" || trimmed === "local") {
+  if (trimmed === "remote" || trimmed === "local") {
     if (trimmed === "local" && !hasSidecarUrl) {
       throw new Error(
         'Invalid ASR_MODE: "local" requires ASR_SIDECAR_URL to be set.',
@@ -215,7 +215,7 @@ function parseAsrMode(
     return trimmed;
   }
   throw new Error(
-    `Invalid ASR_MODE: expected "remote", "fallback", or "local", got "${raw}".`,
+    `Invalid ASR_MODE: expected "remote" or "local", got "${raw}".`,
   );
 }
 

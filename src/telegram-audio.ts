@@ -1,4 +1,4 @@
-import type { Voice } from "grammy/types";
+import type { VideoNote, Voice } from "grammy/types";
 import {
   cancelResponseBodySafely,
   createSemaphore,
@@ -69,13 +69,17 @@ type AudioDownloadResult =
 
 export type AudioDownloader = (
   voice: Pick<StoredVoice, "fileId" | "fileUniqueId" | "fileSize">,
+  signal?: AbortSignal | undefined,
 ) => Promise<AudioDownloadResult>;
 
 const MP4_AUDIO_BRANDS = new Set([
   "M4A ",
   "M4B ",
   "M4P ",
+  "M4V ",
+  "mp41",
   "mp42",
+  "avc1",
   "isom",
   "iso2",
   "MP4A",
@@ -88,33 +92,53 @@ function toNonNegativeInt(value: unknown): number | undefined {
 }
 
 /**
- * Extracts voice note metadata from a Telegram message (`message.voice` only).
- * Never matches `audio`, `video`, `video_note`, or `document`.
+ * Extracts voice note or circle video note metadata from a Telegram message
+ * (`message.voice` or `message.video_note`).
+ * Never matches `audio`, `video`, or `document`.
  */
 export function extractVoiceMetadata(
-  source: { voice?: Voice | undefined } | undefined,
+  source:
+    | { voice?: Voice | undefined; video_note?: VideoNote | undefined }
+    | undefined,
 ): ExtractedVoiceMetadata | null {
   const voice = source?.voice;
   if (
-    !voice ||
-    typeof voice.file_id !== "string" ||
-    voice.file_id.length === 0 ||
-    typeof voice.file_unique_id !== "string" ||
-    voice.file_unique_id.length === 0
+    voice &&
+    typeof voice.file_id === "string" &&
+    voice.file_id.length > 0 &&
+    typeof voice.file_unique_id === "string" &&
+    voice.file_unique_id.length > 0
   ) {
-    return null;
+    return {
+      fileId: voice.file_id,
+      fileUniqueId: voice.file_unique_id,
+      duration: toNonNegativeInt(voice.duration) ?? 0,
+      fileSize: toNonNegativeInt(voice.file_size),
+      mimeType:
+        typeof voice.mime_type === "string" && voice.mime_type.trim().length > 0
+          ? voice.mime_type.trim()
+          : undefined,
+    };
   }
 
-  return {
-    fileId: voice.file_id,
-    fileUniqueId: voice.file_unique_id,
-    duration: toNonNegativeInt(voice.duration) ?? 0,
-    fileSize: toNonNegativeInt(voice.file_size),
-    mimeType:
-      typeof voice.mime_type === "string" && voice.mime_type.trim().length > 0
-        ? voice.mime_type.trim()
-        : undefined,
-  };
+  const videoNote = source?.video_note;
+  if (
+    videoNote &&
+    typeof videoNote.file_id === "string" &&
+    videoNote.file_id.length > 0 &&
+    typeof videoNote.file_unique_id === "string" &&
+    videoNote.file_unique_id.length > 0
+  ) {
+    return {
+      fileId: videoNote.file_id,
+      fileUniqueId: videoNote.file_unique_id,
+      duration: toNonNegativeInt(videoNote.duration) ?? 0,
+      fileSize: toNonNegativeInt(videoNote.file_size),
+      mimeType: "video/mp4",
+    };
+  }
+
+  return null;
 }
 
 function hasBytesAt(
@@ -200,6 +224,12 @@ const TOO_LARGE_AUDIO_RESULT: AudioDownloadResult = {
   reason: "too_large",
 };
 
+const ABORTED_AUDIO_RESULT: AudioDownloadResult = {
+  ok: false,
+  kind: "transient",
+  reason: "download aborted",
+};
+
 /**
  * Creates a lazy Telegram voice downloader with size/timeout guardrails,
  * magic-byte validation, secret redaction, and zero raw-audio caching.
@@ -252,7 +282,11 @@ export function createTelegramAudioDownloader(
 
   const downloadVoice = async (
     voice: Pick<StoredVoice, "fileId" | "fileUniqueId" | "fileSize">,
+    signal?: AbortSignal | undefined,
   ): Promise<AudioDownloadResult> => {
+    if (signal?.aborted) {
+      return { ...ABORTED_AUDIO_RESULT };
+    }
     const maxAudioBytes = getEffectiveMaxAudioBytes();
     if (isExceedingLimit(voice.fileSize, maxAudioBytes)) {
       return { ...TOO_LARGE_AUDIO_RESULT };
@@ -265,6 +299,9 @@ export function createTelegramAudioDownloader(
       filePath = file.file_path;
       fileSize = file.file_size;
     } catch (error) {
+      if (signal?.aborted) {
+        return { ...ABORTED_AUDIO_RESULT };
+      }
       const { message } = getErrorDetails(error);
       const sanitized = sanitizeSecret(message, options.token);
       const errorCode = getTelegramErrorCode(error);
@@ -288,6 +325,9 @@ export function createTelegramAudioDownloader(
       };
     }
 
+    if (signal?.aborted) {
+      return { ...ABORTED_AUDIO_RESULT };
+    }
     if (!filePath) {
       return { ok: false, kind: "permanent", reason: "missing file path" };
     }
@@ -297,6 +337,12 @@ export function createTelegramAudioDownloader(
 
     const downloadUrl = `${baseApiRoot}/file/bot${options.token}/${filePath.replace(/^\/+/, "")}`;
     const controller = new AbortController();
+    const onParentAbort = () => {
+      controller.abort(signal?.reason);
+    };
+    if (signal) {
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
     const timer = setTimeout(() => {
       controller.abort(new DOMException("Download timed out", "TimeoutError"));
     }, timeoutMs);
@@ -306,7 +352,20 @@ export function createTelegramAudioDownloader(
       try {
         response = await fetchImpl(downloadUrl, { signal: controller.signal });
       } catch (error) {
+        if (signal?.aborted) {
+          return { ...ABORTED_AUDIO_RESULT };
+        }
         return handleIoError(error, "fetch Telegram voice", voice.fileUniqueId);
+      }
+
+      if (signal?.aborted) {
+        await cancelResponseBodySafely(
+          response,
+          "aborted Telegram voice response",
+          voice.fileUniqueId,
+          options.token,
+        );
+        return { ...ABORTED_AUDIO_RESULT };
       }
 
       if (!response.ok) {
@@ -348,18 +407,27 @@ export function createTelegramAudioDownloader(
             response.body,
             maxAudioBytes,
           );
+          if (signal?.aborted) {
+            return { ...ABORTED_AUDIO_RESULT };
+          }
           if (!streamed.ok) {
             return { ...TOO_LARGE_AUDIO_RESULT };
           }
           bytes = streamed.bytes;
         } else {
           const raw = new Uint8Array(await response.arrayBuffer());
+          if (signal?.aborted) {
+            return { ...ABORTED_AUDIO_RESULT };
+          }
           if (raw.byteLength > maxAudioBytes) {
             return { ...TOO_LARGE_AUDIO_RESULT };
           }
           bytes = raw;
         }
       } catch (error) {
+        if (signal?.aborted) {
+          return { ...ABORTED_AUDIO_RESULT };
+        }
         return handleIoError(error, "read Telegram voice", voice.fileUniqueId);
       }
 
@@ -382,8 +450,14 @@ export function createTelegramAudioDownloader(
       };
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
     }
   };
 
-  return (voice) => semaphore.run(() => downloadVoice(voice));
+  return (voice, signal) => {
+    if (signal?.aborted) {
+      return Promise.resolve({ ...ABORTED_AUDIO_RESULT });
+    }
+    return semaphore.run(() => downloadVoice(voice, signal));
+  };
 }

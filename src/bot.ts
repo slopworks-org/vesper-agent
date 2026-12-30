@@ -160,6 +160,7 @@ export interface CreateBotOptions {
   downloadImage?: ImageDownloader | undefined;
   downloadAudio?: AudioDownloader | undefined;
   audioTranscriber?: AudioTranscriber | undefined;
+  eagerAudioTranscription?: boolean | undefined;
   maxImageBytes?: number | undefined;
   maxImagesPerRequest?: number | undefined;
   maxTotalImageBytesPerRequest?: number | undefined;
@@ -566,6 +567,10 @@ interface BotRuntime {
   downloader: ImageDownloader;
   audioDownloader: AudioDownloader;
   audioTranscriber: AudioTranscriber | undefined;
+  audioSemaphore: ReturnType<typeof createSemaphore>;
+  inFlightVoiceTranscriptions: Map<string, Promise<void>>;
+  activePromptSnapshotMaxSeq: Map<string, number>;
+  backgroundVoiceAbort: AbortController;
   voiceTranscriptCache: VoiceTranscriptLruCache;
   imagePrefixCache: ImagePromptPrefixCache;
   imagePrefetchSemaphore: ReturnType<typeof createSemaphore>;
@@ -836,7 +841,9 @@ function formatIncomingContent(
       ? `${replyTargetName}: "${excerpt}"`
       : replyTo.voice
         ? `${replyTargetName} [voice ${formatVoiceDuration(replyTo.voice.duration)}]`
-        : replyTargetName;
+        : replyTo.video_note
+          ? `${replyTargetName} [video note ${formatVoiceDuration(replyTo.video_note.duration)}]`
+          : replyTargetName;
     annotations.push(`reply to ${replyLabel}`);
   }
 
@@ -1269,6 +1276,513 @@ function isVoiceEligibleForTranscription(voice: StoredVoice): boolean {
   );
 }
 
+function getEffectiveMaxAudioBytes(
+  runtime: BotRuntime,
+  audioSettings: ReturnType<typeof getEffectiveAudioSettings>,
+): number {
+  return runtime.isStandardTelegramApi
+    ? Math.min(
+        audioSettings.maxAudioBytes,
+        TELEGRAM_STANDARD_API_MAX_FILE_BYTES,
+      )
+    : audioSettings.maxAudioBytes;
+}
+
+function getVoiceSkipReason(
+  voice: StoredVoice,
+  maxAudioDurationSec: number,
+  effectiveMaxBytes: number,
+): "too_long" | "too_large" | null {
+  if (voice.duration > maxAudioDurationSec) return "too_long";
+  if (voice.fileSize !== undefined && voice.fileSize > effectiveMaxBytes) {
+    return "too_large";
+  }
+  return null;
+}
+
+function getInFlightVoiceKey(
+  threadKey: string,
+  epoch: number,
+  fileUniqueId: string,
+): string {
+  return `${threadKey}:${epoch}:${fileUniqueId}`;
+}
+
+function hasFrozenPrefixWithoutTranscript(
+  voice: StoredVoice,
+  epoch: number,
+  sanitizedText: string,
+): boolean {
+  if (voice.prefixRenderedLine == null || voice.prefixRenderedEpoch !== epoch) {
+    return false;
+  }
+  if (voice.sourceRole !== "primary") {
+    return true;
+  }
+  return (
+    voice.prefixRenderedLine !==
+    `[voice ${formatVoiceDuration(voice.duration)}]: ${sanitizedText}`
+  );
+}
+
+function applyVoiceTranscriptionUpdate(
+  runtime: BotRuntime,
+  params: {
+    threadKey: string;
+    epoch: number;
+    voice: StoredVoice;
+    update: UpdateVoiceTranscriptionInput;
+    tailTriggerSeq?: number | undefined;
+    attachedTailUniqueIds?: Set<string> | undefined;
+    isP2Voice?: boolean | undefined;
+  },
+): boolean {
+  const currentEpoch = runtime.store.getThreadEpoch(params.threadKey);
+  const lastAssistantSeq = runtime.store.getLastAssistantSeqInEpoch(
+    params.threadKey,
+  );
+  const activeMaxSeq = runtime.activePromptSnapshotMaxSeq.get(params.threadKey);
+  const isInCommittedAssistantPrefix =
+    lastAssistantSeq !== null && params.voice.eventSeq < lastAssistantSeq;
+  const shouldPreservePrefix =
+    isInCommittedAssistantPrefix ||
+    (activeMaxSeq !== undefined && params.voice.eventSeq <= activeMaxSeq);
+  const updated = runtime.store.updateVoiceTranscription(
+    params.voice.id,
+    shouldPreservePrefix
+      ? { ...params.update, preserveRenderedPrefixForEpoch: currentEpoch }
+      : params.update,
+  );
+  if (!updated) {
+    return false;
+  }
+  const sanitizedText = params.update.transcriptText
+    ? sanitizeVoiceTranscript(params.update.transcriptText)
+    : "";
+  if (params.update.transcriptStatus !== "done" || sanitizedText.length === 0) {
+    return true;
+  }
+  if (
+    params.voice.sourceRole === "primary" &&
+    params.voice.telegramMessageId !== undefined
+  ) {
+    runtime.proactiveWindowBuffer.mergeVoiceTranscript(
+      params.threadKey,
+      params.voice.telegramMessageId,
+      sanitizedText,
+      currentEpoch,
+    );
+  }
+  if (
+    isInCommittedAssistantPrefix &&
+    params.tailTriggerSeq !== undefined &&
+    params.attachedTailUniqueIds !== undefined &&
+    !params.attachedTailUniqueIds.has(params.voice.fileUniqueId)
+  ) {
+    runtime.store.attachVoicesToEvent(params.tailTriggerSeq, [
+      toVoiceInput(
+        params.voice,
+        "reply",
+        params.voice.telegramMessageId ?? params.voice.originTelegramMessageId,
+        {
+          transcriptStatus: "done",
+          transcriptText: params.update.transcriptText,
+          ...(params.isP2Voice
+            ? {}
+            : {
+                prefixRenderedLine: `[earlier voice ${formatVoiceDuration(params.voice.duration)}]: ${sanitizedText}`,
+                prefixRenderedEpoch: currentEpoch,
+              }),
+        },
+      ),
+    ]);
+    params.attachedTailUniqueIds.add(params.voice.fileUniqueId);
+  }
+  return true;
+}
+
+function attachFrozenDoneVoiceIfNeeded(
+  runtime: BotRuntime,
+  params: {
+    threadKey: string;
+    epoch: number;
+    voice: StoredVoice;
+    tailTriggerSeq: number | undefined;
+    attachedTailUniqueIds: Set<string>;
+    isP2Voice: boolean;
+  },
+): void {
+  if (
+    params.tailTriggerSeq === undefined ||
+    params.voice.transcriptStatus !== "done" ||
+    params.attachedTailUniqueIds.has(params.voice.fileUniqueId)
+  ) {
+    return;
+  }
+  const lastAssistantSeq = runtime.store.getLastAssistantSeqInEpoch(
+    params.threadKey,
+  );
+  if (lastAssistantSeq === null || params.voice.eventSeq >= lastAssistantSeq) {
+    return;
+  }
+  const sanitizedText = sanitizeVoiceTranscript(
+    params.voice.transcriptText ?? "",
+  );
+  if (
+    sanitizedText.length === 0 ||
+    !hasFrozenPrefixWithoutTranscript(params.voice, params.epoch, sanitizedText)
+  ) {
+    return;
+  }
+  runtime.store.attachVoicesToEvent(params.tailTriggerSeq, [
+    toVoiceInput(
+      params.voice,
+      "reply",
+      params.voice.telegramMessageId ?? params.voice.originTelegramMessageId,
+      {
+        transcriptStatus: "done",
+        transcriptText: params.voice.transcriptText,
+        ...(params.isP2Voice
+          ? {}
+          : {
+              prefixRenderedLine: `[earlier voice ${formatVoiceDuration(params.voice.duration)}]: ${sanitizedText}`,
+              prefixRenderedEpoch: params.epoch,
+            }),
+      },
+    ),
+  ]);
+  params.attachedTailUniqueIds.add(params.voice.fileUniqueId);
+}
+
+function startVoiceTranscriptionJob(
+  runtime: BotRuntime,
+  params: {
+    threadKey: string;
+    epoch: number;
+    fileUniqueId: string;
+    primary: StoredVoice;
+    voices: readonly StoredVoice[];
+    model: string;
+    transcriber: AudioTranscriber;
+    signal?: AbortSignal | undefined;
+    tailTriggerSeq?: number | undefined;
+    attachedTailUniqueIds?: Set<string> | undefined;
+    p2VoiceIds?: ReadonlySet<number> | undefined;
+    onResult?: (outcome: {
+      transcribedCount: number;
+      failedCount: number;
+    }) => void;
+  },
+): Promise<void> {
+  const dedupKey = getInFlightVoiceKey(
+    params.threadKey,
+    params.epoch,
+    params.fileUniqueId,
+  );
+  const isAborted = (): boolean =>
+    params.signal !== undefined && (params.signal.aborted || runtime.stopping);
+
+  const updateJobVoices = (
+    transcriptStatus: UpdateVoiceTranscriptionInput["transcriptStatus"],
+    transcriptText: string | null,
+    transcriptError: string | null,
+  ): boolean => {
+    let anyUpdated = false;
+    for (const voice of params.voices) {
+      if (
+        applyVoiceTranscriptionUpdate(runtime, {
+          threadKey: params.threadKey,
+          epoch: params.epoch,
+          voice,
+          update: {
+            transcriptStatus,
+            transcriptText,
+            transcriptError,
+            incrementAttempts: true,
+          },
+          tailTriggerSeq: params.tailTriggerSeq,
+          attachedTailUniqueIds: params.attachedTailUniqueIds,
+          isP2Voice: params.p2VoiceIds?.has(voice.id),
+        })
+      ) {
+        anyUpdated = true;
+      }
+    }
+    return anyUpdated;
+  };
+
+  let jobPromise!: Promise<void>;
+  jobPromise = runtime.audioSemaphore
+    .run(async () => {
+      if (isAborted()) return;
+      const download = await runtime.audioDownloader(
+        params.primary,
+        params.signal,
+      );
+      if (isAborted()) return;
+      if (!download.ok) {
+        params.onResult?.({
+          transcribedCount: 0,
+          failedCount: download.kind === "too_large" ? 0 : params.voices.length,
+        });
+        updateJobVoices(
+          download.kind === "too_large"
+            ? "skipped"
+            : download.kind === "permanent"
+              ? "failed_permanent"
+              : "failed_transient",
+          null,
+          download.reason,
+        );
+        return;
+      }
+      try {
+        const result = await params.transcriber.transcribe({
+          bytes: download.bytes,
+          format: download.format,
+          mimeType: download.mimeType,
+          fileName: download.fileName,
+          durationSec: params.primary.duration,
+          model: params.model,
+          ...(params.signal !== undefined ? { signal: params.signal } : {}),
+        });
+        if (isAborted()) return;
+        const sanitized = sanitizeVoiceTranscript(
+          result.text,
+          DEFAULT_MAX_TRANSCRIPT_CHARS,
+        );
+        if (sanitized.length === 0) {
+          updateJobVoices("skipped", null, "no_speech");
+        } else {
+          const currentEpoch = runtime.store.getThreadEpoch(params.threadKey);
+          const anyUpdated = updateJobVoices("done", sanitized, null);
+          if (anyUpdated) {
+            params.onResult?.({
+              transcribedCount: params.voices.length,
+              failedCount: 0,
+            });
+            runtime.voiceTranscriptCache.set(
+              params.threadKey,
+              currentEpoch,
+              params.fileUniqueId,
+              sanitized,
+            );
+          }
+        }
+      } catch (error) {
+        if (isAborted()) return;
+        params.onResult?.({
+          transcribedCount: 0,
+          failedCount: params.voices.length,
+        });
+        const kind =
+          error instanceof AudioTranscriptionError ? error.kind : "transient";
+        const safeError =
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message.trim()
+            : "transcription failed";
+        logWithFallback(
+          runtime.options.logger,
+          "warn",
+          "voice_transcription_failed",
+          {
+            threadKey: params.threadKey,
+            fileUniqueId: params.fileUniqueId,
+            kind,
+            error: safeError,
+          },
+          `Voice transcription failed (${params.fileUniqueId}, ${kind}): ${safeError}`,
+        );
+        updateJobVoices(
+          kind === "permanent" ? "failed_permanent" : "failed_transient",
+          null,
+          safeError,
+        );
+      }
+    })
+    .finally(() => {
+      if (runtime.inFlightVoiceTranscriptions.get(dedupKey) === jobPromise) {
+        runtime.inFlightVoiceTranscriptions.delete(dedupKey);
+      }
+    });
+
+  runtime.inFlightVoiceTranscriptions.set(dedupKey, jobPromise);
+  return jobPromise;
+}
+
+function schedulePassiveEagerVoiceTranscription(
+  runtime: BotRuntime,
+  threadKey: string,
+  item: ThreadQueueItem,
+  insertedSeqs: readonly number[],
+): boolean {
+  if (
+    !runtime.options.eagerAudioTranscription ||
+    runtime.stopping ||
+    runtime.backgroundVoiceAbort.signal.aborted
+  ) {
+    return false;
+  }
+  const audioSettings = getEffectiveAudioSettings(runtime.options);
+  const transcriber = runtime.audioTranscriber;
+  if (!audioSettings.audioEnabled || !transcriber) {
+    return false;
+  }
+
+  const eligibleVoices = insertedSeqs.flatMap((seq) =>
+    runtime.store
+      .getVoicesForEventSeq(seq)
+      .filter(isVoiceEligibleForTranscription),
+  );
+  if (eligibleVoices.length === 0) {
+    return false;
+  }
+
+  const epoch = runtime.store.getThreadEpoch(threadKey);
+  const effectiveMaxBytes = getEffectiveMaxAudioBytes(runtime, audioSettings);
+  const groupsByUniqueId = new Map<
+    string,
+    { fileUniqueId: string; primary: StoredVoice; voices: StoredVoice[] }
+  >();
+
+  for (const voice of eligibleVoices) {
+    const skipReason = getVoiceSkipReason(
+      voice,
+      audioSettings.maxAudioDurationSec,
+      effectiveMaxBytes,
+    );
+    if (skipReason) {
+      applyVoiceTranscriptionUpdate(runtime, {
+        threadKey,
+        epoch,
+        voice,
+        update: {
+          transcriptStatus: "skipped",
+          transcriptText: null,
+          transcriptError: skipReason,
+        },
+      });
+      continue;
+    }
+
+    const cached = resolveCachedVoiceTranscript(
+      runtime,
+      threadKey,
+      epoch,
+      voice.fileUniqueId,
+    );
+    if (cached !== null) {
+      applyVoiceTranscriptionUpdate(runtime, {
+        threadKey,
+        epoch,
+        voice,
+        update: {
+          transcriptStatus: "done",
+          transcriptText: cached,
+          transcriptError: null,
+        },
+      });
+      continue;
+    }
+
+    const existingGroup = groupsByUniqueId.get(voice.fileUniqueId);
+    if (existingGroup) {
+      existingGroup.voices.push(voice);
+    } else {
+      groupsByUniqueId.set(voice.fileUniqueId, {
+        fileUniqueId: voice.fileUniqueId,
+        primary: voice,
+        voices: [voice],
+      });
+    }
+  }
+
+  if (groupsByUniqueId.size === 0) {
+    return false;
+  }
+
+  const primaryPromises: Promise<void>[] = [];
+  const signal = runtime.backgroundVoiceAbort.signal;
+
+  for (const group of groupsByUniqueId.values()) {
+    const dedupKey = getInFlightVoiceKey(threadKey, epoch, group.fileUniqueId);
+    const existingPromise = runtime.inFlightVoiceTranscriptions.get(dedupKey);
+    const jobPromise = existingPromise
+      ? runtime.trackTask(
+          existingPromise
+            .catch(() => {})
+            .then(() => {
+              if (signal.aborted || runtime.stopping) return;
+              const currentEpoch = runtime.store.getThreadEpoch(threadKey);
+              if (currentEpoch !== epoch) return;
+              const cached = resolveCachedVoiceTranscript(
+                runtime,
+                threadKey,
+                currentEpoch,
+                group.fileUniqueId,
+              );
+              if (cached === null) return;
+              for (const voice of group.voices) {
+                applyVoiceTranscriptionUpdate(runtime, {
+                  threadKey,
+                  epoch: currentEpoch,
+                  voice,
+                  update: {
+                    transcriptStatus: "done",
+                    transcriptText: cached,
+                    transcriptError: null,
+                  },
+                });
+              }
+            }),
+        )
+      : runtime.trackTask(
+          startVoiceTranscriptionJob(runtime, {
+            threadKey,
+            epoch,
+            fileUniqueId: group.fileUniqueId,
+            primary: group.primary,
+            voices: group.voices,
+            model: audioSettings.transcriptionModel,
+            transcriber,
+            signal,
+          }).catch((error) => {
+            logErr(
+              runtime.options.logger,
+              "warn",
+              "eager_voice_transcription_failed",
+              "Background eager voice transcription failed:",
+              error,
+              { threadKey, fileUniqueId: group.fileUniqueId },
+            );
+          }),
+        );
+
+    if (group.voices.some((v) => v.sourceRole === "primary")) {
+      primaryPromises.push(jobPromise);
+    }
+  }
+
+  if (primaryPromises.length === 0) {
+    return false;
+  }
+
+  const maxInsertedSeq = Math.max(...insertedSeqs);
+  void runtime.trackTask(
+    Promise.allSettled(primaryPromises).then(() => {
+      if (runtime.stopping || signal.aborted) return;
+      if (runtime.store.getThreadEpoch(threadKey) !== epoch) return;
+      const lastAssistantSeq =
+        runtime.store.getLastAssistantSeqInEpoch(threadKey);
+      if (lastAssistantSeq !== null && lastAssistantSeq > maxInsertedSeq) {
+        return;
+      }
+      scheduleProactiveEvaluation(runtime, threadKey, item, insertedSeqs);
+    }),
+  );
+  return true;
+}
+
 async function resolveVoicesForTrigger(
   runtime: BotRuntime,
   params: {
@@ -1294,6 +1808,7 @@ async function resolveVoicesForTrigger(
 
   const { threadKey, prep, resolvedDeferredVoices } = params;
   const epoch = runtime.store.getThreadEpoch(threadKey);
+  const eager = runtime.options.eagerAudioTranscription === true;
 
   // Re-attach any deferred replied-to voice if its original event was already evicted,
   // preserving snapshotted terminal statuses and avoiding duplicate attachments.
@@ -1313,6 +1828,7 @@ async function resolveVoicesForTrigger(
   if (!audioSettings.audioEnabled || !transcriber) return makeStats();
 
   const prioritized: StoredVoice[] = [];
+  const p2DoneVoices: StoredVoice[] = [];
   const seenVoiceIds = new Set<number>();
   const p2VoiceIds = new Set<number>();
   const addCandidate = (
@@ -1323,7 +1839,11 @@ async function resolveVoicesForTrigger(
     if (isP2) p2VoiceIds.add(voice.id);
     if (seenVoiceIds.has(voice.id)) return;
     seenVoiceIds.add(voice.id);
-    if (isVoiceEligibleForTranscription(voice)) prioritized.push(voice);
+    if (isVoiceEligibleForTranscription(voice)) {
+      prioritized.push(voice);
+    } else if (isP2 && voice.transcriptStatus === "done") {
+      p2DoneVoices.push(voice);
+    }
   };
 
   // P1: Triggering event's own primary voice(s); P2: replied/external_reply voices.
@@ -1350,95 +1870,108 @@ async function resolveVoicesForTrigger(
   }
 
   // P3: Recent passive voices within the lookback window (newest first).
+  // In eager local mode, bypass lookback count and window limits so all pending
+  // or in-flight passive voices are resolved before replying.
   if (
     params.includePassiveLookback !== false &&
-    audioSettings.passiveAudioLookbackCount > 0
+    (eager || audioSettings.passiveAudioLookbackCount > 0)
   ) {
-    const cutoffMs =
-      (prep.createdAtMs || Date.now()) -
-      audioSettings.passiveAudioLookbackWindowMs;
-    const passiveCandidates = runtime.store
+    let passiveCandidates = runtime.store
       .getActiveVoicesForThread(threadKey)
       .filter(
-        (v) =>
-          !seenVoiceIds.has(v.id) &&
-          v.eventCreatedAt >= cutoffMs &&
-          isVoiceEligibleForTranscription(v),
-      )
-      .toSorted((a, b) => b.eventSeq - a.eventSeq || b.id - a.id)
-      .slice(0, audioSettings.passiveAudioLookbackCount);
+        (v) => !seenVoiceIds.has(v.id) && isVoiceEligibleForTranscription(v),
+      );
+    if (!eager) {
+      const cutoffMs =
+        (prep.createdAtMs || Date.now()) -
+        audioSettings.passiveAudioLookbackWindowMs;
+      passiveCandidates = passiveCandidates
+        .filter((v) => v.eventCreatedAt >= cutoffMs)
+        .toSorted((a, b) => b.eventSeq - a.eventSeq || b.id - a.id)
+        .slice(0, audioSettings.passiveAudioLookbackCount);
+    } else {
+      passiveCandidates = passiveCandidates.toSorted(
+        (a, b) => b.eventSeq - a.eventSeq || b.id - a.id,
+      );
+    }
     for (const v of passiveCandidates) addCandidate(v);
+  }
+
+  const tailTriggerSeq = effectiveTriggerSeqs.at(-1);
+  const attachedTailUniqueIds = new Set(
+    triggerVoices.map((v) => v.fileUniqueId),
+  );
+
+  // If a P2 voice finished earlier while behind lastAssistantSeq (so its prior
+  // row was frozen without the transcript), attach it to the tail trigger.
+  for (const voice of p2DoneVoices) {
+    attachFrozenDoneVoiceIfNeeded(runtime, {
+      threadKey,
+      epoch,
+      voice,
+      tailTriggerSeq,
+      attachedTailUniqueIds,
+      isP2Voice: true,
+    });
   }
 
   stats.candidateCount = prioritized.length;
   if (prioritized.length === 0) return makeStats();
 
-  const lastAssistantSeq = runtime.store.getLastAssistantSeqInEpoch(threadKey);
-  const tailTriggerSeq = effectiveTriggerSeqs.at(-1);
-  const attachedTailUniqueIds = new Set(
-    triggerVoices.map((v) => v.fileUniqueId),
-  );
-  const applyVoiceUpdate = (
-    voice: StoredVoice,
-    update: UpdateVoiceTranscriptionInput,
-  ): void => {
-    const isInPriorPrefix =
-      lastAssistantSeq !== null && voice.eventSeq < lastAssistantSeq;
-    runtime.store.updateVoiceTranscription(
-      voice.id,
-      isInPriorPrefix
-        ? { ...update, preserveRenderedPrefixForEpoch: epoch }
-        : update,
-    );
-    const sanitizedText = update.transcriptText
-      ? sanitizeVoiceTranscript(update.transcriptText)
-      : "";
-    if (update.transcriptStatus !== "done" || sanitizedText.length === 0) {
-      return;
+  // Deduplicate against any in-flight eager background transcriptions before
+  // starting new downloads/transcriptions.
+  const awaitedUniqueIds = new Set<string>();
+  const inFlightPromises: Promise<void>[] = [];
+  const seenInFlightKeys = new Set<string>();
+  for (const voice of prioritized) {
+    const dedupKey = getInFlightVoiceKey(threadKey, epoch, voice.fileUniqueId);
+    if (seenInFlightKeys.has(dedupKey)) continue;
+    const inFlight = runtime.inFlightVoiceTranscriptions.get(dedupKey);
+    if (inFlight) {
+      seenInFlightKeys.add(dedupKey);
+      awaitedUniqueIds.add(voice.fileUniqueId);
+      inFlightPromises.push(inFlight);
     }
-    if (
-      voice.sourceRole === "primary" &&
-      voice.telegramMessageId !== undefined
-    ) {
-      runtime.proactiveWindowBuffer.mergeVoiceTranscript(
-        threadKey,
-        voice.telegramMessageId,
-        sanitizedText,
-        epoch,
-      );
-    }
-    if (
-      isInPriorPrefix &&
-      tailTriggerSeq !== undefined &&
-      !attachedTailUniqueIds.has(voice.fileUniqueId)
-    ) {
-      runtime.store.attachVoicesToEvent(tailTriggerSeq, [
-        toVoiceInput(
-          voice,
-          "reply",
-          voice.telegramMessageId ?? voice.originTelegramMessageId,
-          {
-            transcriptStatus: "done",
-            transcriptText: update.transcriptText,
-            ...(p2VoiceIds.has(voice.id)
-              ? {}
-              : {
-                  prefixRenderedLine: `[earlier voice ${formatVoiceDuration(voice.duration)}]: ${sanitizedText}`,
-                  prefixRenderedEpoch: epoch,
-                }),
-          },
-        ),
-      ]);
-      attachedTailUniqueIds.add(voice.fileUniqueId);
-    }
-  };
+  }
 
-  const effectiveMaxBytes = runtime.isStandardTelegramApi
-    ? Math.min(
-        audioSettings.maxAudioBytes,
-        TELEGRAM_STANDARD_API_MAX_FILE_BYTES,
-      )
-    : audioSettings.maxAudioBytes;
+  let effectivePrioritized = prioritized;
+  if (inFlightPromises.length > 0) {
+    await Promise.allSettled(inFlightPromises);
+    const refreshedBySeq = new Map<number, StoredVoice[]>();
+    const getLatestVoice = (voice: StoredVoice): StoredVoice => {
+      let rows = refreshedBySeq.get(voice.eventSeq);
+      if (!rows) {
+        rows = runtime.store.getVoicesForEventSeq(voice.eventSeq);
+        refreshedBySeq.set(voice.eventSeq, rows);
+      }
+      return rows.find((row) => row.id === voice.id) ?? voice;
+    };
+
+    const stillEligible: StoredVoice[] = [];
+    for (const voice of prioritized) {
+      const latest = getLatestVoice(voice);
+      if (isVoiceEligibleForTranscription(latest)) {
+        stillEligible.push(latest);
+      } else if (
+        latest.transcriptStatus === "done" &&
+        (p2VoiceIds.has(latest.id) || awaitedUniqueIds.has(latest.fileUniqueId))
+      ) {
+        attachFrozenDoneVoiceIfNeeded(runtime, {
+          threadKey,
+          epoch,
+          voice: latest,
+          tailTriggerSeq,
+          attachedTailUniqueIds,
+          isP2Voice: p2VoiceIds.has(latest.id),
+        });
+      }
+    }
+    effectivePrioritized = stillEligible;
+  }
+
+  if (effectivePrioritized.length === 0) return makeStats();
+
+  const effectiveMaxBytes = getEffectiveMaxAudioBytes(runtime, audioSettings);
 
   const jobs: Array<{
     fileUniqueId: string;
@@ -1448,18 +1981,25 @@ async function resolveVoicesForTrigger(
   const jobsByUniqueId = new Map<string, (typeof jobs)[number]>();
   let totalDurationSec = 0;
 
-  for (const voice of prioritized) {
-    const skipReason =
-      voice.duration > audioSettings.maxAudioDurationSec
-        ? "too_long"
-        : voice.fileSize !== undefined && voice.fileSize > effectiveMaxBytes
-          ? "too_large"
-          : null;
+  for (const voice of effectivePrioritized) {
+    const skipReason = getVoiceSkipReason(
+      voice,
+      audioSettings.maxAudioDurationSec,
+      effectiveMaxBytes,
+    );
     if (skipReason) {
-      applyVoiceUpdate(voice, {
-        transcriptStatus: "skipped",
-        transcriptText: null,
-        transcriptError: skipReason,
+      applyVoiceTranscriptionUpdate(runtime, {
+        threadKey,
+        epoch,
+        voice,
+        update: {
+          transcriptStatus: "skipped",
+          transcriptText: null,
+          transcriptError: skipReason,
+        },
+        tailTriggerSeq,
+        attachedTailUniqueIds,
+        isP2Voice: p2VoiceIds.has(voice.id),
       });
       continue;
     }
@@ -1472,10 +2012,18 @@ async function resolveVoicesForTrigger(
     );
     if (cached !== null) {
       stats.cacheHitCount += 1;
-      applyVoiceUpdate(voice, {
-        transcriptStatus: "done",
-        transcriptText: cached,
-        transcriptError: null,
+      applyVoiceTranscriptionUpdate(runtime, {
+        threadKey,
+        epoch,
+        voice,
+        update: {
+          transcriptStatus: "done",
+          transcriptText: cached,
+          transcriptError: null,
+        },
+        tailTriggerSeq,
+        attachedTailUniqueIds,
+        isP2Voice: p2VoiceIds.has(voice.id),
       });
       continue;
     }
@@ -1486,9 +2034,10 @@ async function resolveVoicesForTrigger(
       continue;
     }
     if (
-      jobs.length >= audioSettings.maxAudioPerTrigger ||
-      totalDurationSec + voice.duration >
-        audioSettings.maxTotalAudioDurationPerTriggerSec
+      !eager &&
+      (jobs.length >= audioSettings.maxAudioPerTrigger ||
+        totalDurationSec + voice.duration >
+          audioSettings.maxTotalAudioDurationPerTriggerSec)
     ) {
       continue;
     }
@@ -1505,94 +2054,23 @@ async function resolveVoicesForTrigger(
 
   if (jobs.length === 0) return makeStats();
 
-  const updateJobVoices = (
-    voices: readonly StoredVoice[],
-    transcriptStatus: UpdateVoiceTranscriptionInput["transcriptStatus"],
-    transcriptText: string | null,
-    transcriptError: string | null,
-  ): void => {
-    for (const voice of voices) {
-      applyVoiceUpdate(voice, {
-        transcriptStatus,
-        transcriptText,
-        transcriptError,
-        incrementAttempts: true,
-      });
-    }
-  };
-
-  const semaphore = createSemaphore(DEFAULT_AUDIO_DOWNLOAD_CONCURRENCY);
   await Promise.all(
     jobs.map((job) =>
-      semaphore.run(async () => {
-        const download = await runtime.audioDownloader(job.primary);
-        if (!download.ok) {
-          if (download.kind !== "too_large")
-            stats.failedCount += job.voices.length;
-          updateJobVoices(
-            job.voices,
-            download.kind === "too_large"
-              ? "skipped"
-              : download.kind === "permanent"
-                ? "failed_permanent"
-                : "failed_transient",
-            null,
-            download.reason,
-          );
-          return;
-        }
-        try {
-          const result = await transcriber.transcribe({
-            bytes: download.bytes,
-            format: download.format,
-            mimeType: download.mimeType,
-            fileName: download.fileName,
-            durationSec: job.primary.duration,
-            model: audioSettings.transcriptionModel,
-          });
-          const sanitized = sanitizeVoiceTranscript(
-            result.text,
-            DEFAULT_MAX_TRANSCRIPT_CHARS,
-          );
-          if (sanitized.length === 0) {
-            updateJobVoices(job.voices, "skipped", null, "no_speech");
-          } else {
-            stats.transcribedCount += job.voices.length;
-            runtime.voiceTranscriptCache.set(
-              threadKey,
-              epoch,
-              job.fileUniqueId,
-              sanitized,
-            );
-            updateJobVoices(job.voices, "done", sanitized, null);
-          }
-        } catch (error) {
-          stats.failedCount += job.voices.length;
-          const kind =
-            error instanceof AudioTranscriptionError ? error.kind : "transient";
-          const safeError =
-            error instanceof Error && error.message.trim().length > 0
-              ? error.message.trim()
-              : "transcription failed";
-          logWithFallback(
-            runtime.options.logger,
-            "warn",
-            "voice_transcription_failed",
-            {
-              threadKey,
-              fileUniqueId: job.fileUniqueId,
-              kind,
-              error: safeError,
-            },
-            `Voice transcription failed (${job.fileUniqueId}, ${kind}): ${safeError}`,
-          );
-          updateJobVoices(
-            job.voices,
-            kind === "permanent" ? "failed_permanent" : "failed_transient",
-            null,
-            safeError,
-          );
-        }
+      startVoiceTranscriptionJob(runtime, {
+        threadKey,
+        epoch,
+        fileUniqueId: job.fileUniqueId,
+        primary: job.primary,
+        voices: job.voices,
+        model: audioSettings.transcriptionModel,
+        transcriber,
+        tailTriggerSeq,
+        attachedTailUniqueIds,
+        p2VoiceIds,
+        onResult: (outcome) => {
+          stats.transcribedCount += outcome.transcribedCount;
+          stats.failedCount += outcome.failedCount;
+        },
       }),
     ),
   );
@@ -2593,6 +3071,15 @@ async function executeProactiveLiveReply(
     const prefixRollback = createPrefixRollbackGuard(runtime, params.threadKey);
     try {
       const snapshot = runtime.store.getPromptSnapshot(params.threadKey);
+      const snapshotMaxSeq = runtime.store.getMaxActiveEventSeq(
+        params.threadKey,
+      );
+      if (snapshotMaxSeq !== null) {
+        runtime.activePromptSnapshotMaxSeq.set(
+          params.threadKey,
+          snapshotMaxSeq,
+        );
+      }
       let pendingPrefixCommit: (() => void) | undefined;
       const pinnedReplyIds =
         params.targetMessage.replyToId != null
@@ -2699,6 +3186,7 @@ async function executeProactiveLiveReply(
       }
       recordLiveOutcome("acted", null);
     } finally {
+      runtime.activePromptSnapshotMaxSeq.delete(params.threadKey);
       prefixRollback.rollbackIfNeeded();
     }
   });
@@ -2967,6 +3455,7 @@ function scheduleProactiveEvaluation(
     epoch,
   );
   if (windowSnapshot.length === 0) return;
+  if (windowSnapshot.at(-1)?.msgId !== targetMessage.msgId) return;
 
   const { chatId, topicId } = parseThreadKey(threadKey);
   const targetEventSeq =
@@ -3917,6 +4406,12 @@ async function runThreadTurn(
 
         currentStage = "media";
         const snapshot = runtime.store.getPromptSnapshot(threadKey);
+        const snapshotMaxSeq = runtime.store.getMaxActiveEventSeq(threadKey);
+        if (snapshotMaxSeq !== null) {
+          runtime.activePromptSnapshotMaxSeq.set(threadKey, snapshotMaxSeq);
+        } else {
+          runtime.activePromptSnapshotMaxSeq.delete(threadKey);
+        }
         snapshotEpoch = snapshot.epoch;
         pendingPrefixCommit = undefined;
         messages = applyKarmaToneGuidance(
@@ -4038,6 +4533,15 @@ async function runThreadTurn(
                 "[Follow-up message]",
               );
               if (!promptMessage) return [];
+              const prevMaxSeq =
+                runtime.activePromptSnapshotMaxSeq.get(threadKey);
+              const nextMaxSeq = Math.max(
+                prevMaxSeq ?? -1,
+                ...steeredPrep.triggerEventSeqs,
+              );
+              if (nextMaxSeq >= 0) {
+                runtime.activePromptSnapshotMaxSeq.set(threadKey, nextMaxSeq);
+              }
 
               let steeredMessages = await resolveMediaWithTelemetry(
                 runtime,
@@ -4191,6 +4695,7 @@ async function runThreadTurn(
     }
     throw error;
   } finally {
+    runtime.activePromptSnapshotMaxSeq.delete(threadKey);
     prefixRollback.rollbackIfNeeded();
     const snapshot = collector.finalize({
       outcome: turnOutcome,
@@ -4554,12 +5059,20 @@ export function createBot(
         asTrigger: false,
       });
       if (result.insertedSeqs.length > 0) {
-        scheduleProactiveEvaluation(
+        const deferredForEagerVoice = schedulePassiveEagerVoiceTranscription(
           runtime,
           threadKey,
           item,
           result.insertedSeqs,
         );
+        if (!deferredForEagerVoice) {
+          scheduleProactiveEvaluation(
+            runtime,
+            threadKey,
+            item,
+            result.insertedSeqs,
+          );
+        }
         schedulePassiveImagePrefetch(
           runtime,
           threadKey,
@@ -4619,6 +5132,10 @@ export function createBot(
     downloader,
     audioDownloader,
     audioTranscriber: options.audioTranscriber,
+    audioSemaphore: createSemaphore(DEFAULT_AUDIO_DOWNLOAD_CONCURRENCY),
+    inFlightVoiceTranscriptions: new Map(),
+    activePromptSnapshotMaxSeq: new Map(),
+    backgroundVoiceAbort: new AbortController(),
     voiceTranscriptCache:
       options.voiceTranscriptCache ?? new VoiceTranscriptLruCache(),
     imagePrefixCache: options.imagePrefixCache ?? new ImagePromptPrefixCache(),
@@ -4676,6 +5193,7 @@ export function createBot(
       "message:animation",
       "message:sticker",
       "message:voice",
+      "message:video_note",
       "message:forward_origin",
     ],
     (ctx) => handleIncomingMessage(runtime, ctx, ensureOwnerMenuOnce),
@@ -4716,6 +5234,9 @@ export function createBot(
   bot.start = async (startOptions) => {
     if (pollingActive) return originalStart(startOptions);
     runtime.stopping = false;
+    if (runtime.backgroundVoiceAbort.signal.aborted) {
+      runtime.backgroundVoiceAbort = new AbortController();
+    }
     pollingActive = true;
     try {
       await originalStart(startOptions);
@@ -4732,6 +5253,10 @@ export function createBot(
     runtime.activeProactiveAborts.clear();
   };
 
+  const cancelBackgroundVoiceWork = (): void => {
+    runtime.backgroundVoiceAbort.abort();
+  };
+
   const originalStop = bot.stop.bind(bot);
   let stopLock: Promise<void> = Promise.resolve();
   bot.stop = (): Promise<void> => {
@@ -4743,12 +5268,14 @@ export function createBot(
           runtime.stopping = true;
           cancelProactiveWork();
         }
+        cancelBackgroundVoiceWork();
         try {
           await originalStop();
         } finally {
           if (wasPolling) {
             cancelProactiveWork();
           }
+          cancelBackgroundVoiceWork();
           await drainPendingWork();
         }
       });

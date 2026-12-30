@@ -323,7 +323,7 @@ describe("loadConfig", () => {
     });
     expect(withSidecar.asrSidecarUrl).toBe("http://voice-asr:8790/");
     expect(withSidecar.asrSidecarTimeoutMs).toBe(45_000);
-    expect(withSidecar.asrMode).toBe("fallback");
+    expect(withSidecar.asrMode).toBe("local");
 
     const localMode = load({
       ASR_SIDECAR_URL: "https://asr.example.com/v1/",
@@ -343,8 +343,12 @@ describe("loadConfig", () => {
       'Invalid ASR_MODE: "local" requires ASR_SIDECAR_URL to be set.',
     );
     expectThrows(
+      { ASR_MODE: "fallback" },
+      'Invalid ASR_MODE: expected "remote" or "local", got "fallback".',
+    );
+    expectThrows(
       { ASR_MODE: "invalid" },
-      'Invalid ASR_MODE: expected "remote", "fallback", or "local", got "invalid".',
+      'Invalid ASR_MODE: expected "remote" or "local", got "invalid".',
     );
     for (const badTimeout of ["0", "-10", "1.5", "abc"]) {
       expectThrows(
