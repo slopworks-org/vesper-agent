@@ -15,6 +15,7 @@ import { renderProactiveScreen } from "./proactive.ts";
 import {
   createMockScreenContext,
   findInfoRowValue,
+  findInputByFieldKey,
   findSectionByHeader,
   findToggleInput,
   installMockDom,
@@ -68,6 +69,7 @@ function createHarness(options?: {
     filter: ProactiveTriggerFilter | undefined;
   }> = [];
   let clearCalls = 0;
+  let flushSaveCalls = 0;
   let root: MockElement | undefined;
 
   const renderFn = () =>
@@ -90,6 +92,9 @@ function createHarness(options?: {
       root = renderFn();
     },
     overrides: {
+      flushSave: () => {
+        flushSaveCalls += 1;
+      },
       loadProactiveTriggers: async (force, loadOpts) => {
         loadCalls.push({ force, filter: loadOpts?.filter });
         if (loadOpts?.filter) {
@@ -116,6 +121,9 @@ function createHarness(options?: {
     get clearCalls() {
       return clearCalls;
     },
+    get flushSaveCalls() {
+      return flushSaveCalls;
+    },
   };
 }
 
@@ -127,6 +135,20 @@ function getProactiveNavRow(root: MockElement): MockElement {
       (btn) =>
         btn.querySelector(".tg-row-label")?.textContent === "Proactive Mode",
     )!;
+}
+
+function getThresholdRowSubtitles(root: MockElement): Array<string | null> {
+  const section = findSectionByHeader(root, "Trigger Heads & Thresholds")!;
+  return [
+    "proactiveReactThreshold",
+    "proactiveWorldThreshold",
+    "proactiveMemoryThreshold",
+    "proactiveSocialThreshold",
+  ].map((key) => {
+    const input = findInputByFieldKey(section, key);
+    const row = input.parentNode?.parentNode;
+    return row?.querySelector(".tg-row-subtitle")?.textContent ?? null;
+  });
 }
 
 describe("Home screen Proactive Mode row", () => {
@@ -422,7 +444,7 @@ describe("renderProactiveScreen", () => {
     ]);
   });
 
-  test("toggles trigger heads, adjusts thresholds via steppers, and toggles silent logging", () => {
+  test("supports direct 1% numeric threshold inputs, blur flushSave, invalid/NaN handling, toggling heads, and silent logging", () => {
     const h = createHarness({
       settings: { proactiveMode: "shadow" },
     });
@@ -431,35 +453,52 @@ describe("renderProactiveScreen", () => {
       h.root,
       "Trigger Heads & Thresholds",
     )!;
-    expect(headsSection.querySelectorAll(".tg-stepper")).toHaveLength(4);
+    expect(headsSection.querySelectorAll(".tg-stepper")).toHaveLength(0);
+    expect(headsSection.querySelectorAll(".tg-inline-input")).toHaveLength(4);
+    expect(
+      headsSection.querySelector(".tg-section-footer")?.textContent,
+    ).toContain("(5–99%)");
 
-    // Step Reactions threshold up by 5% (default 28 -> 33)
-    const plusBtn = headsSection.querySelector(
-      '[aria-label="Increase Reactions Threshold"]',
-    )!;
-    plusBtn.click();
-    expect(h.ctx.data.draft.proactiveReactThreshold).toBe(33);
+    const thresholdCases = [
+      { key: "proactiveReactThreshold", value: "29", expected: 29 },
+      { key: "proactiveWorldThreshold", value: "45", expected: 45 },
+      { key: "proactiveMemoryThreshold", value: "61", expected: 61 },
+      { key: "proactiveSocialThreshold", value: "73", expected: 73 },
+    ] as const;
 
-    // Adjust Cooldown steppers
-    const cooldownSection = findSectionByHeader(h.root, "Cooldowns")!;
-    cooldownSection
-      .querySelector('[aria-label="Increase React Cooldown"]')!
-      .click();
-    expect(h.ctx.data.draft.proactiveReactCooldownMinutes).toBe(20);
-    findSectionByHeader(h.root, "Cooldowns")!
-      .querySelector('[aria-label="Decrease Reply Cooldown"]')!
-      .click();
-    expect(h.ctx.data.draft.proactiveReplyCooldownMinutes).toBe(25);
+    for (const tc of thresholdCases) {
+      const input = findInputByFieldKey(headsSection, tc.key);
+      expect(input.inputMode).toBe("numeric");
+      expect(
+        input.parentNode?.querySelector(".tg-input-unit")?.textContent,
+      ).toBe("%");
+      input.value = tc.value;
+      input.dispatch("input");
+      expect(h.ctx.data.draft[tc.key]).toBe(tc.expected);
+      input.dispatch("blur");
+    }
+    expect(h.flushSaveCalls).toBe(4);
 
-    // Toggle Reactions off -> hides its stepper
-    headsSection = findSectionByHeader(h.root, "Trigger Heads & Thresholds")!;
+    // Invalid and empty inputs produce NaN
+    const reactInput = findInputByFieldKey(
+      headsSection,
+      "proactiveReactThreshold",
+    );
+    reactInput.value = "";
+    reactInput.dispatch("input");
+    expect(Number.isNaN(h.ctx.data.draft.proactiveReactThreshold)).toBe(true);
+    reactInput.value = "abc";
+    reactInput.dispatch("input");
+    expect(Number.isNaN(h.ctx.data.draft.proactiveReactThreshold)).toBe(true);
+
+    // Toggle Reactions off -> hides its threshold input row
     const reactToggle = findToggleInput(headsSection, "Reactions");
     reactToggle.checked = false;
     reactToggle.dispatch("change");
     expect(h.ctx.data.draft.proactiveReactEnabled).toBe(false);
 
     headsSection = findSectionByHeader(h.root, "Trigger Heads & Thresholds")!;
-    expect(headsSection.querySelectorAll(".tg-stepper")).toHaveLength(3);
+    expect(headsSection.querySelectorAll(".tg-inline-input")).toHaveLength(3);
 
     // Toggle Log Silent Evaluations
     const loggingSection = findSectionByHeader(h.root, "Logging")!;
@@ -470,6 +509,207 @@ describe("renderProactiveScreen", () => {
     silentToggle.checked = true;
     silentToggle.dispatch("change");
     expect(h.ctx.data.draft.proactiveLogSilent).toBe(true);
+
+    // Inline error state on threshold input and section footer
+    const errH = createHarness({
+      settings: {
+        proactiveMode: "shadow",
+        proactiveWorldThreshold: Number.NaN,
+      },
+      errors: {
+        proactiveWorldThreshold:
+          "Proactive world reply threshold must be an integer between 5 and 99.",
+      },
+    });
+    const errHeadsSection = findSectionByHeader(
+      errH.root,
+      "Trigger Heads & Thresholds",
+    )!;
+    const worldInput = findInputByFieldKey(
+      errHeadsSection,
+      "proactiveWorldThreshold",
+    );
+    expect(worldInput.value).toBe("");
+    expect(worldInput.classList.contains("tg-inline-input--error")).toBe(true);
+    expect(
+      errHeadsSection.querySelector(".tg-section-footer--error")?.textContent,
+    ).toBe(
+      "Proactive world reply threshold must be an integer between 5 and 99.",
+    );
+  });
+
+  test("supports direct 1-minute numeric cooldown inputs, blur flushSave, and inline error display", () => {
+    const h = createHarness({
+      settings: { proactiveMode: "live" },
+    });
+
+    const cooldownSection = findSectionByHeader(h.root, "Cooldowns")!;
+    expect(cooldownSection.querySelectorAll(".tg-stepper")).toHaveLength(0);
+    expect(cooldownSection.querySelectorAll(".tg-inline-input")).toHaveLength(
+      2,
+    );
+    expect(
+      cooldownSection.querySelector(".tg-section-footer")?.textContent,
+    ).toContain("(0–1,440 min; 0 = no cooldown)");
+
+    const reactCooldown = findInputByFieldKey(
+      cooldownSection,
+      "proactiveReactCooldownMinutes",
+    );
+    const replyCooldown = findInputByFieldKey(
+      cooldownSection,
+      "proactiveReplyCooldownMinutes",
+    );
+    expect(reactCooldown.inputMode).toBe("numeric");
+    expect(
+      reactCooldown.parentNode?.querySelector(".tg-input-unit")?.textContent,
+    ).toBe("min");
+    expect(
+      replyCooldown.parentNode?.querySelector(".tg-input-unit")?.textContent,
+    ).toBe("min");
+
+    for (const [val, expected] of [
+      ["0", 0],
+      ["1", 1],
+      ["12", 12],
+    ] as const) {
+      reactCooldown.value = val;
+      reactCooldown.dispatch("input");
+      expect(h.ctx.data.draft.proactiveReactCooldownMinutes).toBe(expected);
+    }
+    reactCooldown.dispatch("blur");
+
+    replyCooldown.value = "90";
+    replyCooldown.dispatch("input");
+    expect(h.ctx.data.draft.proactiveReplyCooldownMinutes).toBe(90);
+    replyCooldown.dispatch("blur");
+    expect(h.flushSaveCalls).toBe(2);
+
+    replyCooldown.value = "";
+    replyCooldown.dispatch("input");
+    expect(Number.isNaN(h.ctx.data.draft.proactiveReplyCooldownMinutes)).toBe(
+      true,
+    );
+
+    const errH = createHarness({
+      settings: { proactiveMode: "live" },
+      errors: {
+        proactiveReplyCooldownMinutes:
+          "Proactive reply cooldown must be an integer between 0 and 1440.",
+      },
+    });
+    const errCooldownSection = findSectionByHeader(errH.root, "Cooldowns")!;
+    const errInput = findInputByFieldKey(
+      errCooldownSection,
+      "proactiveReplyCooldownMinutes",
+    );
+    expect(errInput.classList.contains("tg-inline-input--error")).toBe(true);
+    expect(
+      errCooldownSection.querySelector(".tg-section-footer--error")
+        ?.textContent,
+    ).toBe("Proactive reply cooldown must be an integer between 0 and 1440.");
+  });
+
+  test("renders calibrated model default threshold hints when sidecar health provides them and omits them otherwise", () => {
+    const calibratedH = createHarness({
+      settings: { proactiveMode: "live" },
+      dataOverrides: {
+        proactiveHealth: {
+          configured: true,
+          available: true,
+          variant: "rumodernbert-base",
+          latencyMs: 38,
+          error: null,
+          defaultThresholds: {
+            react: 0.29,
+            reply_world: 0.455,
+            reply_memory: 0.35,
+            reply_social: 0.45,
+          },
+        },
+      },
+    });
+    expect(getThresholdRowSubtitles(calibratedH.root)).toEqual([
+      "Model default: 29%",
+      "Model default: 45.5%",
+      "Model default: 35%",
+      "Model default: 45%",
+    ]);
+
+    const omittedCases: Array<Partial<ScreenContext["data"]>> = [
+      // Unavailable sidecar
+      {
+        proactiveHealth: {
+          configured: true,
+          available: false,
+          variant: null,
+          latencyMs: 2_000,
+          error: "Connection refused",
+          defaultThresholds: {
+            react: 0.29,
+            reply_world: 0.455,
+            reply_memory: 0.35,
+            reply_social: 0.45,
+          },
+        },
+      },
+      // Unconfigured sidecar
+      {
+        proactiveHealth: {
+          configured: false,
+          available: false,
+          variant: null,
+          latencyMs: null,
+          error: null,
+        },
+      },
+      // Loading initial health
+      {
+        proactiveLoaded: false,
+        proactiveLoading: true,
+        proactiveHealth: null,
+      },
+      // Legacy sidecar without defaultThresholds
+      {
+        proactiveHealth: {
+          configured: true,
+          available: true,
+          variant: "tiny-v1",
+          latencyMs: 12,
+          error: null,
+        },
+      },
+      // Stale health alongside proactiveError
+      {
+        proactiveError: "Request failed with status 502.",
+        proactiveHealth: {
+          configured: true,
+          available: true,
+          variant: "rumodernbert-base",
+          latencyMs: 38,
+          error: null,
+          defaultThresholds: {
+            react: 0.29,
+            reply_world: 0.455,
+            reply_memory: 0.35,
+            reply_social: 0.45,
+          },
+        },
+      },
+    ];
+
+    for (const dataOverrides of omittedCases) {
+      const h = createHarness({
+        settings: { proactiveMode: "shadow" },
+        dataOverrides,
+      });
+      expect(getThresholdRowSubtitles(h.root)).toEqual([
+        null,
+        null,
+        null,
+        null,
+      ]);
+    }
   });
 
   test("renders trigger log badges/scores, filters Triggered Only vs All Logged, and clears log", () => {

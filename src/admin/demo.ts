@@ -669,6 +669,12 @@ export async function startDemoAdminServer(options?: {
             variant: "rumodernbert-base",
             latencyMs: 38,
             error: null,
+            defaultThresholds: {
+              react: 0.29,
+              reply_world: 0.455,
+              reply_memory: 0.35,
+              reply_social: 0.45,
+            },
           }),
         };
 

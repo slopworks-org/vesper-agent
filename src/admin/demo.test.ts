@@ -234,6 +234,12 @@ describe("startDemoAdminServer", () => {
       variant: "rumodernbert-base",
       latencyMs: 38,
       error: null,
+      defaultThresholds: {
+        react: 0.29,
+        reply_world: 0.455,
+        reply_memory: 0.35,
+        reply_social: 0.45,
+      },
     });
     expect(proactive.body.triggers).toHaveLength(6);
     expect(proactive.body.triggers.map((t) => [t.action, t.outcome])).toEqual([

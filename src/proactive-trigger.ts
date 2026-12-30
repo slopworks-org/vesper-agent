@@ -47,6 +47,7 @@ export interface ProactiveHealthStatus {
   variant: string | null;
   latencyMs: number | null;
   error: string | null;
+  defaultThresholds?: ProactiveThresholds | undefined;
 }
 
 export interface ProactiveTriggerClient {
@@ -865,6 +866,28 @@ function parsePredictResponse(
   };
 }
 
+function parseOptionalThresholds(
+  value: unknown,
+): ProactiveThresholds | undefined {
+  if (!isPlainObject(value)) {
+    return undefined;
+  }
+  const parsed: Partial<ProactiveThresholds> = {};
+  for (const key of PROACTIVE_ACTIVE_ACTIONS) {
+    const raw = value[key];
+    if (
+      typeof raw !== "number" ||
+      !Number.isFinite(raw) ||
+      raw < 0 ||
+      raw > 1
+    ) {
+      return undefined;
+    }
+    parsed[key] = raw;
+  }
+  return parsed as ProactiveThresholds;
+}
+
 function unhealthyHealthStatus(
   latencyMs: number,
   error: string,
@@ -1022,12 +1045,19 @@ export class HttpProactiveTriggerClient implements ProactiveTriggerClient {
         );
       }
 
+      const rawDefaultThresholds =
+        rawJson.defaultThresholds !== undefined
+          ? rawJson.defaultThresholds
+          : rawJson.default_thresholds;
+      const defaultThresholds = parseOptionalThresholds(rawDefaultThresholds);
+
       return {
         configured: true,
         available: true,
         variant,
         latencyMs,
         error: null,
+        ...(defaultThresholds ? { defaultThresholds } : {}),
       };
     } catch (error) {
       const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));

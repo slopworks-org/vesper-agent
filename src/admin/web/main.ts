@@ -1505,7 +1505,7 @@ const SCREEN_ACTIONS: Omit<
     currentData.proactiveLoading = true;
     currentData.proactiveError = null;
     proactiveInFlightFilter = nextFilter;
-    rerenderIf(["proactive"]);
+    rerenderIf(["proactive"], { preserveFocus: true });
 
     let request: Promise<void> | undefined;
     request = (async () => {
@@ -1540,7 +1540,10 @@ const SCREEN_ACTIONS: Omit<
         }
         if (data === currentData && requestId === proactiveRequestId) {
           currentData.proactiveLoading = false;
-          rerenderIf(["proactive", "home"]);
+          const r = currentRoute().name;
+          if (r === "proactive")
+            rerenderPreservingState({ preserveFocus: true });
+          else if (r === "home") rerenderPreservingState();
         }
       }
     })();

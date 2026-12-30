@@ -279,7 +279,14 @@ export function createInputRow(options: {
     row.appendChild(main);
   }
 
-  const wrap = el("div", "tg-inline-input-wrap");
+  const isNumeric =
+    options.inputMode === "numeric" || options.inputMode === "decimal";
+  const wrap = el(
+    "div",
+    isNumeric
+      ? "tg-inline-input-wrap tg-inline-input-wrap--numeric"
+      : "tg-inline-input-wrap",
+  );
   const input = el(
     "input",
     `tg-inline-input${options.alignLeft ? " tg-inline-input--left" : ""}${options.monospace ? " tg-inline-input--mono" : ""}${options.error ? " tg-inline-input--error" : ""}`,
@@ -685,6 +692,7 @@ export function createNumericSettingRow(
   ctx: ScreenContext,
   options: {
     label: string;
+    subtitle?: string | undefined;
     key: NumericSettingKey;
     unit: string;
     onAfterChange?: ((val: number) => void) | undefined;
@@ -693,6 +701,7 @@ export function createNumericSettingRow(
   const val = ctx.data.draft[options.key];
   return createInputRow({
     label: options.label,
+    subtitle: options.subtitle,
     fieldKey: options.key,
     value: Number.isFinite(val) ? String(val) : "",
     unit: options.unit,
