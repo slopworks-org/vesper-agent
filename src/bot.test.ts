@@ -3715,11 +3715,91 @@ describe("karma integration in createBot", () => {
         );
         expect(evalRequests).toHaveLength(1);
         expect(evalRequests[0]?.triggerMessage).toBe(
-          "@vesper_agent_bot pathetic bot",
+          "[photo 1/2] @vesper_agent_bot pathetic bot",
         );
         expect(
           karmaStore.getUserState(101, DEFAULT_KARMA_POLICY, nowBase),
         ).toMatchObject({ score: 20, warningSent: true });
+      },
+    );
+  });
+
+  test("preserves compact media tags, skips captionless photo replies, and forwards trigger aliases", async () => {
+    await withKarmaTestBot(
+      {
+        nowMs: () => nowBase,
+        downloadImage: downloadMockImage,
+      },
+      async ({ bot, settingsStore, evalRequests, replyRequests, send }) => {
+        settingsStore.update({ triggerAliases: ["vesp", "веспер"] });
+
+        // Photo with mention caption -> preserves [photo] and forwards botAliases
+        await send(
+          photoMsg(10, "kp1", "ku1", {
+            from: u(101, "Alice"),
+            caption: "@vesper_agent_bot look at this",
+            mention: true,
+            width: 500,
+            height: 500,
+          }),
+        );
+        await bot.stop();
+        expect(evalRequests).toHaveLength(1);
+        expect(evalRequests[0]?.triggerMessage).toBe(
+          "[photo] @vesper_agent_bot look at this",
+        );
+        expect(evalRequests[0]?.botAliases).toEqual(["vesp", "веспер"]);
+
+        // Video with mention caption -> preserves [video]
+        await send(
+          makeGroupUpdate({
+            messageId: 11,
+            from: u(101, "Alice"),
+            caption: "@vesper_agent_bot review this clip",
+            mention: true,
+            extra: {
+              video: {
+                file_id: "vid1",
+                file_unique_id: "vuniq1",
+                width: 640,
+                height: 360,
+                duration: 5,
+              },
+            },
+          }),
+        );
+        await bot.stop();
+        expect(evalRequests).toHaveLength(2);
+        expect(evalRequests[1]?.triggerMessage).toBe(
+          "[video] @vesper_agent_bot review this clip",
+        );
+
+        // Captionless photo reply -> skips karma evaluation
+        await send(
+          photoMsg(12, "kp2", "ku2", {
+            from: u(101, "Alice"),
+            width: 500,
+            height: 500,
+            replyToMessage: botReplyMsg("Previous bot answer", 900),
+          }),
+        );
+        await bot.stop();
+        expect(replyRequests).toHaveLength(3);
+        expect(evalRequests).toHaveLength(2);
+
+        // Alias-triggered photo caption -> preserves [photo] and forwards custom aliases
+        await send(
+          photoMsg(13, "kp3", "ku3", {
+            from: u(101, "Alice"),
+            caption: "веспер, норм?",
+            width: 500,
+            height: 500,
+          }),
+        );
+        await bot.stop();
+        expect(evalRequests).toHaveLength(3);
+        expect(evalRequests[2]?.triggerMessage).toBe("[photo] веспер, норм?");
+        expect(evalRequests[2]?.botAliases).toEqual(["vesp", "веспер"]);
       },
     );
   });

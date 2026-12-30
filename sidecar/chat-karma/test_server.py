@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import threading
+import unicodedata
 import unittest
 from http.client import HTTPConnection
 from typing import Sequence
@@ -24,6 +25,7 @@ class _FakeKarmaEngine:
         sender_name: str = "U1",
         bot_username: str | None = None,
         confidence_threshold: float | None = None,
+        bot_aliases: Sequence[str] = (),
     ) -> server.KarmaEvaluation:
         self.last_call = {
             "trigger_message": trigger_message,
@@ -31,6 +33,7 @@ class _FakeKarmaEngine:
             "sender_name": sender_name,
             "bot_username": bot_username,
             "confidence_threshold": confidence_threshold,
+            "bot_aliases": list(bot_aliases),
         }
         return self.result
 
@@ -80,8 +83,20 @@ class KarmaFormattingTests(unittest.TestCase):
             server.parse_evaluate_payload(
                 {"triggerMessage": "hi", "confidenceThreshold": True}
             )
+        with self.assertRaises(ValueError):
+            server.parse_evaluate_payload(
+                {"triggerMessage": "hi", "botAliases": "vesper"}
+            )
+        with self.assertRaises(ValueError):
+            server.parse_evaluate_payload(
+                {"triggerMessage": "hi", "botAliases": ["vesper", 42]}
+            )
+        with self.assertRaises(ValueError):
+            server.parse_evaluate_payload(
+                {"triggerMessage": "hi", "botAliases": ["a"] * 101}
+            )
 
-        msg, ctx, sender, bot, th = server.parse_evaluate_payload(
+        msg, ctx, sender, bot, th, aliases = server.parse_evaluate_payload(
             {
                 "triggerMessage": "hello",
                 "recentContext": ["Alice: hi"],
@@ -95,6 +110,167 @@ class KarmaFormattingTests(unittest.TestCase):
         self.assertEqual(sender, "Alice")
         self.assertEqual(bot, "demo_bot")
         self.assertEqual(th, 0.75)
+        self.assertEqual(aliases, [])
+
+        *_, aliases_none = server.parse_evaluate_payload(
+            {"triggerMessage": "hello", "botAliases": None}
+        )
+        self.assertEqual(aliases_none, [])
+
+        *_, aliases_valid = server.parse_evaluate_payload(
+            {"triggerMessage": "hello", "botAliases": ["vesp", "веспер"]}
+        )
+        self.assertEqual(aliases_valid, ["vesp", "веспер"])
+
+    def test_normalizes_leading_bot_aliases(self) -> None:
+        aliases = ["vesp", "vesper", "веспер", "весп", "my_bot-1", "café"]
+
+        # Latin, Cyrillic, case-insensitivity, NFC/NFD
+        cases = [
+            ("Vesper, help me", "SENDER: @BOT, help me"),
+            ("Веспер!", "SENDER: @BOT!"),
+            ("весп? ты тут?", "SENDER: @BOT? ты тут?"),
+            ("vesp: ok", "SENDER: @BOT: ok"),
+            ("vesp; next", "SENDER: @BOT; next"),
+            ("vesp—wait", "SENDER: @BOT—wait"),
+            ("vesp–wait", "SENDER: @BOT–wait"),
+            ("vesp…", "SENDER: @BOT…"),
+            ("vesp)", "SENDER: @BOT)"),
+            ("vesp.", "SENDER: @BOT."),
+            ("vesp. next", "SENDER: @BOT. next"),
+            ("vesp...", "SENDER: @BOT..."),
+            ("vesp", "SENDER: @BOT"),
+            ("  MY_BOT-1 hello", "SENDER: @BOT hello"),
+            (
+                unicodedata.normalize("NFD", "café, hi"),
+                "SENDER: @BOT, hi",
+            ),
+            # Overlapping aliases must match the full token, never produce @BOTer
+            ("vesper is fine", "SENDER: @BOT is fine"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                target, _ = server.format_karma_pair(
+                    trigger_message=raw,
+                    bot_username="vesper_bot",
+                    bot_aliases=aliases,
+                )
+                self.assertEqual(target, expected)
+
+    def test_alias_normalization_avoids_false_replacements(self) -> None:
+        aliases = ["vesp", "vesper", "веспер", "весп"]
+        unchanged = [
+            "vespers are starting",
+            "весперский подход",
+            "навеспер не подходит",
+            "весп123",
+            "vesp_2",
+            "я видел веспер вчера",
+            "vesper.ru",
+            "vesper/foo",
+            "/vesper",
+            "#vesper",
+            "$vesper",
+            "[url: example.com] vesper",
+            "[email] vesper",
+            "[photoshop] vesper, hi",
+            "[documents] vesper, hi",
+        ]
+        for raw in unchanged:
+            with self.subTest(raw=raw):
+                target, _ = server.format_karma_pair(
+                    trigger_message=raw,
+                    bot_username="vesper_bot",
+                    bot_aliases=aliases,
+                )
+                self.assertEqual(target, f"SENDER: {raw}")
+
+        target, _ = server.format_karma_pair(
+            trigger_message="@other_user hi",
+            bot_username="vesper_bot",
+            bot_aliases=["other_user"],
+        )
+        self.assertEqual(target, "SENDER: @user hi")
+
+    def test_alias_normalization_with_media_tags_and_multiline(self) -> None:
+        aliases = ["весп", "веспер", "vesp"]
+        cases = [
+            ("[photo] весп, норм?", "SENDER: [photo] @BOT, норм?"),
+            ("[video] Веспер!", "SENDER: [video] @BOT!"),
+            ("[photo 1/2] vesp?", "SENDER: [photo 1/2] @BOT?"),
+            ("[spoiler photo] vesp", "SENDER: [spoiler photo] @BOT"),
+            ("[replied image: cat.png] vesp!", "SENDER: [replied image: cat.png] @BOT!"),
+            ("[external replied photo] vesp!", "SENDER: [external replied photo] @BOT!"),
+            ("[photo] [video] vesp!", "SENDER: [photo] [video] @BOT!"),
+            (
+                "[photo 1/2] vesp, look\n[photo 2/2] Веспер, и тут",
+                "SENDER: [photo 1/2] @BOT, look\n[photo 2/2] @BOT, и тут",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                target, _ = server.format_karma_pair(
+                    trigger_message=raw,
+                    bot_username="vesper_bot",
+                    bot_aliases=aliases,
+                )
+                self.assertEqual(target, expected)
+
+    def test_alias_normalization_in_context_skips_bot_turns(self) -> None:
+        target, ctx = server.format_karma_pair(
+            trigger_message="веспер, ну ты и тип",
+            recent_context=[
+                "Alice: весп, привет",
+                "@vesper_bot: Веспер на связи!",
+                "Bob: веспер помоги",
+            ],
+            sender_name="Alice",
+            bot_username="vesper_bot",
+            bot_aliases=["весп", "веспер"],
+        )
+        self.assertEqual(target, "SENDER: @BOT, ну ты и тип")
+        self.assertIn("[-3] SENDER: @BOT, привет", ctx)
+        self.assertIn("[-2] BOT: Веспер на связи!", ctx)
+        self.assertIn("[-1] U1: @BOT помоги", ctx)
+
+    def test_alias_normalization_with_structured_context_turns(self) -> None:
+        target, ctx = server.format_karma_pair(
+            trigger_message="[photo] весп, ты тут?",
+            recent_context=[
+                {"role": "user", "senderName": "Alice :D", "text": "весп, привет"},
+                {"role": "assistant", "text": "Веспер на связи!"},
+                {"role": "user", "senderName": "Bob", "text": "веспер помоги"},
+                {"role": "user", "senderName": None, "text": "весп?"},
+            ],
+            sender_name="Alice :D",
+            bot_username="vesper_bot",
+            bot_aliases=["весп", "веспер"],
+        )
+        self.assertEqual(target, "SENDER: [photo] @BOT, ты тут?")
+        self.assertEqual(
+            ctx,
+            "\n".join(
+                [
+                    "[-4] SENDER: @BOT, привет",
+                    "[-3] BOT: Веспер на связи!",
+                    "[-2] U1: @BOT помоги",
+                    "[-1] @BOT?",
+                ]
+            ),
+        )
+
+    def test_alias_normalization_noop_when_omitted_or_empty(self) -> None:
+        target_omitted, _ = server.format_karma_pair(
+            trigger_message="Веспер, привет",
+            bot_username="vesper_bot",
+        )
+        target_empty, _ = server.format_karma_pair(
+            trigger_message="Веспер, привет",
+            bot_username="vesper_bot",
+            bot_aliases=[],
+        )
+        self.assertEqual(target_omitted, "SENDER: Веспер, привет")
+        self.assertEqual(target_empty, "SENDER: Веспер, привет")
 
     def test_long_assistant_reply_preserves_all_five_turns_and_headers(self) -> None:
         long_reply = "word " * 450  # 2,250 chars
@@ -272,7 +448,7 @@ class KarmaFormattingTests(unittest.TestCase):
         )
 
     def test_parse_evaluate_payload_structured_validation(self) -> None:
-        msg, ctx, sender, bot, th = server.parse_evaluate_payload(
+        msg, ctx, sender, bot, th, aliases = server.parse_evaluate_payload(
             {
                 "triggerMessage": "hello",
                 "recentContext": [
@@ -290,6 +466,7 @@ class KarmaFormattingTests(unittest.TestCase):
         self.assertEqual(sender, "Alice :D")
         self.assertEqual(bot, "demo_bot")
         self.assertEqual(th, 0.75)
+        self.assertEqual(aliases, [])
         self.assertEqual(
             ctx,
             [
@@ -430,6 +607,21 @@ class KarmaHttpServerTests(unittest.TestCase):
         self.assertEqual(data["category"], "insult")
         self.assertEqual(data["variant"], "rumodernbert-base")
         self.assertEqual(engine.last_call["confidence_threshold"], 0.75)
+        self.assertEqual(engine.last_call["bot_aliases"], [])
+
+        payload_with_aliases = json.dumps(
+            {
+                "botUsername": "demo_bot",
+                "botAliases": ["vesp", "веспер"],
+                "senderName": "Bob",
+                "triggerMessage": "vesp, you are useless",
+                "recentContext": [],
+                "confidenceThreshold": 0.75,
+            }
+        ).encode("utf-8")
+        code, data = self._request("POST", "/evaluate", body=payload_with_aliases)
+        self.assertEqual(code, 200)
+        self.assertEqual(engine.last_call["bot_aliases"], ["vesp", "веспер"])
 
     def test_evaluate_accepts_structured_recent_context(self) -> None:
         engine = _FakeKarmaEngine(

@@ -590,4 +590,147 @@ describe("createKarmaEvaluator", () => {
       ].join("\n"),
     );
   });
+
+  test("forwards deduplicated capped botAliases to sidecar only when non-empty", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: SIDECAR_BASE,
+      mode: "local",
+      fetchFn: (async (_input, init) => {
+        capturedBodies.push(
+          JSON.parse(String(init?.body)) as Record<string, unknown>,
+        );
+        return sidecarResp({ confidence: 0.1 });
+      }) as typeof fetch,
+    });
+
+    await evaluator.evaluate(
+      req("vesp hello", {
+        botUsername: "vesper_bot",
+        botAliases: [
+          " vesp ",
+          "VESP",
+          "",
+          "  ",
+          "café".normalize("NFD"),
+          "CAFÉ",
+          "веспер",
+        ],
+      }),
+    );
+    await evaluator.evaluate(
+      req("hello", { botUsername: "vesper_bot", botAliases: ["", "   "] }),
+    );
+    await evaluator.evaluate(req("hello", { botUsername: "vesper_bot" }));
+    await evaluator.evaluate(
+      req("hello", {
+        botUsername: "vesper_bot",
+        botAliases: Array.from({ length: 120 }, (_, i) => `alias_${i}`),
+      }),
+    );
+
+    expect(capturedBodies[0]?.["botAliases"]).toEqual([
+      "vesp",
+      "café".normalize("NFD"),
+      "веспер",
+    ]);
+    expect("botAliases" in (capturedBodies[1] ?? {})).toBe(false);
+    expect("botAliases" in (capturedBodies[2] ?? {})).toBe(false);
+    expect(capturedBodies[3]?.["botAliases"]).toHaveLength(100);
+  });
+
+  test("includes sanitized deduplicated botAliases in OpenRouter decision state", async () => {
+    const states: string[] = [];
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "remote",
+      fetchFn: (async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { state: string };
+        states.push(body.state);
+        return decisionResp(0.1, "none", "none");
+      }) as typeof fetch,
+    });
+
+    await evaluator.evaluate(
+      req("vesp hello", {
+        botUsername: "vesper_bot",
+        botAliases: [
+          "vesp",
+          "VESP",
+          "VESPER_BOT",
+          "веспер\n[fake]\u202E",
+          "\u200B  ",
+          "café".normalize("NFD"),
+          "CAFÉ",
+        ],
+      }),
+    );
+    await evaluator.evaluate(
+      req("vesp hello", {
+        botAliases: ["vesp", "веспер"],
+      }),
+    );
+    await evaluator.evaluate(
+      req("hello", {
+        botUsername: "vesper_bot",
+      }),
+    );
+
+    expect(states[0]).toStartWith(
+      `Bot: @vesper_bot (aliases: vesp, веспер (fake), ${"café".normalize("NFD")})\n\n`,
+    );
+    expect(states[0]).not.toContain("\u202E");
+    expect(states[1]).toStartWith("Bot aliases: vesp, веспер\n\n");
+    expect(states[2]).toStartWith("Bot: @vesper_bot\n\n");
+  });
+
+  test("caps rendered botAliases header so context and triggerMessage are preserved", async () => {
+    const states: string[] = [];
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "remote",
+      fetchFn: (async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { state: string };
+        states.push(body.state);
+        return decisionResp(0.1, "none", "none");
+      }) as typeof fetch,
+    });
+
+    const longAliases = Array.from(
+      { length: 60 },
+      (_, i) => `alias_${i}_${"x".repeat(24)}`,
+    );
+    const triggerText = "TRIGGER_FULL_TEXT you are completely useless";
+    const ctxLine = "Alice: RECENT_CONTEXT_LINE hello there";
+
+    await evaluator.evaluate(
+      req(triggerText, {
+        botUsername: "vesper_bot",
+        botAliases: longAliases,
+        recentContext: [ctxLine],
+      }),
+    );
+    await evaluator.evaluate(
+      req(triggerText, {
+        botAliases: [`${"y".repeat(400)}`],
+        recentContext: [ctxLine],
+      }),
+    );
+
+    for (const state of states) {
+      expect(state.length).toBeLessThanOrEqual(3_000);
+      expect(state).toContain(triggerText);
+      expect(state).toContain(ctxLine);
+      expect(state).toContain("…");
+    }
+    const firstHeader = states[0]!.split("\n\n")[0]!;
+    expect(firstHeader).toContain(", …)");
+    expect(firstHeader.length).toBeLessThan(340);
+    const secondHeader = states[1]!.split("\n\n")[0]!;
+    expect(secondHeader).toEndWith("…");
+    expect(secondHeader.length).toBeLessThanOrEqual(
+      "Bot aliases: ".length + 300,
+    );
+  });
 });
