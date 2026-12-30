@@ -13,7 +13,9 @@ import {
 import type { AdminBotInfo } from "./admin/types.ts";
 import { createAgent } from "./agent.ts";
 import {
+  createFallbackAudioTranscriber,
   createOpenRouterAudioTranscriber,
+  createSidecarAudioTranscriber,
   isLikelySttModelId,
 } from "./audio-transcriber.ts";
 import {
@@ -84,6 +86,8 @@ async function main(): Promise<void> {
     proactiveTriggerConfigured: Boolean(config.proactiveTriggerUrl),
     karmaSidecarConfigured: Boolean(config.karmaSidecarUrl),
     karmaEvaluatorMode: config.karmaEvaluatorMode,
+    asrSidecarConfigured: Boolean(config.asrSidecarUrl),
+    asrMode: config.asrMode,
     httpHost: config.http.host,
     httpPort: config.http.port,
     updateMode: "long-polling",
@@ -176,7 +180,7 @@ async function main(): Promise<void> {
   const transcriptionModelCatalog = createOpenRouterTranscriptionModelCatalog({
     logger,
   });
-  const audioTranscriber = createOpenRouterAudioTranscriber({
+  const openRouterAudioTranscriber = createOpenRouterAudioTranscriber({
     apiKey: config.openRouterApiKey,
     isSttModel: async (modelId) => {
       const catalog = await transcriptionModelCatalog.getCatalog();
@@ -186,6 +190,22 @@ async function main(): Promise<void> {
       return isLikelySttModelId(modelId);
     },
   });
+  const audioTranscriber =
+    config.asrMode === "local" && config.asrSidecarUrl
+      ? createSidecarAudioTranscriber({
+          baseUrl: config.asrSidecarUrl,
+          timeoutMs: config.asrSidecarTimeoutMs,
+        })
+      : config.asrMode === "fallback" && config.asrSidecarUrl
+        ? createFallbackAudioTranscriber({
+            primary: createSidecarAudioTranscriber({
+              baseUrl: config.asrSidecarUrl,
+              timeoutMs: config.asrSidecarTimeoutMs,
+            }),
+            fallback: openRouterAudioTranscriber,
+            logger,
+          })
+        : openRouterAudioTranscriber;
 
   const withThreadLock = createThreadLockRunner();
   const bot = createBot(config.telegramBotToken, agent, store, undefined, {

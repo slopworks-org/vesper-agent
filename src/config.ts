@@ -1,5 +1,6 @@
 import { DEFAULT_RUNTIME_SETTINGS } from "./admin/settings-store.ts";
 import { DEFAULT_MODEL } from "./agent.ts";
+import type { AsrMode } from "./audio-transcriber.ts";
 import {
   DEFAULT_KARMA_GATE_THRESHOLD,
   type KarmaEvaluatorMode,
@@ -42,6 +43,9 @@ export interface Config {
   karmaSidecarTimeoutMs?: number | undefined;
   karmaEvaluatorMode: KarmaEvaluatorMode;
   karmaGateThreshold: number;
+  asrSidecarUrl?: string | undefined;
+  asrSidecarTimeoutMs?: number | undefined;
+  asrMode: AsrMode;
 }
 
 function readRequiredEnv(
@@ -194,6 +198,27 @@ function parseKarmaGateThreshold(raw: string | undefined): number {
   return value;
 }
 
+function parseAsrMode(
+  raw: string | undefined,
+  hasSidecarUrl: boolean,
+): AsrMode {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed) {
+    return hasSidecarUrl ? "fallback" : "remote";
+  }
+  if (trimmed === "remote" || trimmed === "fallback" || trimmed === "local") {
+    if (trimmed === "local" && !hasSidecarUrl) {
+      throw new Error(
+        'Invalid ASR_MODE: "local" requires ASR_SIDECAR_URL to be set.',
+      );
+    }
+    return trimmed;
+  }
+  throw new Error(
+    `Invalid ASR_MODE: expected "remote", "fallback", or "local", got "${raw}".`,
+  );
+}
+
 function loadHttpConfig(env: Record<string, string | undefined>): HttpConfig {
   const host = env.ADMIN_HOST?.trim() || env.HOST?.trim() || DEFAULT_ADMIN_HOST;
   const rawAdminPort = env.ADMIN_PORT?.trim();
@@ -295,6 +320,15 @@ export function loadConfig(
     Boolean(karmaSidecarUrl),
   );
   const karmaGateThreshold = parseKarmaGateThreshold(env.KARMA_GATE_THRESHOLD);
+  const rawAsrSidecarUrl = env.ASR_SIDECAR_URL?.trim();
+  const asrSidecarUrl = rawAsrSidecarUrl
+    ? parseHttpServiceUrl(rawAsrSidecarUrl, "ASR_SIDECAR_URL")
+    : undefined;
+  const rawAsrSidecarTimeoutMs = env.ASR_SIDECAR_TIMEOUT_MS?.trim();
+  const asrSidecarTimeoutMs = rawAsrSidecarTimeoutMs
+    ? parsePositiveSafeInt(rawAsrSidecarTimeoutMs, "ASR_SIDECAR_TIMEOUT_MS")
+    : undefined;
+  const asrMode = parseAsrMode(env.ASR_MODE, Boolean(asrSidecarUrl));
 
   const config: Config = {
     telegramBotToken,
@@ -308,6 +342,7 @@ export function loadConfig(
     http,
     karmaEvaluatorMode,
     karmaGateThreshold,
+    asrMode,
   };
 
   if (openRouterProvider !== undefined) {
@@ -330,6 +365,12 @@ export function loadConfig(
   }
   if (karmaSidecarTimeoutMs !== undefined) {
     config.karmaSidecarTimeoutMs = karmaSidecarTimeoutMs;
+  }
+  if (asrSidecarUrl !== undefined) {
+    config.asrSidecarUrl = asrSidecarUrl;
+  }
+  if (asrSidecarTimeoutMs !== undefined) {
+    config.asrSidecarTimeoutMs = asrSidecarTimeoutMs;
   }
 
   return config;
