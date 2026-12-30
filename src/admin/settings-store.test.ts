@@ -772,13 +772,13 @@ describe("RuntimeSettingsStore", () => {
       expect(DEFAULT_RUNTIME_SETTINGS).toMatchObject({
         proactiveMode: "off",
         proactiveReactEnabled: true,
-        proactiveReactThreshold: 35,
+        proactiveReactThreshold: 28,
         proactiveWorldEnabled: true,
-        proactiveWorldThreshold: 50,
+        proactiveWorldThreshold: 62,
         proactiveMemoryEnabled: true,
-        proactiveMemoryThreshold: 40,
+        proactiveMemoryThreshold: 38,
         proactiveSocialEnabled: true,
-        proactiveSocialThreshold: 35,
+        proactiveSocialThreshold: 45,
         proactiveReactCooldownMinutes: 15,
         proactiveReplyCooldownMinutes: 30,
         proactiveLogSilent: false,
@@ -839,7 +839,7 @@ describe("RuntimeSettingsStore", () => {
         "proactiveReactCooldownMinutes",
       ]);
       expect(partial.settings.proactiveMode).toBe("off");
-      expect(partial.settings.proactiveSocialThreshold).toBe(35);
+      expect(partial.settings.proactiveSocialThreshold).toBe(45);
       expect(partial.settings.proactiveReactCooldownMinutes).toBe(15);
       expect(partial.overriddenKeys).not.toContain("proactiveMode");
       expect(partial.overriddenKeys).toContain("proactiveLogSilent");
