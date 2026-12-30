@@ -11,7 +11,7 @@ const VALID_OGG_BYTES = new Uint8Array([
 ]);
 
 describe("extractVoiceMetadata", () => {
-  test("extracts metadata strictly from message.voice and ignores audio, video, video_note, and document", () => {
+  test("extracts metadata from message.voice and message.video_note (preferring voice) and ignores audio, video, and document", () => {
     expect(
       extractVoiceMetadata({
         voice: {
@@ -30,16 +30,50 @@ describe("extractVoiceMetadata", () => {
       mimeType: "audio/ogg",
     });
 
-    expect(extractVoiceMetadata(undefined)).toBeNull();
     expect(
       extractVoiceMetadata({
-        audio: { file_id: "a1", file_unique_id: "ua1", duration: 30 },
         video_note: {
           file_id: "vn1",
           file_unique_id: "uvn1",
           length: 240,
           duration: 6,
+          file_size: 54_321,
         },
+      }),
+    ).toEqual({
+      fileId: "vn1",
+      fileUniqueId: "uvn1",
+      duration: 6,
+      fileSize: 54_321,
+      mimeType: "video/mp4",
+    });
+
+    expect(
+      extractVoiceMetadata({
+        voice: {
+          file_id: "voice-pref",
+          file_unique_id: "uv-pref",
+          duration: 3,
+        },
+        video_note: {
+          file_id: "vn-ignored",
+          file_unique_id: "uvn-ignored",
+          length: 240,
+          duration: 9,
+        },
+      }),
+    ).toEqual({
+      fileId: "voice-pref",
+      fileUniqueId: "uv-pref",
+      duration: 3,
+      fileSize: undefined,
+      mimeType: undefined,
+    });
+
+    expect(extractVoiceMetadata(undefined)).toBeNull();
+    expect(
+      extractVoiceMetadata({
+        audio: { file_id: "a1", file_unique_id: "ua1", duration: 30 },
         video: {
           file_id: "vid1",
           file_unique_id: "uvid1",
@@ -59,7 +93,7 @@ describe("extractVoiceMetadata", () => {
 });
 
 describe("detectAudioFormat", () => {
-  test("detects OGG, WAV, FLAC, MP3 (ID3 and sync), M4A, and WebM by magic bytes", () => {
+  test("detects OGG, WAV, FLAC, MP3 (ID3 and sync), M4A/MP4 brands (including video_note), and WebM by magic bytes", () => {
     expect(detectAudioFormat(VALID_OGG_BYTES)).toEqual({
       format: "ogg",
       mimeType: "audio/ogg",
@@ -80,10 +114,23 @@ describe("detectAudioFormat", () => {
     const mp3Sync = new Uint8Array([0xff, 0xfb, 0x90, 0x00]);
     expect(detectAudioFormat(mp3Sync)?.format).toBe("mp3");
 
-    const m4a = new Uint8Array([
-      0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20,
-    ]);
-    expect(detectAudioFormat(m4a)?.format).toBe("m4a");
+    for (const brand of ["M4A ", "mp42", "isom", "avc1", "mp41", "M4V "]) {
+      const mp4 = new Uint8Array([
+        0x00,
+        0x00,
+        0x00,
+        0x20,
+        0x66,
+        0x74,
+        0x79,
+        0x70,
+        brand.charCodeAt(0),
+        brand.charCodeAt(1),
+        brand.charCodeAt(2),
+        brand.charCodeAt(3),
+      ]);
+      expect(detectAudioFormat(mp4)?.format).toBe("m4a");
+    }
 
     const webm = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f]);
     expect(detectAudioFormat(webm)?.format).toBe("webm");
@@ -326,5 +373,62 @@ describe("createTelegramAudioDownloader", () => {
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  test("short-circuits when pre-aborted and aborts in-flight fetch via caller signal", async () => {
+    let getFileCalls = 0;
+    let fetchAborted = false;
+    const fetchStarted = Promise.withResolvers<void>();
+    const downloader = createTelegramAudioDownloader({
+      botApi: {
+        async getFile() {
+          getFileCalls += 1;
+          return { file_path: "voice/slow.oga" };
+        },
+      },
+      token: "999:TEST_TOKEN",
+      fetchImpl: async (_url, init) => {
+        fetchStarted.resolve();
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              fetchAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preRes = await downloader(
+      { fileId: "f0", fileUniqueId: "u0" },
+      preAborted.signal,
+    );
+    expect(preRes).toEqual({
+      ok: false,
+      kind: "transient",
+      reason: "download aborted",
+    });
+    expect(getFileCalls).toBe(0);
+
+    const inFlight = new AbortController();
+    const pending = downloader(
+      { fileId: "f1", fileUniqueId: "u1" },
+      inFlight.signal,
+    );
+    await fetchStarted.promise;
+    inFlight.abort();
+    const res = await pending;
+    expect(fetchAborted).toBe(true);
+    expect(res).toEqual({
+      ok: false,
+      kind: "transient",
+      reason: "download aborted",
+    });
+    expect(getFileCalls).toBe(1);
   });
 });

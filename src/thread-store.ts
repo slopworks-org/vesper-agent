@@ -806,6 +806,12 @@ export class ChatThreadStore {
       selectEvents: db.prepare<EventRow, [string, number]>(
         "SELECT seq, role, content, is_trigger, trigger_group FROM chat_events WHERE thread_key = ? AND seq >= ? ORDER BY seq ASC",
       ),
+      selectThreadMaxSeq: db.prepare<
+        { max_seq: number | null },
+        [string, number]
+      >(
+        "SELECT MAX(seq) AS max_seq FROM chat_events WHERE thread_key = ? AND seq >= ?",
+      ),
       selectTotalEventCount: db.prepare<{ count: number }, [string]>(
         "SELECT COUNT(*) AS count FROM chat_events WHERE thread_key = ?",
       ),
@@ -1565,6 +1571,16 @@ export class ChatThreadStore {
           thread.start_seq,
           telegramMessageId,
         ) != null,
+    );
+  }
+
+  getMaxActiveEventSeq(threadKey: string): number | null {
+    return this.withThread(
+      threadKey,
+      null,
+      (thread) =>
+        this.stmts.selectThreadMaxSeq.get(threadKey, thread.start_seq)
+          ?.max_seq ?? null,
     );
   }
 

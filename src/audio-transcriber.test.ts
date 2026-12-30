@@ -3,7 +3,6 @@ import {
   AudioTranscriptionError,
   type AudioTranscriptionRequest,
   computeMaxTranscriptionOutputTokens,
-  createFallbackAudioTranscriber,
   createOpenRouterAudioTranscriber,
   createOpenRouterLlmAudioTranscriber,
   createOpenRouterSttAudioTranscriber,
@@ -13,7 +12,6 @@ import {
   OPENROUTER_AUDIO_TRANSCRIPTIONS_URL,
   VoiceTranscriptLruCache,
 } from "./audio-transcriber.ts";
-import type { LogFields, Logger } from "./log.ts";
 
 const SAMPLE_OGG = new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
 
@@ -277,26 +275,6 @@ describe("VoiceTranscriptLruCache", () => {
   });
 });
 
-const noop = () => {};
-
-function createRecordingLogger(): {
-  logger: Logger;
-  warns: Array<{ msg: string; fields?: LogFields | undefined }>;
-} {
-  const warns: Array<{ msg: string; fields?: LogFields | undefined }> = [];
-  return {
-    warns,
-    logger: {
-      debug: noop,
-      info: noop,
-      warn: (msg, fields) => {
-        warns.push({ msg, fields });
-      },
-      error: noop,
-    },
-  };
-}
-
 describe("createSidecarAudioTranscriber", () => {
   test("POSTs multipart FormData file to /transcribe (stripping trailing slashes) and trims text", async () => {
     let captured:
@@ -454,137 +432,5 @@ describe("createSidecarAudioTranscriber", () => {
     );
     expect(err.message).not.toContain("timed out");
     expect(controller.signal.aborted).toBe(true);
-  });
-});
-
-describe("createFallbackAudioTranscriber", () => {
-  test("returns primary result without calling fallback when primary succeeds", async () => {
-    const { logger, warns } = createRecordingLogger();
-    let fallbackCalled = false;
-
-    const transcriber = createFallbackAudioTranscriber({
-      primary: { transcribe: async () => ({ text: "from-local" }) },
-      fallback: {
-        transcribe: async () => {
-          fallbackCalled = true;
-          return { text: "from-remote" };
-        },
-      },
-      logger,
-    });
-
-    expect(await transcriber.transcribe(makeReq())).toEqual({
-      text: "from-local",
-    });
-    expect(fallbackCalled).toBe(false);
-    expect(warns).toEqual([]);
-  });
-
-  test("falls back and logs asr_sidecar_fallback on transient error, 503, and timeout", async () => {
-    const { logger, warns } = createRecordingLogger();
-
-    const fallback503 = createFallbackAudioTranscriber({
-      primary: {
-        transcribe: async () => {
-          throw new AudioTranscriptionError(
-            "ASR sidecar HTTP 503: loading",
-            "transient",
-            { statusCode: 503 },
-          );
-        },
-      },
-      fallback: { transcribe: async () => ({ text: "remote-after-503" }) },
-      logger,
-    });
-    expect(await fallback503.transcribe(makeReq())).toEqual({
-      text: "remote-after-503",
-    });
-
-    const fallbackTimeout = createFallbackAudioTranscriber({
-      primary: {
-        transcribe: async () => {
-          throw new AudioTranscriptionError(
-            "ASR sidecar transcription timed out after 100ms",
-            "transient",
-          );
-        },
-      },
-      fallback: { transcribe: async () => ({ text: "remote-after-timeout" }) },
-      logger,
-    });
-    expect(await fallbackTimeout.transcribe(makeReq())).toEqual({
-      text: "remote-after-timeout",
-    });
-
-    expect(warns).toEqual([
-      {
-        msg: "asr_sidecar_fallback",
-        fields: { reason: "ASR sidecar HTTP 503: loading", statusCode: 503 },
-      },
-      {
-        msg: "asr_sidecar_fallback",
-        fields: { reason: "ASR sidecar transcription timed out after 100ms" },
-      },
-    ]);
-  });
-
-  test("does not fall back on permanent error", async () => {
-    const { logger, warns } = createRecordingLogger();
-    let fallbackCalled = false;
-
-    const transcriber = createFallbackAudioTranscriber({
-      primary: {
-        transcribe: async () => {
-          throw new AudioTranscriptionError(
-            "ASR sidecar HTTP 413: file too large",
-            "permanent",
-            { statusCode: 413 },
-          );
-        },
-      },
-      fallback: {
-        transcribe: async () => {
-          fallbackCalled = true;
-          return { text: "should-not-run" };
-        },
-      },
-      logger,
-    });
-
-    const err = await catchTranscriptionError(() =>
-      transcriber.transcribe(makeReq()),
-    );
-    expect(err.kind).toBe("permanent");
-    expect(err.statusCode).toBe(413);
-    expect(fallbackCalled).toBe(false);
-    expect(warns).toEqual([]);
-  });
-
-  test("does not fall back when caller signal is aborted", async () => {
-    const { logger, warns } = createRecordingLogger();
-    const controller = new AbortController();
-    let fallbackCalled = false;
-
-    const transcriber = createFallbackAudioTranscriber({
-      primary: {
-        transcribe: async () => {
-          controller.abort(new Error("user cancelled"));
-          throw new AudioTranscriptionError("aborted", "transient");
-        },
-      },
-      fallback: {
-        transcribe: async () => {
-          fallbackCalled = true;
-          return { text: "should-not-run" };
-        },
-      },
-      logger,
-    });
-
-    await catchTranscriptionError(() =>
-      transcriber.transcribe(makeReq({ signal: controller.signal })),
-    );
-    expect(fallbackCalled).toBe(false);
-    expect(warns).toEqual([]);
   });
 });

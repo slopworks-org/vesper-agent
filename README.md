@@ -50,7 +50,7 @@ Optional environment variables:
 - `KARMA_GATE_THRESHOLD` — integer `1..99` (default `25`, i.e. `0.25`) controlling the escalation threshold in `hybrid` mode
 - `KARMA_SIDECAR_TIMEOUT_MS` — HTTP timeout in ms for sidecar requests (default `5000`)
 - `ASR_SIDECAR_URL` — optional URL of the local `voice-asr` CPU sidecar (e.g. `http://voice-asr:8790`, enabled via `docker compose --profile asr up -d`; add `voice-asr` to `NO_PROXY` when `HTTP_PROXY`/`HTTPS_PROXY` is set)
-- `ASR_MODE` — `fallback` (default when `ASR_SIDECAR_URL` is set: transcribe locally and fall back to OpenRouter on transient failures), `local` (100% CPU, requires `ASR_SIDECAR_URL`), or `remote` (OpenRouter only)
+- `ASR_MODE` — `local` (default when `ASR_SIDECAR_URL` is set: 100% CPU with no OpenRouter fallback, requires `ASR_SIDECAR_URL`, and eagerly transcribes voice notes and video notes on arrival without passive lookback or per-trigger count limits) or `remote` (OpenRouter only, lazy on-demand transcription)
 - `ASR_SIDECAR_TIMEOUT_MS` — HTTP timeout in ms for ASR sidecar requests (default `30000`)
 - `ASR_MODEL_PACKS` — comma-separated model packs loaded by the `voice-asr` sidecar (default `en-ru-uk`)
 - `ASR_CPU_THREADS` — CPU thread limit for the `voice-asr` sidecar (default `2`)

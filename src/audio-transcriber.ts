@@ -3,7 +3,6 @@ import {
   type InputAudio,
   OpenRouter,
 } from "@openrouter/agent";
-import { type Logger } from "./log.ts";
 import {
   DEFAULT_AUDIO_TRANSCRIPTION_TIMEOUT_MS,
   type SupportedAudioFormat,
@@ -59,7 +58,7 @@ export interface AudioTranscriber {
 
 export type AudioTranscriptionErrorKind = "permanent" | "transient";
 
-export type AsrMode = "remote" | "fallback" | "local";
+export type AsrMode = "remote" | "local";
 
 export class AudioTranscriptionError extends Error {
   readonly kind: AudioTranscriptionErrorKind;
@@ -115,12 +114,6 @@ interface SidecarAudioTranscriberOptions {
   baseUrl: string;
   timeoutMs?: number | undefined;
   fetchFn?: FetchLike | undefined;
-}
-
-interface FallbackAudioTranscriberOptions {
-  primary: AudioTranscriber;
-  fallback: AudioTranscriber;
-  logger?: Logger | undefined;
 }
 
 export interface OpenRouterAudioTranscriberOptions {
@@ -511,42 +504,6 @@ export function createSidecarAudioTranscriber(
         return { text: (payload as { text: string }).text.trim() };
       } finally {
         timed.cleanup();
-      }
-    },
-  };
-}
-
-/**
- * Composite audio transcriber that tries a primary transcriber (e.g. local
- * sidecar) and falls back to a secondary transcriber on transient failures.
- * Never falls back on caller cancellation or permanent errors.
- */
-export function createFallbackAudioTranscriber(
-  options: FallbackAudioTranscriberOptions,
-): AudioTranscriber {
-  return {
-    async transcribe(
-      request: AudioTranscriptionRequest,
-    ): Promise<AudioTranscriptionResult> {
-      try {
-        return await options.primary.transcribe(request);
-      } catch (error) {
-        if (
-          request.signal?.aborted ||
-          (error instanceof AudioTranscriptionError &&
-            error.kind === "permanent")
-        ) {
-          throw error;
-        }
-        const statusCode =
-          error instanceof AudioTranscriptionError
-            ? error.statusCode
-            : undefined;
-        options.logger?.warn("asr_sidecar_fallback", {
-          reason: getErrorDetails(error).message,
-          ...(statusCode !== undefined ? { statusCode } : {}),
-        });
-        return options.fallback.transcribe(request);
       }
     },
   };
