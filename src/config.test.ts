@@ -42,6 +42,7 @@ describe("loadConfig", () => {
       http: { host: DEFAULT_ADMIN_HOST, port: DEFAULT_ADMIN_PORT },
       karmaEvaluatorMode: "remote",
       karmaGateThreshold: 25,
+      asrMode: "remote",
     });
   });
 
@@ -307,6 +308,56 @@ describe("loadConfig", () => {
       "http://user:pass@chat-karma:8789",
     ]) {
       expectThrows({ KARMA_SIDECAR_URL: badUrl }, "KARMA_SIDECAR_URL");
+    }
+  });
+
+  test("parses ASR sidecar URL, mode, and timeout", () => {
+    const defaults = load();
+    expect("asrSidecarUrl" in defaults).toBe(false);
+    expect("asrSidecarTimeoutMs" in defaults).toBe(false);
+    expect(defaults.asrMode).toBe("remote");
+
+    const withSidecar = load({
+      ASR_SIDECAR_URL: "  http://voice-asr:8790/  ",
+      ASR_SIDECAR_TIMEOUT_MS: " 45000 ",
+    });
+    expect(withSidecar.asrSidecarUrl).toBe("http://voice-asr:8790/");
+    expect(withSidecar.asrSidecarTimeoutMs).toBe(45_000);
+    expect(withSidecar.asrMode).toBe("fallback");
+
+    const localMode = load({
+      ASR_SIDECAR_URL: "https://asr.example.com/v1/",
+      ASR_MODE: "LOCAL",
+    });
+    expect(localMode.asrSidecarUrl).toBe("https://asr.example.com/v1");
+    expect(localMode.asrMode).toBe("local");
+
+    const remoteOverride = load({
+      ASR_SIDECAR_URL: "http://voice-asr:8790",
+      ASR_MODE: "REMOTE",
+    });
+    expect(remoteOverride.asrMode).toBe("remote");
+
+    expectThrows(
+      { ASR_MODE: "local" },
+      'Invalid ASR_MODE: "local" requires ASR_SIDECAR_URL to be set.',
+    );
+    expectThrows(
+      { ASR_MODE: "invalid" },
+      'Invalid ASR_MODE: expected "remote", "fallback", or "local", got "invalid".',
+    );
+    for (const badTimeout of ["0", "-10", "1.5", "abc"]) {
+      expectThrows(
+        { ASR_SIDECAR_TIMEOUT_MS: badTimeout },
+        "ASR_SIDECAR_TIMEOUT_MS",
+      );
+    }
+    for (const badUrl of [
+      "not-a-url",
+      "ftp://voice-asr:8790",
+      "http://user:pass@voice-asr:8790",
+    ]) {
+      expectThrows({ ASR_SIDECAR_URL: badUrl }, "ASR_SIDECAR_URL");
     }
   });
 });

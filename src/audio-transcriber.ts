@@ -3,6 +3,7 @@ import {
   type InputAudio,
   OpenRouter,
 } from "@openrouter/agent";
+import { type Logger } from "./log.ts";
 import {
   DEFAULT_AUDIO_TRANSCRIPTION_TIMEOUT_MS,
   type SupportedAudioFormat,
@@ -58,6 +59,8 @@ export interface AudioTranscriber {
 
 export type AudioTranscriptionErrorKind = "permanent" | "transient";
 
+export type AsrMode = "remote" | "fallback" | "local";
+
 export class AudioTranscriptionError extends Error {
   readonly kind: AudioTranscriptionErrorKind;
   readonly statusCode?: number | undefined;
@@ -106,6 +109,18 @@ export interface OpenRouterSttAudioTranscriberOptions {
   timeoutMs?: number | undefined;
   url?: string | undefined;
   fetchFn?: FetchLike | undefined;
+}
+
+interface SidecarAudioTranscriberOptions {
+  baseUrl: string;
+  timeoutMs?: number | undefined;
+  fetchFn?: FetchLike | undefined;
+}
+
+interface FallbackAudioTranscriberOptions {
+  primary: AudioTranscriber;
+  fallback: AudioTranscriber;
+  logger?: Logger | undefined;
 }
 
 export interface OpenRouterAudioTranscriberOptions {
@@ -403,6 +418,135 @@ export function createOpenRouterSttAudioTranscriber(
         return { text: (payload as { text: string }).text.trim() };
       } finally {
         timed.cleanup();
+      }
+    },
+  };
+}
+
+/**
+ * Transcribes voice notes via a local voice-asr HTTP sidecar
+ * (`POST /transcribe`) using multipart FormData.
+ */
+export function createSidecarAudioTranscriber(
+  options: SidecarAudioTranscriberOptions,
+): AudioTranscriber {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_AUDIO_TRANSCRIPTION_TIMEOUT_MS;
+  const endpointUrl = `${options.baseUrl.replace(/\/+$/, "")}/transcribe`;
+  const fetchFn = options.fetchFn ?? fetch;
+
+  return {
+    async transcribe(
+      request: AudioTranscriptionRequest,
+    ): Promise<AudioTranscriptionResult> {
+      const timed = createTimedSignal(timeoutMs, request.signal);
+      try {
+        const formData = new FormData();
+        const bytesCopy = new Uint8Array(request.bytes.byteLength);
+        bytesCopy.set(request.bytes);
+        formData.append(
+          "file",
+          new File([bytesCopy], request.fileName, { type: request.mimeType }),
+        );
+
+        let response: Response;
+        try {
+          response = await fetchFn(endpointUrl, {
+            method: "POST",
+            body: formData,
+            signal: timed.signal,
+          });
+        } catch (error) {
+          if (timed.didTimeout()) {
+            throw new AudioTranscriptionError(
+              `ASR sidecar transcription timed out after ${timeoutMs}ms`,
+              "transient",
+              { cause: error },
+            );
+          }
+          const message =
+            getErrorDetails(error).message || "ASR sidecar request failed";
+          throw new AudioTranscriptionError(message, "transient", {
+            cause: error,
+          });
+        }
+
+        if (!response.ok) {
+          let detail = "";
+          try {
+            detail = (await response.text()).slice(0, 300).trim();
+          } catch {
+            // Ignore body read errors on failure responses.
+          }
+          throw new AudioTranscriptionError(
+            detail
+              ? `ASR sidecar HTTP ${response.status}: ${detail}`
+              : `ASR sidecar HTTP ${response.status}`,
+            classifyHttpStatus(response.status),
+            { statusCode: response.status },
+          );
+        }
+
+        let payload: unknown;
+        try {
+          payload = await response.json();
+        } catch (error) {
+          throw new AudioTranscriptionError(
+            "Invalid JSON from ASR sidecar endpoint",
+            "transient",
+            { cause: error },
+          );
+        }
+
+        if (
+          typeof payload !== "object" ||
+          payload === null ||
+          typeof (payload as { text?: unknown }).text !== "string"
+        ) {
+          throw new AudioTranscriptionError(
+            "Unexpected ASR sidecar payload: expected { text: string }",
+            "transient",
+          );
+        }
+
+        return { text: (payload as { text: string }).text.trim() };
+      } finally {
+        timed.cleanup();
+      }
+    },
+  };
+}
+
+/**
+ * Composite audio transcriber that tries a primary transcriber (e.g. local
+ * sidecar) and falls back to a secondary transcriber on transient failures.
+ * Never falls back on caller cancellation or permanent errors.
+ */
+export function createFallbackAudioTranscriber(
+  options: FallbackAudioTranscriberOptions,
+): AudioTranscriber {
+  return {
+    async transcribe(
+      request: AudioTranscriptionRequest,
+    ): Promise<AudioTranscriptionResult> {
+      try {
+        return await options.primary.transcribe(request);
+      } catch (error) {
+        if (
+          request.signal?.aborted ||
+          (error instanceof AudioTranscriptionError &&
+            error.kind === "permanent")
+        ) {
+          throw error;
+        }
+        const statusCode =
+          error instanceof AudioTranscriptionError
+            ? error.statusCode
+            : undefined;
+        options.logger?.warn("asr_sidecar_fallback", {
+          reason: getErrorDetails(error).message,
+          ...(statusCode !== undefined ? { statusCode } : {}),
+        });
+        return options.fallback.transcribe(request);
       }
     },
   };
