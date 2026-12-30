@@ -17,6 +17,8 @@ const MAX_GATE_THRESHOLD = 99;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_SIDECAR_TIMEOUT_MS = 5_000;
 const MAX_STATE_CHARS = 3_000;
+const MAX_HEADER_ALIASES_CHARS = 300;
+const MAX_SIDECAR_BOT_ALIASES = 100;
 const MIN_CHOICE_CONFIDENCE = 0.5;
 
 const VALID_SEVERITIES = new Set<KarmaSeverity>(["mild", "moderate", "severe"]);
@@ -36,6 +38,7 @@ export type KarmaContextEntry = string | KarmaContextItem;
 
 export interface KarmaEvaluationRequest {
   botUsername?: string | undefined;
+  botAliases?: readonly string[] | undefined;
   senderName: string;
   triggerMessage: string;
   recentContext: readonly KarmaContextEntry[];
@@ -131,8 +134,65 @@ function formatDecisionState(request: KarmaEvaluationRequest): string {
       ? botUsername
       : `@${botUsername}`
     : null;
+  const botBare = botUsername
+    ? (botUsername.startsWith("@") ? botUsername.slice(1) : botUsername)
+        .normalize("NFC")
+        .toLowerCase()
+    : null;
+  const seenAliases = new Set<string>();
+  const cleanedAliases: string[] = [];
+  for (const rawAlias of request.botAliases ?? []) {
+    const cleaned = sanitizePromptLabel(rawAlias);
+    if (!cleaned) continue;
+    const key = cleaned.normalize("NFC").toLowerCase();
+    if (key === botBare || seenAliases.has(key)) continue;
+    seenAliases.add(key);
+    cleanedAliases.push(cleaned);
+  }
+  let aliasesText = "";
+  if (cleanedAliases.length > 0) {
+    const aliasParts: string[] = [];
+    let used = 0;
+    let truncated = false;
+    for (let i = 0; i < cleanedAliases.length; i++) {
+      const alias = cleanedAliases[i]!;
+      const isLast = i === cleanedAliases.length - 1;
+      const suffixReserve = isLast ? 0 : 3; // ", …"
+      if (aliasParts.length === 0) {
+        if (alias.length + suffixReserve <= MAX_HEADER_ALIASES_CHARS) {
+          aliasParts.push(alias);
+          used = alias.length;
+        } else {
+          aliasesText = `${sliceToMaxUtf16(alias, MAX_HEADER_ALIASES_CHARS - 1)}…`;
+          truncated = true;
+          break;
+        }
+      } else {
+        const nextCost = 2 + alias.length; // ", " + alias
+        if (used + nextCost + suffixReserve <= MAX_HEADER_ALIASES_CHARS) {
+          aliasParts.push(alias);
+          used += nextCost;
+        } else {
+          truncated = true;
+          break;
+        }
+      }
+    }
+    if (!aliasesText) {
+      aliasesText = truncated
+        ? `${aliasParts.join(", ")}, …`
+        : aliasParts.join(", ");
+    }
+  }
   const senderName = sanitizePromptLabel(request.senderName) || "Unknown";
-  const header = botHandle !== null ? `Bot: ${botHandle}\n\n` : "";
+  const header =
+    botHandle !== null && aliasesText.length > 0
+      ? `Bot: ${botHandle} (aliases: ${aliasesText})\n\n`
+      : botHandle !== null
+        ? `Bot: ${botHandle}\n\n`
+        : aliasesText.length > 0
+          ? `Bot aliases: ${aliasesText}\n\n`
+          : "";
 
   const triggerPrefix = `Triggering message from ${senderName}:\n`;
   const maxTriggerLen = Math.max(
@@ -283,10 +343,22 @@ async function evaluateViaSidecar(params: {
   fetchFn: typeof fetch;
   logger?: Logger | undefined;
 }): Promise<ParsedSidecarResponse | null> {
+  const seenAliases = new Set<string>();
+  const botAliases: string[] = [];
+  for (const rawAlias of params.request.botAliases ?? []) {
+    const trimmed = rawAlias.trim();
+    if (!trimmed) continue;
+    const key = trimmed.normalize("NFC").toLowerCase();
+    if (seenAliases.has(key)) continue;
+    seenAliases.add(key);
+    botAliases.push(trimmed);
+    if (botAliases.length >= MAX_SIDECAR_BOT_ALIASES) break;
+  }
   const payload = await postJson({
     url: `${params.sidecarUrl.replace(/\/+$/, "")}/evaluate`,
     body: {
       botUsername: params.request.botUsername,
+      ...(botAliases.length > 0 ? { botAliases } : {}),
       senderName: params.request.senderName,
       triggerMessage: params.request.triggerMessage,
       recentContext: params.request.recentContext,

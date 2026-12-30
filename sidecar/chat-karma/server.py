@@ -22,6 +22,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,6 +43,10 @@ DEFAULT_HF_HOME = "/cache/hf"
 DEFAULT_PRELOAD_DIR = "/opt/chat-karma-models"
 
 VARIANT_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+$")
+MAX_BOT_ALIASES = 100
+_LEADING_MEDIA_TAG_RE = re.compile(
+    r"^(?:[ \t]*)(?:\[(?:(?:external )?replied |(?:(?:spoiler |unsupported )?(?:photo|image)|sticker|video(?: note)?|GIF|audio|voice message|document)(?=[\s:\]]))[^\]]*\][ \t]+)*"
+)
 
 MAX_CTX_TURN_CHARS = 220
 MAX_CONTEXT_CHARS = 1200
@@ -86,6 +91,7 @@ class KarmaEngine(Protocol):
         sender_name: str = "U1",
         bot_username: str | None = None,
         confidence_threshold: float | None = None,
+        bot_aliases: Sequence[str] = (),
     ) -> KarmaEvaluation: ...
 
 
@@ -357,12 +363,45 @@ def _parse_plain_context_line(
     return None, line
 
 
+def _normalize_leading_alias_line(line: str, alias_set: frozenset[str]) -> str:
+    prefix_match = _LEADING_MEDIA_TAG_RE.match(line)
+    pos = prefix_match.end() if prefix_match else 0
+    if pos >= len(line):
+        return line
+    if unicodedata.category(line[pos])[0] not in ("L", "N"):
+        return line
+
+    end = pos + 1
+    while end < len(line) and (
+        unicodedata.category(line[end])[0] in ("L", "N", "M")
+        or line[end] in ("_", "-")
+    ):
+        end += 1
+
+    if end < len(line):
+        ch = line[end]
+        if ch == ".":
+            if (
+                end + 1 < len(line)
+                and unicodedata.category(line[end + 1])[0] in ("L", "N")
+            ):
+                return line
+        elif not ch.isspace() and ch not in ",;:!?—–…)":
+            return line
+
+    token_norm = unicodedata.normalize("NFC", line[pos:end]).lower()
+    if token_norm in alias_set:
+        return f"{line[:pos]}@BOT{line[end:]}"
+    return line
+
+
 def format_karma_pair(
     trigger_message: str,
     recent_context: Sequence[KarmaContextItem] = (),
     sender_name: str = "U1",
     bot_username: str | None = None,
     max_ctx: int = 5,
+    bot_aliases: Sequence[str] = (),
 ) -> tuple[str, str]:
     """
     Convert an incoming bot-triggering message + recent thread turns into an
@@ -370,8 +409,19 @@ def format_karma_pair(
     """
     bot_bare = _clean_utf8((bot_username or "").strip()).lstrip("@")
     sender_raw = _clean_utf8((sender_name or "U1").strip())
+    alias_set = frozenset(
+        norm
+        for a in bot_aliases
+        if (norm := unicodedata.normalize("NFC", _clean_utf8(str(a))).strip().lower())
+    )
 
-    def norm_bot_mentions(text: str) -> str:
+    def is_bot_speaker(sp: str) -> bool:
+        sl = sp.strip().lower()
+        return sl in ("@bot", "bot") or (
+            bool(bot_bare) and sl in (bot_bare.lower(), f"@{bot_bare.lower()}")
+        )
+
+    def norm_bot_mentions(text: str, normalize_aliases: bool = True) -> str:
         text = sanitize_text(text)
         if bot_bare and bot_bare.upper() != "BOT":
             text = re.sub(rf"@{re.escape(bot_bare)}\b", "@BOT", text, flags=re.IGNORECASE)
@@ -380,6 +430,10 @@ def format_karma_pair(
             r"\1@user",
             text,
         )
+        if normalize_aliases and alias_set:
+            text = "\n".join(
+                _normalize_leading_alias_line(ln, alias_set) for ln in text.split("\n")
+            )
         return text
 
     parsed_turns: list[tuple[str | None, str]] = []
@@ -410,7 +464,8 @@ def format_karma_pair(
                 raw_line, sender_raw, bot_bare
             )
 
-        body_clean = norm_bot_mentions(body_raw)
+        normalize_aliases = sp_raw is None or not is_bot_speaker(sp_raw)
+        body_clean = norm_bot_mentions(body_raw, normalize_aliases=normalize_aliases)
         if not body_clean:
             continue
         parsed_turns.append((sp_raw, _truncate_text(body_clean, MAX_CTX_TURN_CHARS)))
@@ -422,10 +477,7 @@ def format_karma_pair(
 
     def map_speaker(sp: str) -> str:
         s = sp.strip()
-        sl = s.lower()
-        if sl in ("@bot", "bot") or (
-            bot_bare and sl in (bot_bare.lower(), f"@{bot_bare.lower()}")
-        ):
+        if is_bot_speaker(s):
             return "BOT"
         if s == sender_raw:
             return "SENDER"
@@ -611,6 +663,7 @@ class OnnxKarmaClassifier:
         sender_name: str = "U1",
         bot_username: str | None = None,
         confidence_threshold: float | None = None,
+        bot_aliases: Sequence[str] = (),
     ) -> KarmaEvaluation:
         if not (trigger_message or "").strip():
             return KarmaEvaluation(False, 0.0, None, None, {}, {})
@@ -622,6 +675,7 @@ class OnnxKarmaClassifier:
             sender_name=sender_name,
             bot_username=bot_username,
             max_ctx=self.max_ctx_msgs,
+            bot_aliases=bot_aliases,
         )
         enc = self._encode_pair(t_str, c_str)
         input_ids = np.array([enc.ids], dtype=np.int64)
@@ -713,7 +767,7 @@ class ModelState:
 
 def parse_evaluate_payload(
     payload: Any,
-) -> tuple[str, list[KarmaContextItem], str, str | None, float | None]:
+) -> tuple[str, list[KarmaContextItem], str, str | None, float | None, list[str]]:
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object")
 
@@ -771,7 +825,19 @@ def parse_evaluate_payload(
             raise ValueError("confidenceThreshold must be a finite number in [0, 1]")
         threshold = val
 
-    return raw_trigger, parsed_ctx, raw_sender, raw_bot, threshold
+    raw_aliases = payload.get("botAliases")
+    if raw_aliases is None:
+        bot_aliases: list[str] = []
+    else:
+        if not isinstance(raw_aliases, list) or not all(
+            isinstance(x, str) for x in raw_aliases
+        ):
+            raise ValueError("botAliases must be a list of strings")
+        if len(raw_aliases) > MAX_BOT_ALIASES:
+            raise ValueError(f"botAliases exceeds maximum of {MAX_BOT_ALIASES} entries")
+        bot_aliases = list(raw_aliases)
+
+    return raw_trigger, parsed_ctx, raw_sender, raw_bot, threshold, bot_aliases
 
 
 def make_handler(state: ModelState):
@@ -868,9 +934,14 @@ def make_handler(state: ModelState):
                 return
 
             try:
-                trigger_msg, recent_ctx, sender_name, bot_username, threshold = (
-                    parse_evaluate_payload(payload)
-                )
+                (
+                    trigger_msg,
+                    recent_ctx,
+                    sender_name,
+                    bot_username,
+                    threshold,
+                    bot_aliases,
+                ) = parse_evaluate_payload(payload)
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -894,6 +965,7 @@ def make_handler(state: ModelState):
                     sender_name=sender_name,
                     bot_username=bot_username,
                     confidence_threshold=threshold,
+                    bot_aliases=bot_aliases,
                 )
             except Exception as exc:
                 logger.exception("Inference failed")

@@ -436,11 +436,15 @@ function scheduleKarmaEvaluation(
     params.excludedSeqs,
     params.botUsername,
   );
+  const botAliases =
+    runtime.options.settingsStore?.get().triggerAliases ??
+    DEFAULT_RUNTIME_SETTINGS.triggerAliases;
   void runtime.trackTask(
     (async () => {
       try {
         const result = await karmaEvaluator.evaluate({
           botUsername: params.botUsername,
+          botAliases,
           senderName: params.senderName,
           triggerMessage: trimmedTrigger,
           recentContext,
@@ -738,6 +742,15 @@ function composeMessageBody(cues: readonly string[], text: string): string {
   if (cues.length === 0) return text;
   const trimmed = text.trim();
   return trimmed ? [...cues, trimmed].join(" ") : cues.join(" ");
+}
+
+function formatKarmaTriggerText(
+  media: ExtractedMediaResult,
+  trimmedText: string,
+  albumProgress?: { index: number; total: number },
+): string {
+  if (!trimmedText) return "";
+  return composeMessageBody(formatMediaCues(media, albumProgress), trimmedText);
 }
 
 const MAX_REPLY_EXCERPT_CHARS = 200;
@@ -3939,7 +3952,7 @@ function ingestThreadQueueItem(
         senderId,
         senderName: item.senderName,
         botUsername: item.ctx.me.username,
-        rawTriggerText: item.trimmedText,
+        rawTriggerText: formatKarmaTriggerText(item.media, item.trimmedText),
         triggerEventSeqs: [seq],
         pinnedEventSeqs: [seq],
         replyToMessageIds:
@@ -4054,7 +4067,15 @@ function ingestThreadQueueItem(
       senderId: resolveVerifiedSenderUserId(triggerTarget.message),
       senderName: triggerTarget.senderName,
       botUsername: triggerTarget.ctx.me.username,
-      rawTriggerText: joinedText,
+      rawTriggerText: allowedItems
+        .map((e, index) =>
+          formatKarmaTriggerText(e.media, e.text.trim(), {
+            index: index + 1,
+            total: allowedItems.length,
+          }),
+        )
+        .filter(Boolean)
+        .join("\n"),
       triggerEventSeqs: insertedSeqs,
       pinnedEventSeqs: insertedSeqs,
       replyToMessageIds: Array.from(
