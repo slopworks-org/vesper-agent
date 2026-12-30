@@ -433,12 +433,12 @@ describe("renderProactiveScreen", () => {
     )!;
     expect(headsSection.querySelectorAll(".tg-stepper")).toHaveLength(4);
 
-    // Step Reactions threshold up by 5% (default 35 -> 40)
+    // Step Reactions threshold up by 5% (default 28 -> 33)
     const plusBtn = headsSection.querySelector(
       '[aria-label="Increase Reactions Threshold"]',
     )!;
     plusBtn.click();
-    expect(h.ctx.data.draft.proactiveReactThreshold).toBe(40);
+    expect(h.ctx.data.draft.proactiveReactThreshold).toBe(33);
 
     // Adjust Cooldown steppers
     const cooldownSection = findSectionByHeader(h.root, "Cooldowns")!;

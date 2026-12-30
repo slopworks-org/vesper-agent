@@ -63,8 +63,8 @@ class FakeEngine:
 
 
 class PreprocessingTests(unittest.TestCase):
-    def test_default_variant_is_rubert_tiny2(self) -> None:
-        self.assertEqual(server.DEFAULT_MODEL_VARIANT, "rubert-tiny2")
+    def test_default_variant_is_e5_small(self) -> None:
+        self.assertEqual(server.DEFAULT_MODEL_VARIANT, "e5-small")
 
     def test_is_slash_command(self) -> None:
         self.assertTrue(server.is_slash_command("/start"))
