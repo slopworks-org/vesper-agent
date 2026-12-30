@@ -8,6 +8,7 @@ const NESTED_SCREENS = new Set<
 >([
   "model",
   "prompt",
+  "aliases",
   "access",
   "context",
   "media",

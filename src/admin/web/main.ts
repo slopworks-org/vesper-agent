@@ -24,6 +24,10 @@ import {
   renderAccessScreen,
   resetAccessScreenState,
 } from "./screens/access.ts";
+import {
+  renderAliasesScreen,
+  resetAliasesScreenState,
+} from "./screens/aliases.ts";
 import { renderContextScreen } from "./screens/context.ts";
 import type {
   DraftSaveMode,
@@ -101,6 +105,7 @@ const SIMPLE_SCREENS = {
   home: renderHomeScreen,
   model: renderModelScreen,
   prompt: renderPromptScreen,
+  aliases: renderAliasesScreen,
   access: renderAccessScreen,
   context: renderContextScreen,
   media: renderMediaScreen,
@@ -273,6 +278,7 @@ function cleanupActiveComboboxScreens(keep?: Route["name"]): void {
 
 function resetAllScreenStates(): void {
   resetAccessScreenState();
+  resetAliasesScreenState();
   resetProviderScreenState();
   resetKarmaScreenState();
   resetToolsScreenState();
@@ -282,6 +288,9 @@ function resetAllScreenStates(): void {
 
 function syncScreenResets(from: Route | undefined, to: Route): void {
   if (from?.name === "access" || to.name === "access") resetAccessScreenState();
+  if (from?.name === "aliases" && to.name !== "aliases") {
+    resetAliasesScreenState();
+  }
   if (
     from?.name === "provider" &&
     (to.name !== "provider" || to.target !== from.target)

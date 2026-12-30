@@ -127,6 +127,12 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
             ? "ok"
             : "accent";
 
+  const aliasCount = draft.triggerAliases.length;
+  const aliasesValue =
+    aliasCount === 0
+      ? "Off"
+      : `${aliasCount} ${aliasCount === 1 ? "alias" : "aliases"}`;
+
   container.appendChild(
     createSection({
       header: "Agent",
@@ -151,6 +157,12 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
           value: toolsValue,
           valueTone: toolsTone,
           onClick: () => ctx.navigate({ name: "tools" }),
+        }),
+        createNavRow({
+          icon: { name: "at", tone: "orange" },
+          label: "Trigger Aliases",
+          value: aliasesValue,
+          onClick: () => ctx.navigate({ name: "aliases" }),
         }),
         createNavRow({
           icon: { name: "proactive", tone: "indigo" },
