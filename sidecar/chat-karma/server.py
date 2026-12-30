@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 from urllib.parse import urlparse
 
 SEVERITY_CLASSES = ("none", "mild", "moderate", "severe")
@@ -42,6 +42,25 @@ DEFAULT_HF_HOME = "/cache/hf"
 DEFAULT_PRELOAD_DIR = "/opt/chat-karma-models"
 
 VARIANT_PATTERN = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+MAX_CTX_TURN_CHARS = 220
+MAX_CONTEXT_CHARS = 1200
+MAX_TRIGGER_CHARS = 550
+
+KarmaContextItem = str | Mapping[str, Any]
+
+_FORWARD_CLAUSE_END_RE = re.compile(
+    r", \d{4}-\d{2}-\d{2}(?=$|; (?:via |reply to |external reply to ))"
+)
+_DATE_SUFFIX_RE = re.compile(r", \d{4}-\d{2}-\d{2}$")
+_VIA_USERNAME_RE = re.compile(r"^@[a-zA-Z0-9_]+$")
+_VOICE_SUFFIX_RE = re.compile(r" \[(?:voice|video note) \d+:\d{2}\]$")
+_FORWARDED_REPLY_TARGET_SUFFIX_RE = re.compile(
+    r" \((?:forwarded from .+|linked channel post(?:, by .+)?), \d{4}-\d{2}-\d{2}\)$"
+)
+_ESCAPED_PROMPT_QUOTE_RE = re.compile(r'^(?:[^"\\]|\\["\\])+$')
+_NEXT_VIA_CLAUSE_RE = re.compile(r"; (?:reply to |external reply to )")
+_TIME_BODY_RE = re.compile(r"^\d{2}(?:\D|$)")
 
 logger = logging.getLogger("chat-karma")
 
@@ -63,7 +82,7 @@ class KarmaEngine(Protocol):
     def evaluate(
         self,
         trigger_message: str,
-        recent_context: Sequence[str] = (),
+        recent_context: Sequence[KarmaContextItem] = (),
         sender_name: str = "U1",
         bot_username: str | None = None,
         confidence_threshold: float | None = None,
@@ -104,9 +123,243 @@ def sanitize_text(raw: str) -> str:
     return s
 
 
+def _truncate_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip() + "…"
+
+
+def _count_preceding_backslashes(value: str, index: int) -> int:
+    count = 0
+    i = index - 1
+    while i >= 0 and value[i] == "\\":
+        count += 1
+        i -= 1
+    return count
+
+
+def _split_trailing_quoted_excerpt(clause: str) -> tuple[str, str] | None:
+    if not clause.endswith('"'):
+        return None
+    close_idx = len(clause) - 1
+    if _count_preceding_backslashes(clause, close_idx) % 2 != 0:
+        return None
+    for i in range(close_idx - 1, 1, -1):
+        if clause[i] == '"' and _count_preceding_backslashes(clause, i) % 2 == 0:
+            if clause[i - 2] == ":" and clause[i - 1] == " ":
+                raw_quote = clause[i + 1 : close_idx]
+                prefix = clause[: i - 2]
+                if prefix and _ESCAPED_PROMPT_QUOTE_RE.match(raw_quote):
+                    return prefix, raw_quote
+            return None
+    return None
+
+
+def _is_valid_external_reply_clause(ext_body: str) -> bool:
+    if not ext_body:
+        return False
+    return (
+        _split_trailing_quoted_excerpt(ext_body) is not None
+        or _DATE_SUFFIX_RE.search(ext_body) is not None
+    )
+
+
+def _split_reply_and_external_reply(reply_and_maybe_ext: str) -> tuple[str, bool]:
+    marker = "; external reply to "
+    search_from = len(reply_and_maybe_ext)
+    while search_from >= 0:
+        idx = reply_and_maybe_ext.rfind(marker, 0, search_from + 1)
+        if idx < 0:
+            break
+        candidate_reply = reply_and_maybe_ext[:idx]
+        candidate_ext = reply_and_maybe_ext[idx + len(marker) :]
+        if candidate_reply and _is_valid_external_reply_clause(candidate_ext):
+            return candidate_reply, True
+        search_from = idx - 1
+    return reply_and_maybe_ext, False
+
+
+def _parse_annotations(annotations: str) -> bool | None:
+    """Validate Telegram stored-event annotations; return anchored flag or None."""
+    if not annotations:
+        return None
+
+    rest = annotations
+
+    # 1. Optional "edited"
+    if rest == "edited":
+        return True
+    if rest.startswith("edited; "):
+        rest = rest[len("edited; ") :]
+
+    # 2. Optional "forwarded from ..." or "linked channel post..."
+    if rest.startswith(("forwarded from ", "linked channel post")):
+        match = _FORWARD_CLAUSE_END_RE.search(rest)
+        if match is None:
+            return None
+        clause_end = match.end()
+        if clause_end == len(rest):
+            return True
+        rest = rest[clause_end + 2 :]
+
+    # 3. Optional "via <bot>"
+    if rest.startswith("via "):
+        after_via = rest[len("via ") :]
+        if not after_via:
+            return None
+        next_match = _NEXT_VIA_CLAUSE_RE.search(after_via)
+        if next_match is None:
+            return _VIA_USERNAME_RE.match(after_via) is not None
+        if next_match.start() == 0:
+            return None
+        rest = after_via[next_match.start() + 2 :]
+
+    # 4. Optional "reply to ..." (optionally followed by "; external reply to ...")
+    if rest.startswith("reply to "):
+        after_reply = rest[len("reply to ") :]
+        if not after_reply:
+            return None
+        reply_body, has_external_reply = _split_reply_and_external_reply(after_reply)
+        quoted = _split_trailing_quoted_excerpt(reply_body)
+        return (
+            has_external_reply
+            or quoted is not None
+            or _VOICE_SUFFIX_RE.search(reply_body) is not None
+            or _FORWARDED_REPLY_TARGET_SUFFIX_RE.search(reply_body) is not None
+        )
+
+    # 5. Optional "external reply to ..."
+    if rest.startswith("external reply to "):
+        ext_body = rest[len("external reply to ") :]
+        if not _is_valid_external_reply_clause(ext_body):
+            return None
+        return True
+
+    return None
+
+
+def _extract_body_after_paren(after_speaker: str, close_idx: int) -> str | None:
+    rest = after_speaker[close_idx + 1 :]
+    if rest == "" or rest == ":":
+        return ""
+    if rest.startswith(": "):
+        return rest[2:]
+    return None
+
+
+def _rejoin_body(first_line_body: str, sep: str, tail: str) -> str:
+    if not sep:
+        return first_line_body
+    if first_line_body:
+        return f"{first_line_body}\n{tail}"
+    return tail
+
+
+def _match_annotation_header(after_speaker: str) -> str | None:
+    """If after_speaker starts with a valid ' (<annotations>)(:|$)', return its body."""
+    if not after_speaker.startswith(" ("):
+        return None
+    chosen: tuple[bool, str] | None = None
+    for close_idx in range(2, len(after_speaker)):
+        if after_speaker[close_idx] != ")":
+            continue
+        candidate_body = _extract_body_after_paren(after_speaker, close_idx)
+        if candidate_body is None:
+            continue
+        anchored = _parse_annotations(after_speaker[2:close_idx])
+        if anchored is None:
+            continue
+        if chosen is None or anchored:
+            chosen = (anchored, candidate_body)
+            if anchored:
+                break
+    return chosen[1] if chosen is not None else None
+
+
+def _parse_plain_context_line(
+    line: str,
+    sender_raw: str,
+    bot_bare: str,
+) -> tuple[str | None, str]:
+    """Parse a legacy plain-string context line into (speaker_or_None, body)."""
+    first_line, sep, tail = line.partition("\n")
+
+    # 1. Known speaker prefixes first (longer candidates checked first).
+    known_candidates: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+    for prefix, case_sensitive in (
+        (sender_raw, True),
+        (f"@{bot_bare}" if bot_bare else "", False),
+        (bot_bare, False),
+        ("@bot", False),
+        ("bot", False),
+    ):
+        if not prefix:
+            continue
+        key = (prefix if case_sensitive else prefix.lower(), case_sensitive)
+        if key not in seen:
+            seen.add(key)
+            known_candidates.append((prefix, case_sensitive))
+    known_candidates.sort(key=lambda item: len(item[0]), reverse=True)
+
+    for prefix, case_sensitive in known_candidates:
+        head = first_line[: len(prefix)]
+        if len(first_line) < len(prefix):
+            continue
+        matched = head == prefix if case_sensitive else head.lower() == prefix.lower()
+        if not matched:
+            continue
+        rest = first_line[len(prefix) :]
+        if rest.startswith(": "):
+            return head, _rejoin_body(rest[2:], sep, tail)
+        if rest == ":":
+            return head, _rejoin_body("", sep, tail)
+        ann_body = _match_annotation_header(rest)
+        if ann_body is not None:
+            return head, _rejoin_body(ann_body, sep, tail)
+        if rest.startswith(":") and ": " not in first_line:
+            return head, _rejoin_body(rest[1:], sep, tail)
+
+    # 2. General speaker with known annotation header (e.g. "Bob (reply to ...): hi").
+    search_from = 0
+    while True:
+        idx = first_line.find(" (", search_from)
+        if idx < 0:
+            break
+        sp = first_line[:idx].strip()
+        if sp and len(sp) <= 100 and "://" not in sp:
+            ann_body = _match_annotation_header(first_line[idx:])
+            if ann_body is not None:
+                return sp, _rejoin_body(ann_body, sep, tail)
+        search_from = idx + 2
+
+    # 3. General plain speaker without annotations.
+    # Prefer ": " before bare ":" so display names like "Alice :D" split cleanly.
+    if ": " in first_line:
+        sp_raw, body_first = first_line.split(": ", 1)
+        sp = sp_raw.strip()
+        if 1 <= len(sp) <= 100 and "://" not in sp:
+            return sp, _rejoin_body(body_first, sep, tail)
+    elif ":" in first_line:
+        sp_raw, body_first = first_line.split(":", 1)
+        sp = sp_raw.strip()
+        is_url = (
+            "://" in sp
+            or body_first.startswith("//")
+            or sp.lower() in ("http", "https")
+        )
+        is_time = sp.isdigit() and len(sp) <= 2 and _TIME_BODY_RE.match(body_first) is not None
+        if 1 <= len(sp) <= 100 and not is_url and not is_time:
+            return sp, _rejoin_body(body_first, sep, tail)
+
+    return None, line
+
+
 def format_karma_pair(
     trigger_message: str,
-    recent_context: Sequence[str] = (),
+    recent_context: Sequence[KarmaContextItem] = (),
     sender_name: str = "U1",
     bot_username: str | None = None,
     max_ctx: int = 5,
@@ -117,9 +370,6 @@ def format_karma_pair(
     """
     bot_bare = _clean_utf8((bot_username or "").strip()).lstrip("@")
     sender_raw = _clean_utf8((sender_name or "U1").strip())
-    ctx_raw = [_clean_utf8(str(x).strip()) for x in recent_context if str(x).strip()]
-    if max_ctx > 0 and len(ctx_raw) > max_ctx:
-        ctx_raw = ctx_raw[-max_ctx:]
 
     def norm_bot_mentions(text: str) -> str:
         text = sanitize_text(text)
@@ -131,6 +381,42 @@ def format_karma_pair(
             text,
         )
         return text
+
+    parsed_turns: list[tuple[str | None, str]] = []
+    for item in recent_context:
+        if isinstance(item, Mapping):
+            role = str(item.get("role", "")).strip().lower()
+            raw_text = _clean_utf8(str(item.get("text") or "").strip())
+            if role == "assistant":
+                sp_raw: str | None = "BOT"
+                body_raw = raw_text
+            else:
+                raw_sp = item.get("senderName")
+                sp_clean = (
+                    _clean_utf8(raw_sp.strip()) if isinstance(raw_sp, str) else ""
+                )
+                if sp_clean:
+                    sp_raw = sp_clean
+                    body_raw = raw_text
+                else:
+                    sp_raw, body_raw = _parse_plain_context_line(
+                        raw_text, sender_raw, bot_bare
+                    )
+        else:
+            raw_line = _clean_utf8(str(item).strip())
+            if not raw_line:
+                continue
+            sp_raw, body_raw = _parse_plain_context_line(
+                raw_line, sender_raw, bot_bare
+            )
+
+        body_clean = norm_bot_mentions(body_raw)
+        if not body_clean:
+            continue
+        parsed_turns.append((sp_raw, _truncate_text(body_clean, MAX_CTX_TURN_CHARS)))
+
+    if max_ctx > 0 and len(parsed_turns) > max_ctx:
+        parsed_turns = parsed_turns[-max_ctx:]
 
     other_map: dict[str, str] = {}
 
@@ -147,26 +433,43 @@ def format_karma_pair(
             other_map[s] = f"U{len(other_map) + 1}"
         return other_map[s]
 
-    ctx_lines: list[str] = []
-    n_ctx = len(ctx_raw)
-    for i, line in enumerate(ctx_raw):
+    formatted_turns: list[tuple[str, str]] = []
+    n_ctx = len(parsed_turns)
+    for i, (sp_raw, turn_body) in enumerate(parsed_turns):
         rel = -(n_ctx - i)
-        if ":" in line:
-            sp_part, body = line.split(":", 1)
-            if len(sp_part.strip()) <= 40:
-                sp = map_speaker(sp_part)
-                ctx_lines.append(f"[{rel}] {sp}: {norm_bot_mentions(body)}")
-                continue
-        ctx_lines.append(f"[{rel}] {norm_bot_mentions(line)}")
+        if sp_raw is not None:
+            sp = map_speaker(sp_raw)
+            formatted_turns.append((f"[{rel}] {sp}: ", turn_body))
+        else:
+            formatted_turns.append((f"[{rel}] ", turn_body))
 
-    trig_clean = norm_bot_mentions(trigger_message)
-    if len(trig_clean) > 550:
-        trig_clean = trig_clean[:550].rstrip() + "…"
+    selected_lines: list[str] = []
+    total_len = 0
+    for prefix, turn_body in reversed(formatted_turns):
+        line = f"{prefix}{turn_body}"
+        cost = len(line) + (1 if selected_lines else 0)
+        if total_len + cost <= MAX_CONTEXT_CHARS:
+            selected_lines.append(line)
+            total_len += cost
+        elif not selected_lines:
+            body_budget = MAX_CONTEXT_CHARS - len(prefix)
+            if body_budget >= 2:
+                clipped_body = _truncate_text(turn_body, body_budget - 1)
+                if len(clipped_body) > body_budget:
+                    clipped_body = clipped_body[:body_budget]
+                selected_lines.append(f"{prefix}{clipped_body}")
+            elif body_budget > 0:
+                selected_lines.append(f"{prefix}{turn_body[:body_budget]}")
+            else:
+                selected_lines.append(prefix[:MAX_CONTEXT_CHARS])
+            break
+        else:
+            break
+    selected_lines.reverse()
+    context_str = "\n".join(selected_lines)
+
+    trig_clean = _truncate_text(norm_bot_mentions(trigger_message), MAX_TRIGGER_CHARS)
     target_str = f"SENDER: {trig_clean}"
-
-    context_str = "\n".join(ctx_lines)
-    if len(context_str) > 1200:
-        context_str = context_str[-1200:]
     return target_str, context_str
 
 
@@ -304,7 +607,7 @@ class OnnxKarmaClassifier:
     def evaluate(
         self,
         trigger_message: str,
-        recent_context: Sequence[str] = (),
+        recent_context: Sequence[KarmaContextItem] = (),
         sender_name: str = "U1",
         bot_username: str | None = None,
         confidence_threshold: float | None = None,
@@ -410,7 +713,7 @@ class ModelState:
 
 def parse_evaluate_payload(
     payload: Any,
-) -> tuple[str, list[str], str, str | None, float | None]:
+) -> tuple[str, list[KarmaContextItem], str, str | None, float | None]:
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object")
 
@@ -427,10 +730,36 @@ def parse_evaluate_payload(
         raise ValueError("botUsername must be a string or null")
 
     raw_ctx = payload.get("recentContext", [])
-    if not isinstance(raw_ctx, list) or not all(isinstance(x, str) for x in raw_ctx):
-        raise ValueError("recentContext must be a list of strings")
+    if not isinstance(raw_ctx, list):
+        raise ValueError("recentContext must be a list")
     if len(raw_ctx) > 32:
         raise ValueError("recentContext exceeds maximum of 32 entries")
+
+    parsed_ctx: list[KarmaContextItem] = []
+    for entry in raw_ctx:
+        if isinstance(entry, str):
+            parsed_ctx.append(entry)
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(
+                "recentContext entries must be strings or {role, text, senderName?} objects"
+            )
+        role = entry.get("role")
+        if not isinstance(role, str) or role not in ("user", "assistant"):
+            raise ValueError(
+                "recentContext item role must be 'user' or 'assistant'"
+            )
+        text = entry.get("text")
+        if not isinstance(text, str):
+            raise ValueError("recentContext item text must be a string")
+        sender_item = entry.get("senderName")
+        if sender_item is not None and not isinstance(sender_item, str):
+            raise ValueError(
+                "recentContext item senderName must be a string or null"
+            )
+        parsed_ctx.append(
+            {"role": role, "senderName": sender_item, "text": text}
+        )
 
     raw_th = payload.get("confidenceThreshold")
     threshold: float | None = None
@@ -442,7 +771,7 @@ def parse_evaluate_payload(
             raise ValueError("confidenceThreshold must be a finite number in [0, 1]")
         threshold = val
 
-    return raw_trigger, list(raw_ctx), raw_sender, raw_bot, threshold
+    return raw_trigger, parsed_ctx, raw_sender, raw_bot, threshold
 
 
 def make_handler(state: ModelState):

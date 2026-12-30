@@ -3504,11 +3504,11 @@ describe("karma integration in createBot", () => {
         expect(evalRequests[0]).toMatchObject({
           triggerMessage: "@vesper_agent_bot you are terrible",
           recentContext: [
-            "Alice: prior 2",
-            "Alice: prior 3",
-            "Alice: prior 4",
-            "Alice: prior 5",
-            "Alice: prior 6",
+            { role: "user", senderName: "Alice", text: "prior 2" },
+            { role: "user", senderName: "Alice", text: "prior 3" },
+            { role: "user", senderName: "Alice", text: "prior 4" },
+            { role: "user", senderName: "Alice", text: "prior 5" },
+            { role: "user", senderName: "Alice", text: "prior 6" },
           ],
         });
         expect(
@@ -3526,6 +3526,80 @@ describe("karma integration in createBot", () => {
         await bot.stop();
         expect(replyRequests).toHaveLength(2);
         expect(logsOf(loggerEntries, "karma_evaluation_failed").length).toBe(1);
+      },
+    );
+  });
+
+  test("passes structured recentContext with stripped headers for colon display names, reply headers, and assistant turns", async () => {
+    await withKarmaTestBot(
+      { nowMs: () => nowBase },
+      async ({ bot, store, evalRequests, send }) => {
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "message",
+          role: "user",
+          content: "Alice :D: hey everyone",
+          telegramMessageId: 1,
+          senderId: 101,
+          senderName: "Alice :D",
+        });
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "message",
+          role: "assistant",
+          content: "Hi Alice!",
+          telegramMessageId: 2,
+          senderName: "Vesper",
+        });
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "message",
+          role: "user",
+          content: 'Bob (reply to @vesper_agent_bot: "Hi Alice!"): thanks',
+          telegramMessageId: 3,
+          senderId: 102,
+          senderName: "Bob",
+        });
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "message",
+          role: "user",
+          content:
+            'Alice :D (edited; reply to Bob: "a): b"): [photo] check this',
+          telegramMessageId: 4,
+          senderId: 101,
+          senderName: "Alice :D",
+        });
+        store.appendEvent({
+          threadKey: "-1001",
+          kind: "message",
+          role: "user",
+          content: "Carol:",
+          telegramMessageId: 5,
+          senderId: 103,
+          senderName: "Carol",
+        });
+
+        await send(
+          mentionMsg(20, "@vesper_agent_bot thoughts?", u(202, "Dave")),
+        );
+        await bot.stop();
+
+        expect(evalRequests).toHaveLength(1);
+        expect(evalRequests[0]?.recentContext).toEqual([
+          { role: "user", senderName: "Alice :D", text: "hey everyone" },
+          {
+            role: "assistant",
+            senderName: "@vesper_agent_bot",
+            text: "Hi Alice!",
+          },
+          { role: "user", senderName: "Bob", text: "thanks" },
+          {
+            role: "user",
+            senderName: "Alice :D",
+            text: "[photo] check this",
+          },
+        ]);
       },
     );
   });
@@ -4822,8 +4896,10 @@ describe("voice messages lazy transcription", () => {
           "Captionless spoken trigger message",
         );
         expect(
-          karmaRequests[0]?.recentContext.some((l) =>
-            l.includes("Earlier passive context voice"),
+          karmaRequests[0]?.recentContext.some((entry) =>
+            (typeof entry === "string" ? entry : entry.text).includes(
+              "Earlier passive context voice",
+            ),
           ),
         ).toBe(true);
       },

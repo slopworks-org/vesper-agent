@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   createKarmaEvaluator,
   DEFAULT_KARMA_MODEL,
+  type KarmaContextEntry,
   type KarmaEvaluationRequest,
   OPENROUTER_DECISIONS_URL,
 } from "./karma-evaluator.ts";
@@ -518,5 +519,75 @@ describe("createKarmaEvaluator", () => {
       await evaluator.evaluate(req("hello", { senderName: "Alice" })),
     ).toEqual({ toxic: false });
     expect(calledUrls).toEqual([OPENROUTER_DECISIONS_URL]);
+  });
+
+  test("preserves structured recentContext items when calling sidecar", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const structuredContext = [
+      { role: "user" as const, senderName: "Alice :D", text: "hey bot" },
+      { role: "assistant" as const, senderName: "@vesper_bot", text: "hi!" },
+      { role: "user" as const, senderName: null, text: "anon message" },
+    ];
+
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: SIDECAR_BASE,
+      mode: "local",
+      fetchFn: (async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        return sidecarResp({ confidence: 0.05 });
+      }) as typeof fetch,
+    });
+
+    await evaluator.evaluate(
+      req("@vesper_bot thanks", {
+        botUsername: "vesper_bot",
+        senderName: "Alice :D",
+        recentContext: structuredContext,
+      }),
+    );
+
+    expect(capturedBody?.["recentContext"]).toEqual(structuredContext);
+  });
+
+  test("formats structured and legacy plain-string recentContext in remote decision state", async () => {
+    let capturedState = "";
+    const evaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "remote",
+      fetchFn: (async (_input, init) => {
+        capturedState = (JSON.parse(String(init?.body)) as { state: string })
+          .state;
+        return decisionResp(0.1, "none", "none");
+      }) as typeof fetch,
+    });
+
+    const mixedContext: readonly KarmaContextEntry[] = [
+      { role: "user", senderName: "Alice :D", text: "first message" },
+      { role: "user", senderName: null, text: "unattributed line" },
+      { role: "user", senderName: "Bob", text: "   " },
+      { role: "assistant", senderName: "@vesper_bot", text: "reply text" },
+      "Carol: legacy plain",
+    ];
+    await evaluator.evaluate(
+      req("@vesper_bot thoughts?", {
+        botUsername: "vesper_bot",
+        senderName: "Alice :D",
+        recentContext: mixedContext,
+      }),
+    );
+
+    expect(capturedState).toContain(
+      [
+        "Recent thread context:",
+        "Alice :D: first message",
+        "unattributed line",
+        "@vesper_bot: reply text",
+        "Carol: legacy plain",
+      ].join("\n"),
+    );
   });
 });

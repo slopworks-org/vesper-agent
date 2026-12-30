@@ -31,7 +31,7 @@ import {
   compactThreadIfNeeded,
   DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO,
 } from "./compaction.ts";
-import type { KarmaEvaluator } from "./karma-evaluator.ts";
+import type { KarmaContextItem, KarmaEvaluator } from "./karma-evaluator.ts";
 import {
   DEFAULT_KARMA_POLICY,
   type KarmaPolicy,
@@ -76,6 +76,7 @@ import {
   sanitizeVoiceTranscript,
 } from "./prompt-sanitize.ts";
 import type { StoredReminder } from "./reminder-store.ts";
+import { stripStoredUserEventHeader } from "./stored-event-header.ts";
 import {
   type CompactionOutcome,
   createReplyTelemetryCollector,
@@ -384,18 +385,27 @@ function collectKarmaRecentContext(
   threadKey: string,
   excludedSeqs: ReadonlySet<number>,
   botUsername: string | undefined,
-): string[] {
+): KarmaContextItem[] {
   const recentEvents =
     store.getThreadDetail(threadKey, 5 + excludedSeqs.size)?.recentEvents ?? [];
-  const botPrefix = botUsername ? `@${botUsername}` : "Bot";
+  const botHandle = botUsername ? `@${botUsername}` : null;
   return recentEvents
     .filter((event) => !excludedSeqs.has(event.seq))
     .slice(-5)
-    .map((event) =>
+    .map((event): KarmaContextItem =>
       event.role === "assistant"
-        ? `${botPrefix}: ${event.content}`
-        : event.content,
-    );
+        ? {
+            role: "assistant",
+            senderName: botHandle,
+            text: event.content,
+          }
+        : {
+            role: "user",
+            senderName: event.senderName,
+            text: stripStoredUserEventHeader(event.content, event.senderName),
+          },
+    )
+    .filter((item) => item.text.trim().length > 0);
 }
 
 function scheduleKarmaEvaluation(
