@@ -26,11 +26,19 @@ const VALID_CATEGORIES = new Set<KarmaCategory>([
   "provocation",
 ]);
 
+export interface KarmaContextItem {
+  role: "user" | "assistant";
+  senderName?: string | null | undefined;
+  text: string;
+}
+
+export type KarmaContextEntry = string | KarmaContextItem;
+
 export interface KarmaEvaluationRequest {
   botUsername?: string | undefined;
   senderName: string;
   triggerMessage: string;
-  recentContext: readonly string[];
+  recentContext: readonly KarmaContextEntry[];
 }
 
 export type KarmaEvaluationResult =
@@ -134,7 +142,23 @@ function formatDecisionState(request: KarmaEvaluationRequest): string {
   const triggerSection = `${triggerPrefix}${sliceToMaxUtf16(request.triggerMessage.trim(), maxTriggerLen)}`;
 
   const contextLines = request.recentContext
-    .map((line) => line.trim())
+    .map((entry) => {
+      if (typeof entry === "string") {
+        return entry.trim();
+      }
+      const text = entry.text.trim();
+      if (text.length === 0) {
+        return "";
+      }
+      if (entry.role === "assistant") {
+        return `${botHandle ?? "Bot"}: ${text}`;
+      }
+      const sender = entry.senderName?.trim();
+      if (sender) {
+        return `${sanitizePromptLabel(sender) || "User"}: ${text}`;
+      }
+      return text;
+    })
     .filter((line) => line.length > 0);
   const contextHeader = "Recent thread context:\n";
   const contextSeparator = "\n\n";
