@@ -28,6 +28,7 @@ describe("parseRouteFromSearch", () => {
     > = [
       "model",
       "prompt",
+      "aliases",
       "access",
       "context",
       "media",

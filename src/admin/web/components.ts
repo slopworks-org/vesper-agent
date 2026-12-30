@@ -9,6 +9,7 @@ export type IconName =
   | "spark"
   | "prompt"
   | "tools"
+  | "at"
   | "proactive"
   | "power"
   | "layers"
@@ -24,6 +25,7 @@ const ICON_SVG: Record<IconName, string> = {
   spark: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9L12 3z"/><path d="M18.5 15.5l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z"/></svg>`,
   prompt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h12M4 18h8"/><path d="M17.5 14.5l2.5 2.5-4.5 4.5H13v-2.5l4.5-4.5z"/></svg>`,
   tools: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0 5.4 5.4l-8.4 8.4a2.1 2.1 0 1 1-3-3l8.4-8.4a4 4 0 0 0-2.4-2.4z"/><path d="M17 7l-1.5 1.5"/></svg>`,
+  at: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>`,
   proactive: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M8.5 8.5a5 5 0 0 0 0 7"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M5.6 5.6a9 9 0 0 0 0 12.8"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>`,
   power: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.4 6.6a8 8 0 1 0 11.2 0"/></svg>`,
   layers: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 4.5-9 4.5-9-4.5L12 3z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></svg>`,
@@ -611,6 +613,7 @@ export function createAddRow(options: {
   buttonLabel: string;
   ariaLabel?: string | undefined;
   inputMode?: "text" | "numeric" | "decimal" | undefined;
+  monospace?: boolean | undefined;
   fieldKey?: string | undefined;
   error?: boolean | undefined;
   disabled?: boolean | undefined;
@@ -625,9 +628,9 @@ export function createAddRow(options: {
   const row = el("div", "tg-row tg-add-row");
   const input = el(
     "input",
-    `tg-inline-input tg-inline-input--left tg-inline-input--mono${
-      options.error ? " tg-inline-input--error" : ""
-    }`,
+    `tg-inline-input tg-inline-input--left${
+      options.monospace === false ? "" : " tg-inline-input--mono"
+    }${options.error ? " tg-inline-input--error" : ""}`,
   );
   input.type = "text";
   if (options.inputMode) {

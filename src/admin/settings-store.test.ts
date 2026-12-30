@@ -847,6 +847,79 @@ describe("RuntimeSettingsStore", () => {
       expect(reloaded.reset().overriddenKeys).toEqual([]);
     });
   });
+
+  test("validates, normalizes, persists, and resets triggerAliases", () => {
+    withStore((store, db) => {
+      expect(store.get().triggerAliases).toEqual([
+        "веспер",
+        "весп",
+        "vesper",
+        "vesp",
+      ]);
+
+      const updated = store.update({
+        triggerAliases: [" Весп ", "VESP", "весп", "Bot-1", "ботик_2"],
+      });
+      expect(updated.settings.triggerAliases).toEqual([
+        "весп",
+        "vesp",
+        "bot-1",
+        "ботик_2",
+      ]);
+      expect(updated.overriddenKeys).toContain("triggerAliases");
+
+      // Returned snapshot is defensively cloned
+      updated.settings.triggerAliases.push("mutated");
+      expect(store.get().triggerAliases).toEqual([
+        "весп",
+        "vesp",
+        "bot-1",
+        "ботик_2",
+      ]);
+
+      // Persists across reload
+      const reloaded = new RuntimeSettingsStore(db);
+      expect(reloaded.get().triggerAliases).toEqual([
+        "весп",
+        "vesp",
+        "bot-1",
+        "ботик_2",
+      ]);
+
+      // Empty array disables alias triggers cleanly
+      const cleared = reloaded.update({ triggerAliases: [] });
+      expect(cleared.settings.triggerAliases).toEqual([]);
+      expect(cleared.overriddenKeys).toContain("triggerAliases");
+
+      // Validation rejects malformed entries
+      for (const bad of [
+        "vesp",
+        [123],
+        [""],
+        ["в"],
+        ["@vesp"],
+        ["/vesp"],
+        ["vesp bot"],
+        ["vesp,"],
+        ["a".repeat(33)],
+        Array.from({ length: 51 }, (_, i) => `alias${i}`),
+      ]) {
+        expect(() => reloaded.update({ triggerAliases: bad })).toThrow(
+          SettingsValidationError,
+        );
+      }
+
+      // Reset restores defaults
+      const reset = reloaded.reset(["triggerAliases"]);
+      expect(reset.settings.triggerAliases).toEqual([
+        "веспер",
+        "весп",
+        "vesper",
+        "vesp",
+      ]);
+      expect(reset.overriddenKeys).not.toContain("triggerAliases");
+    });
+  });
 });
 
 describe("admin web state helpers", () => {

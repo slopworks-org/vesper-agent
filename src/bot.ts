@@ -15,6 +15,7 @@ import {
 import {
   DEFAULT_PASSIVE_AUDIO_LOOKBACK_COUNT,
   DEFAULT_RUNTIME_SETTINGS,
+  normalizeTriggerAlias,
   type RuntimeSettings,
   RuntimeSettingsStore,
 } from "./admin/settings-store.ts";
@@ -919,11 +920,59 @@ function tagAttachments(
   }));
 }
 
+const LEADING_ALIAS_TOKEN_PATTERN =
+  /^([\p{L}\p{N}][\p{L}\p{N}\p{M}_-]*)(?=$|[\s,;:!?—–…)]|\.(?!\p{L}|\p{N}))/u;
+
+const NON_ALIAS_ENTITY_TYPES = new Set<MessageEntity["type"]>([
+  "mention",
+  "text_mention",
+  "bot_command",
+  "url",
+  "text_link",
+  "email",
+  "hashtag",
+  "cashtag",
+  "code",
+  "pre",
+]);
+
+function matchesLeadingTriggerAlias(
+  text: string,
+  entities: readonly MessageEntity[],
+  triggerAliases: readonly string[],
+): boolean {
+  if (triggerAliases.length === 0 || text.length === 0) return false;
+  const leadingWhitespaceLen = text.length - text.trimStart().length;
+  const trimmed = text.slice(leadingWhitespaceLen);
+  if (trimmed.length === 0) return false;
+
+  const match = LEADING_ALIAS_TOKEN_PATTERN.exec(trimmed);
+  if (!match) return false;
+
+  const rawToken = match[1]!;
+  const tokenStart = leadingWhitespaceLen;
+  const tokenEnd = tokenStart + rawToken.length;
+
+  const blockedByEntity = entities.some(
+    (entity) =>
+      NON_ALIAS_ENTITY_TYPES.has(entity.type) &&
+      entity.offset < tokenEnd &&
+      entity.offset + entity.length > tokenStart,
+  );
+  if (blockedByEntity) return false;
+
+  const normalizedToken = normalizeTriggerAlias(rawToken);
+  return triggerAliases.some(
+    (alias) => normalizeTriggerAlias(alias) === normalizedToken,
+  );
+}
+
 function isBotTriggered(
   message: Message,
   text: string,
   entities: readonly MessageEntity[],
   botInfo: BotIdentity,
+  triggerAliases: readonly string[] = DEFAULT_RUNTIME_SETTINGS.triggerAliases,
 ): boolean {
   if (message.forward_origin !== undefined) return false;
   const lowerBotHandle = botInfo.username
@@ -940,7 +989,11 @@ function isBotTriggered(
       (entity.type === "bot_command" && entityText.endsWith(lowerBotHandle))
     );
   });
-  return mentioned || getValidReplyTarget(message)?.from?.id === botInfo.id;
+  return (
+    mentioned ||
+    getValidReplyTarget(message)?.from?.id === botInfo.id ||
+    matchesLeadingTriggerAlias(text, entities, triggerAliases)
+  );
 }
 
 function createTaskTracker(): {
@@ -4788,11 +4841,15 @@ async function handleIncomingMessage(
 
   const text = getMessageText(message);
   const trimmedText = text.trim();
+  const triggerAliases =
+    runtime.options.settingsStore?.get().triggerAliases ??
+    DEFAULT_RUNTIME_SETTINGS.triggerAliases;
   const triggered = isBotTriggered(
     message,
     text,
     message.entities ?? message.caption_entities ?? [],
     ctx.me,
+    triggerAliases,
   );
   if (
     message.sticker !== undefined &&

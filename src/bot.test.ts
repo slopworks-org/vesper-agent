@@ -988,6 +988,129 @@ describe("createBot", () => {
     );
   });
 
+  test("triggers on configured leading word aliases and ignores mid-sentence, partial, forwarded, or entity-blocked words", async () => {
+    await withTestBot(
+      (_req, n) => `alias-reply-${n}`,
+      { settings: {} },
+      async ({ send, requests, settingsStore }) => {
+        const alice = u(10, "Alice");
+        const bob = u(11, "Bob");
+
+        // Positive cases: default aliases as the first word with various separators
+        await send(textMsg(1, "Весп, привет!", alice));
+        await send(textMsg(2, "веспер помоги", alice));
+        await send(textMsg(3, "VESPER: check this", alice));
+        await send(textMsg(4, "vesp!", alice));
+        await send(textMsg(5, "Веспер?", alice));
+        await send(textMsg(6, "Веспер.", alice));
+        await send(textMsg(7, "Веспер...", alice));
+        await send(textMsg(8, "весп) как дела", alice));
+        await send(textMsg(9, "   Весп\nчто нового?", alice));
+        await send(textMsg(10, "весп", alice));
+        // Bold formatting entity on the leading alias still triggers
+        await send(
+          textMsg(11, "Весп, посмотри", alice, {
+            entities: [{ type: "bold", offset: 0, length: 4 }],
+          }),
+        );
+        // Photo caption starting with alias triggers
+        await send(
+          photoMsg(12, "f-alias", "u-alias", {
+            from: alice,
+            caption: "Весп, что на фото?",
+          }),
+        );
+        // Replying to another user with a leading alias triggers with reply context
+        await send(
+          textMsg(13, "Весп, переведи", bob, {
+            replyToMessage: makeReplyMsg({
+              messageId: 500,
+              from: alice,
+              text: "Hello world",
+            }),
+          }),
+        );
+
+        expect(requests).toHaveLength(13);
+        expect(requests[12]?.messages.at(-1)?.content).toBe(
+          '[Triggering message]\nBob (reply to Alice: "Hello world"): Весп, переведи',
+        );
+
+        // Negative cases: must stay passive
+        await send(textMsg(20, "Привет, веспер!", alice));
+        await send(textMsg(21, "Спроси весп об этом", alice));
+        await send(textMsg(22, "Вес 70 кг", alice));
+        await send(textMsg(23, "Веспа отличный скутер", alice));
+        await send(textMsg(24, "Веспера обновили вчера", alice));
+        await send(textMsg(25, "Весп-бот не мой алиас", alice));
+        await send(textMsg(26, "vesper.com is down", alice));
+        await send(textMsg(27, "vesper/repo issue", alice));
+        await send(textMsg(28, "vesp@example.com", alice));
+        await send(textMsg(29, "@vesp hello", alice));
+        await send(textMsg(30, "/vesp status", alice));
+        await send(textMsg(31, "#vesper news", alice));
+        // Forwarded message starting with alias must not trigger
+        await send(
+          textMsg(32, "Весп, пересланное сообщение", alice, {
+            extra: {
+              forward_origin: {
+                type: "hidden_user",
+                date: 1_700_000_000,
+                sender_user_name: "Someone",
+              },
+            },
+          }),
+        );
+        // Leading text_mention for another user, code block, or link must not trigger
+        await send(
+          textMsg(33, "Vesper hello", alice, {
+            entities: [
+              {
+                type: "text_mention",
+                offset: 0,
+                length: 6,
+                user: u(999, "Vesper"),
+              },
+            ],
+          }),
+        );
+        await send(
+          textMsg(34, "vesper run", alice, {
+            entities: [{ type: "code", offset: 0, length: 6 }],
+          }),
+        );
+        await send(
+          textMsg(35, "Vesper docs", alice, {
+            entities: [
+              {
+                type: "text_link",
+                offset: 0,
+                length: 6,
+                url: "https://example.com",
+              },
+            ],
+          }),
+        );
+
+        expect(requests).toHaveLength(13);
+
+        // Live runtime updates: clearing aliases disables alias triggering while @mention works
+        settingsStore!.update({ triggerAliases: [] });
+        await send(textMsg(40, "Весп, привет", alice));
+        expect(requests).toHaveLength(13);
+        await send(mentionMsg(41, "@vesper_agent_bot ping", alice));
+        expect(requests).toHaveLength(14);
+
+        // Adding a custom alias takes effect immediately
+        settingsStore!.update({ triggerAliases: ["ботик"] });
+        await send(textMsg(42, "Весп, не сработает", alice));
+        expect(requests).toHaveLength(14);
+        await send(textMsg(43, "Ботик, сработает!", alice));
+        expect(requests).toHaveLength(15);
+      },
+    );
+  });
+
   test("ignores forum_topic_created as a reply target and isolates topic threads", async () => {
     await withTestBot("topic reply", async ({ send, requests }) => {
       await send(
@@ -2691,6 +2814,7 @@ describe("createBot", () => {
   test("isolates earlier unanswered passive messages into [Background group chat] and preserves Turn 1 prefix", async () => {
     await withTestBot(
       (_req, n) => `reply-${n}`,
+      { settings: { triggerAliases: [] } },
       async ({ send, requests }) => {
         await send(
           textMsg(

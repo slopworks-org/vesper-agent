@@ -10,6 +10,9 @@ import {
   cloneRuntimeSettings,
   DEFAULT_RUNTIME_SETTINGS,
   isValidDomainHostname,
+  isValidTriggerAlias,
+  MAX_TRIGGER_ALIASES,
+  normalizeTriggerAlias,
   type RuntimeSettingKey,
   type RuntimeSettings,
   SETTING_KEYS,
@@ -30,7 +33,13 @@ import type {
   AdminToolsSummary,
 } from "../types.ts";
 
-export { cloneRuntimeSettings, isValidDomainHostname };
+export {
+  cloneRuntimeSettings,
+  isValidDomainHostname,
+  isValidTriggerAlias,
+  MAX_TRIGGER_ALIASES,
+  normalizeTriggerAlias,
+};
 
 export type ProviderTarget = "primary" | "compaction";
 
@@ -41,6 +50,7 @@ export type Route =
   | { name: "model" }
   | { name: "provider"; target: ProviderTarget }
   | { name: "prompt" }
+  | { name: "aliases" }
   | { name: "access" }
   | { name: "context" }
   | { name: "media" }

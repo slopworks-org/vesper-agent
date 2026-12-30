@@ -6,6 +6,14 @@ import type {
 import type { ProactiveMode } from "../proactive-trigger.ts";
 
 export const DEFAULT_PASSIVE_AUDIO_LOOKBACK_COUNT = 2;
+const DEFAULT_TRIGGER_ALIASES: readonly string[] = [
+  "веспер",
+  "весп",
+  "vesper",
+  "vesp",
+];
+export const MAX_TRIGGER_ALIASES = 50;
+const TRIGGER_ALIAS_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N}_-]{1,31}$/u;
 const MAX_CUSTOM_INSTRUCTIONS_LENGTH = 4_000;
 const MAX_DOMAIN_LIST_ITEMS = 100;
 const MAX_DOMAIN_LENGTH = 253;
@@ -27,6 +35,7 @@ export interface RuntimeSettings {
 
   // Bot Behavior & Access
   repliesEnabled: boolean;
+  triggerAliases: string[];
   allowedChatIds: number[];
   allowedUserIds: number[];
 
@@ -183,6 +192,7 @@ type SettingSpec<T = unknown> =
       sign: "negative" | "positive";
       default: readonly number[];
     }
+  | { kind: "aliasList"; default: readonly string[] }
   | { kind: "domainList"; label: string; default: readonly string[] };
 
 const bool = (def = true): SettingSpec<boolean> => ({
@@ -285,6 +295,7 @@ const SETTING_SPECS: {
     default: "",
   },
   repliesEnabled: bool(),
+  triggerAliases: { kind: "aliasList", default: DEFAULT_TRIGGER_ALIASES },
   allowedChatIds: { kind: "idList", sign: "negative", default: [] },
   allowedUserIds: { kind: "idList", sign: "positive", default: [] },
   maxContextChars: int(
@@ -428,6 +439,7 @@ export function cloneRuntimeSettings(
 ): RuntimeSettings {
   return {
     ...settings,
+    triggerAliases: [...settings.triggerAliases],
     allowedChatIds: [...settings.allowedChatIds],
     allowedUserIds: [...settings.allowedUserIds],
     toolUrlFetchAllowedDomains: [...settings.toolUrlFetchAllowedDomains],
@@ -464,6 +476,49 @@ export function valuesEqual(a: unknown, b: unknown): boolean {
     return a.length === b.length && a.every((v, idx) => v === b[idx]);
   }
   return a === b;
+}
+
+export function normalizeTriggerAlias(raw: string): string {
+  return raw.normalize("NFC").trim().toLowerCase();
+}
+
+export function isValidTriggerAlias(alias: string): boolean {
+  return TRIGGER_ALIAS_PATTERN.test(alias);
+}
+
+function validateTriggerAliasList(rawValue: unknown): {
+  values?: string[];
+  error?: string;
+} {
+  if (!Array.isArray(rawValue)) {
+    return { error: "Trigger aliases must be a list of words." };
+  }
+  if (rawValue.length > MAX_TRIGGER_ALIASES) {
+    return {
+      error: `At most ${MAX_TRIGGER_ALIASES} trigger aliases are supported.`,
+    };
+  }
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawValue) {
+    if (typeof item !== "string") {
+      return {
+        error:
+          "Trigger aliases must be single words (2–32 letters, digits, _ or -).",
+      };
+    }
+    const normalized = normalizeTriggerAlias(item);
+    if (!isValidTriggerAlias(normalized)) {
+      return {
+        error: `Invalid alias "${item}": enter a single word (2–32 letters, digits, _ or -).`,
+      };
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(normalized);
+    }
+  }
+  return { values: unique };
 }
 
 export function isValidDomainHostname(hostname: string): boolean {
@@ -763,6 +818,13 @@ export function validateRuntimeSettingsPatch(
 
       case "idList": {
         const res = validateTelegramIdList(rawValue, spec.sign);
+        if (res.error) fieldErrors[typedKey] = res.error;
+        else if (res.values) nextRecord[typedKey] = res.values;
+        break;
+      }
+
+      case "aliasList": {
+        const res = validateTriggerAliasList(rawValue);
         if (res.error) fieldErrors[typedKey] = res.error;
         else if (res.values) nextRecord[typedKey] = res.values;
         break;
