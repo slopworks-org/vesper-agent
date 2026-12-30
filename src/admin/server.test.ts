@@ -1363,6 +1363,60 @@ describe("createAdminServer", () => {
     expect(clear.body.summary.configured).toBe(true);
   });
 
+  test("forwards calibrated defaultThresholds in /api/proactive/triggers health and omits it when absent", async () => {
+    let includeDefaults = true;
+    const calibrated = {
+      react: 0.29,
+      reply_world: 0.455,
+      reply_memory: 0.35,
+      reply_social: 0.45,
+    };
+    const { apiJson } = await startTestAdminServer({
+      proactiveTriggerClient: {
+        async predict() {
+          throw new Error("not used");
+        },
+        async checkHealth() {
+          return {
+            configured: true,
+            available: true,
+            variant: "rumodernbert-base",
+            latencyMs: 14,
+            error: null,
+            ...(includeDefaults ? { defaultThresholds: calibrated } : {}),
+          };
+        },
+      },
+    });
+
+    const withDefaults = await apiJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+    );
+    expect(withDefaults.status).toBe(200);
+    expect(withDefaults.body.health).toEqual({
+      configured: true,
+      available: true,
+      variant: "rumodernbert-base",
+      latencyMs: 14,
+      error: null,
+      defaultThresholds: calibrated,
+    });
+
+    includeDefaults = false;
+    const withoutDefaults = await apiJson<AdminProactiveTriggersResponse>(
+      "/api/proactive/triggers",
+    );
+    expect(withoutDefaults.status).toBe(200);
+    expect(withoutDefaults.body.health).toEqual({
+      configured: true,
+      available: true,
+      variant: "rumodernbert-base",
+      latencyMs: 14,
+      error: null,
+    });
+    expect("defaultThresholds" in withoutDefaults.body.health).toBe(false);
+  });
+
   test("handles omitted proactiveStore and proactiveTriggerClient gracefully", async () => {
     const { apiJson } = await startTestAdminServer({
       withProactiveStore: false,

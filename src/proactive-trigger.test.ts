@@ -875,6 +875,90 @@ describe("HttpProactiveTriggerClient", () => {
     }
   });
 
+  test("checkHealth parses valid camelCase and snake_case defaultThresholds and omits invalid, partial, or unhealthy values", async () => {
+    const valid = makeProbs(0.29, 0.455, 0.35, 0.45);
+
+    const camelClient = createHttpProactiveTriggerClient({
+      baseUrl: SIDECAR_URL,
+      fetchFn: async () =>
+        jsonResponse({
+          status: "ok",
+          variant: "rumodernbert-base",
+          defaultThresholds: valid,
+        }),
+    });
+    const camelRes = await camelClient.checkHealth();
+    expect(camelRes.defaultThresholds).toEqual(valid);
+
+    const snakeClient = createHttpProactiveTriggerClient({
+      baseUrl: SIDECAR_URL,
+      fetchFn: async () =>
+        jsonResponse({
+          status: "ok",
+          model_variant: "rumodernbert-base",
+          default_thresholds: makeProbs(0, 0.5, 0.25, 1),
+        }),
+    });
+    const snakeRes = await snakeClient.checkHealth();
+    expect(snakeRes.defaultThresholds).toEqual(makeProbs(0, 0.5, 0.25, 1));
+
+    const omittedPayloads: unknown[] = [
+      // Missing defaultThresholds (legacy sidecar)
+      { status: "ok", variant: "tiny" },
+      // Partial object
+      {
+        status: "ok",
+        variant: "tiny",
+        default_thresholds: { react: 0.3, reply_world: 0.5, reply_memory: 0.4 },
+      },
+      // Out-of-range (> 1)
+      {
+        status: "ok",
+        variant: "tiny",
+        defaultThresholds: makeProbs(1.01, 0.5, 0.4, 0.4),
+      },
+      // Out-of-range (< 0)
+      {
+        status: "ok",
+        variant: "tiny",
+        defaultThresholds: makeProbs(0.3, -0.01, 0.4, 0.4),
+      },
+      // Non-number value
+      {
+        status: "ok",
+        variant: "tiny",
+        defaultThresholds: {
+          react: "0.3",
+          reply_world: 0.5,
+          reply_memory: 0.4,
+          reply_social: 0.4,
+        },
+      },
+      // Wrong container type
+      {
+        status: "ok",
+        variant: "tiny",
+        defaultThresholds: [0.3, 0.5, 0.4, 0.4],
+      },
+      // Unhealthy status with otherwise valid default_thresholds
+      {
+        ok: false,
+        variant: "tiny",
+        error: "model loading",
+        default_thresholds: valid,
+      },
+    ];
+
+    for (const payload of omittedPayloads) {
+      const client = createHttpProactiveTriggerClient({
+        baseUrl: SIDECAR_URL,
+        fetchFn: async () => jsonResponse(payload),
+      });
+      const status = await client.checkHealth();
+      expect("defaultThresholds" in status).toBe(false);
+    }
+  });
+
   test("uses a 10-second default predict timeout to handle CPU-bound sidecars", () => {
     expect(DEFAULT_PROACTIVE_PREDICT_TIMEOUT_MS).toBe(10_000);
   });

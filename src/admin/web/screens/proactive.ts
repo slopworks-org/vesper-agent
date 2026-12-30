@@ -6,9 +6,9 @@ import {
   createEmptyRow,
   createHeaderRefreshButton,
   createInfoRow,
+  createNumericSettingRow,
   createRadioRow,
   createSection,
-  createStepperRow,
   createToggleRow,
   el,
   firstError,
@@ -115,10 +115,22 @@ function createRefreshButton(ctx: ScreenContext): HTMLButtonElement {
   );
 }
 
+function formatModelDefaultSubtitle(
+  probability: number | undefined,
+): string | undefined {
+  if (typeof probability !== "number" || !Number.isFinite(probability)) {
+    return undefined;
+  }
+  const pct = Math.round(probability * 1000) / 10;
+  const formatted = Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
+  return `Model default: ${formatted}%`;
+}
+
 const TRIGGER_HEAD_CONFIGS: ReadonlyArray<{
   label: string;
   subtitle: string;
   thresholdLabel: string;
+  defaultThresholdKey: ProactiveActiveAction;
   enabledKey:
     | "proactiveReactEnabled"
     | "proactiveWorldEnabled"
@@ -134,6 +146,7 @@ const TRIGGER_HEAD_CONFIGS: ReadonlyArray<{
     label: "Reactions",
     subtitle: "Emoji reactions for jokes, wins, and relatable moments",
     thresholdLabel: "Reactions Threshold",
+    defaultThresholdKey: "react",
     enabledKey: "proactiveReactEnabled",
     thresholdKey: "proactiveReactThreshold",
   },
@@ -141,6 +154,7 @@ const TRIGGER_HEAD_CONFIGS: ReadonlyArray<{
     label: "World Help",
     subtitle: "Open factual, technical, or recommendation questions",
     thresholdLabel: "World Help Threshold",
+    defaultThresholdKey: "reply_world",
     enabledKey: "proactiveWorldEnabled",
     thresholdKey: "proactiveWorldThreshold",
   },
@@ -148,6 +162,7 @@ const TRIGGER_HEAD_CONFIGS: ReadonlyArray<{
     label: "Chat Memory",
     subtitle: "Questions or fact-checks about past chat history",
     thresholdLabel: "Chat Memory Threshold",
+    defaultThresholdKey: "reply_memory",
     enabledKey: "proactiveMemoryEnabled",
     thresholdKey: "proactiveMemoryThreshold",
   },
@@ -155,6 +170,7 @@ const TRIGGER_HEAD_CONFIGS: ReadonlyArray<{
     label: "Social Banter",
     subtitle: "Brief playful remarks when an emoji isn't enough",
     thresholdLabel: "Social Banter Threshold",
+    defaultThresholdKey: "reply_social",
     enabledKey: "proactiveSocialEnabled",
     thresholdKey: "proactiveSocialThreshold",
   },
@@ -324,6 +340,13 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
 
   // Section 3 & 4: Trigger Heads & Logging (when not Off)
   if (draft.proactiveMode !== "off") {
+    const calibratedDefaults =
+      !proactiveError &&
+      proactiveHealth?.configured &&
+      proactiveHealth.available
+        ? proactiveHealth.defaultThresholds
+        : undefined;
+
     const headRows: HTMLElement[] = [];
     for (const head of TRIGGER_HEAD_CONFIGS) {
       const enabled = draft[head.enabledKey];
@@ -339,16 +362,13 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
       );
       if (enabled) {
         headRows.push(
-          createStepperRow({
+          createNumericSettingRow(ctx, {
             label: head.thresholdLabel,
-            value: draft[head.thresholdKey],
-            min: 5,
-            max: 99,
-            step: 5,
-            suffix: "%",
-            onChange: (next) => {
-              ctx.updateDraft(head.thresholdKey, next, { rerender: true });
-            },
+            subtitle: formatModelDefaultSubtitle(
+              calibratedDefaults?.[head.defaultThresholdKey],
+            ),
+            key: head.thresholdKey,
+            unit: "%",
           }),
         );
       }
@@ -372,7 +392,7 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
         errorKeys: headErrorKeys,
         errorFooter: firstError(ctx.errors, headErrorKeys),
         footer:
-          "Higher thresholds make the bot quieter. All four scores are always logged for threshold tuning.",
+          "Higher thresholds (5–99%) make the bot quieter. All four scores are always logged for threshold tuning.",
       }),
     );
 
@@ -385,37 +405,21 @@ export function renderProactiveScreen(ctx: ScreenContext): HTMLElement {
       createSection({
         header: "Cooldowns",
         rows: [
-          createStepperRow({
+          createNumericSettingRow(ctx, {
             label: "React Cooldown",
-            value: draft.proactiveReactCooldownMinutes,
-            min: 0,
-            max: 1440,
-            step: 5,
-            suffix: "m",
-            onChange: (next) => {
-              ctx.updateDraft("proactiveReactCooldownMinutes", next, {
-                rerender: true,
-              });
-            },
+            key: "proactiveReactCooldownMinutes",
+            unit: "min",
           }),
-          createStepperRow({
+          createNumericSettingRow(ctx, {
             label: "Reply Cooldown",
-            value: draft.proactiveReplyCooldownMinutes,
-            min: 0,
-            max: 1440,
-            step: 5,
-            suffix: "m",
-            onChange: (next) => {
-              ctx.updateDraft("proactiveReplyCooldownMinutes", next, {
-                rerender: true,
-              });
-            },
+            key: "proactiveReplyCooldownMinutes",
+            unit: "min",
           }),
         ],
         errorKeys: cooldownErrorKeys,
         errorFooter: firstError(ctx.errors, cooldownErrorKeys),
         footer:
-          "Minimum gap per chat in Live mode between proactive reactions or replies (0 = no cooldown).",
+          "Minimum gap per chat in Live mode between proactive reactions or replies (0–1,440 min; 0 = no cooldown).",
       }),
     );
 

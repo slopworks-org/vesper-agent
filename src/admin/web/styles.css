@@ -740,6 +740,14 @@ button.tg-endpoint-position {
   gap: 6px;
 }
 
+.tg-inline-input-wrap--numeric {
+  flex: 0 0 auto;
+}
+
+.tg-inline-input-wrap--numeric .tg-inline-input {
+  width: 80px;
+}
+
 .tg-inline-input {
   width: 100%;
   min-width: 0;
