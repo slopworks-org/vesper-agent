@@ -71,6 +71,8 @@ export interface ListProactiveTriggersOptions {
 
 export interface ProactiveTriggerStoreOptions {
   maxEntries?: number | undefined;
+  maxSilentEntries?: number | undefined;
+  maxNonSilentEntries?: number | undefined;
   nowMs?: (() => number) | undefined;
 }
 
@@ -133,7 +135,8 @@ type InsertTriggerParams = [
   number,
 ];
 
-const DEFAULT_MAX_ENTRIES = 500;
+const DEFAULT_MAX_SILENT_ENTRIES = 100_000;
+const DEFAULT_MAX_NON_SILENT_ENTRIES = 50_000;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
 const MAX_EXCERPT_CHARS = 240;
@@ -181,7 +184,8 @@ function mapRow(row: ProactiveTriggerRow): ProactiveTriggerRecord {
 
 export class ProactiveTriggerStore {
   private readonly db: Database;
-  private readonly maxEntries: number;
+  private readonly maxSilentEntries: number;
+  private readonly maxNonSilentEntries: number;
   private readonly nowMs: () => number;
   private readonly stmts: ReturnType<
     ProactiveTriggerStore["prepareStatements"]
@@ -189,11 +193,17 @@ export class ProactiveTriggerStore {
 
   constructor(db: Database, options: ProactiveTriggerStoreOptions = {}) {
     this.db = db;
-    this.maxEntries = clampInt(
-      options.maxEntries,
+    this.maxSilentEntries = clampInt(
+      options.maxSilentEntries ?? options.maxEntries,
       1,
       Number.MAX_SAFE_INTEGER,
-      DEFAULT_MAX_ENTRIES,
+      DEFAULT_MAX_SILENT_ENTRIES,
+    );
+    this.maxNonSilentEntries = clampInt(
+      options.maxNonSilentEntries ?? options.maxEntries,
+      1,
+      Number.MAX_SAFE_INTEGER,
+      DEFAULT_MAX_NON_SILENT_ENTRIES,
     );
     this.nowMs = options.nowMs ?? (() => Date.now());
 
@@ -223,6 +233,17 @@ export class ProactiveTriggerStore {
         ON proactive_trigger_logs(created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_thread_created
         ON proactive_trigger_logs(thread_key, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_silent_created
+        ON proactive_trigger_logs(created_at DESC, id DESC)
+        WHERE action = 'silent' AND outcome != 'error';
+      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_triggered_created
+        ON proactive_trigger_logs(created_at DESC, id DESC)
+        WHERE action != 'silent' OR outcome = 'error';
+      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_summary
+        ON proactive_trigger_logs(created_at DESC, outcome, action);
+      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_acted_thread
+        ON proactive_trigger_logs(thread_key, action, created_at DESC)
+        WHERE outcome = 'acted';
     `);
 
     this.stmts = this.prepareStatements(db);
@@ -239,19 +260,47 @@ export class ProactiveTriggerStore {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
       `),
-      prune: db.prepare<never, [number]>(`
+      pruneSilent: db.prepare<never, [number]>(`
         DELETE FROM proactive_trigger_logs
-        WHERE id NOT IN (
+        WHERE id IN (
           SELECT id FROM proactive_trigger_logs
-          ORDER BY created_at DESC, id DESC LIMIT ?
+          WHERE action = 'silent' AND outcome != 'error'
+          ORDER BY created_at DESC, id DESC
+          LIMIT -1 OFFSET ?
         )
       `),
-      list: db.prepare<ProactiveTriggerRow, [string | null, number, number]>(`
+      pruneNonSilent: db.prepare<never, [number]>(`
+        DELETE FROM proactive_trigger_logs
+        WHERE id IN (
+          SELECT id FROM proactive_trigger_logs
+          WHERE action != 'silent' OR outcome = 'error'
+          ORDER BY created_at DESC, id DESC
+          LIMIT -1 OFFSET ?
+        )
+      `),
+      listAll: db.prepare<ProactiveTriggerRow, [number]>(`
         SELECT * FROM proactive_trigger_logs
-        WHERE (?1 IS NULL OR thread_key = ?1)
-          AND (?2 = 0 OR action != 'silent' OR outcome = 'error')
         ORDER BY created_at DESC, id DESC
-        LIMIT ?3
+        LIMIT ?
+      `),
+      listTriggered: db.prepare<ProactiveTriggerRow, [number]>(`
+        SELECT * FROM proactive_trigger_logs
+        WHERE action != 'silent' OR outcome = 'error'
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      `),
+      listByThread: db.prepare<ProactiveTriggerRow, [string, number]>(`
+        SELECT * FROM proactive_trigger_logs
+        WHERE thread_key = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      `),
+      listByThreadTriggered: db.prepare<ProactiveTriggerRow, [string, number]>(`
+        SELECT * FROM proactive_trigger_logs
+        WHERE thread_key = ?
+          AND (action != 'silent' OR outcome = 'error')
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
       `),
       summary: db.prepare<SummaryRow, []>(`
         SELECT
@@ -315,7 +364,13 @@ export class ProactiveTriggerStore {
       if (!inserted) {
         throw new Error("Failed to insert proactive trigger log record.");
       }
-      this.stmts.prune.run(this.maxEntries);
+      const isSilentEntry =
+        input.action === "silent" && input.outcome !== "error";
+      if (isSilentEntry) {
+        this.stmts.pruneSilent.run(this.maxSilentEntries);
+      } else {
+        this.stmts.pruneNonSilent.run(this.maxNonSilentEntries);
+      }
       return inserted;
     })();
 
@@ -331,13 +386,18 @@ export class ProactiveTriggerStore {
       MAX_LIST_LIMIT,
       DEFAULT_LIST_LIMIT,
     );
-    return this.stmts.list
-      .all(
-        normalizeOptionalText(options.threadKey),
-        options.triggeredOnly === true ? 1 : 0,
-        limit,
-      )
-      .map(mapRow);
+    const threadKey = normalizeOptionalText(options.threadKey);
+    const triggeredOnly = options.triggeredOnly === true;
+
+    const rows =
+      threadKey !== null
+        ? triggeredOnly
+          ? this.stmts.listByThreadTriggered.all(threadKey, limit)
+          : this.stmts.listByThread.all(threadKey, limit)
+        : triggeredOnly
+          ? this.stmts.listTriggered.all(limit)
+          : this.stmts.listAll.all(limit);
+    return rows.map(mapRow);
   }
 
   getSummary(): ProactiveLogSummary {
