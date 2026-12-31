@@ -2,7 +2,12 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_KARMA_POLICY,
+  DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS,
+  DEFAULT_MAX_OTHER_EVAL_LOGS,
   type KarmaCategory,
+  type KarmaEvaluationLogInput,
+  type KarmaEvaluationLogRecord,
+  type KarmaEvaluationLogSummary,
   type KarmaEventKind,
   type KarmaEventRecord,
   type KarmaPolicy,
@@ -10,6 +15,7 @@ import {
   type KarmaSeverity,
   type KarmaStatus,
   KarmaStore,
+  type KarmaStoreOptions,
   type KarmaSummary,
   type KarmaUserState,
 } from "./karma-store.ts";
@@ -67,6 +73,11 @@ function recordOffense(
     },
     policy,
   );
+}
+
+function createStoreWithOptions(options: KarmaStoreOptions) {
+  const db = new Database(":memory:");
+  return { db, store: new KarmaStore(db, () => BASE_NOW, options) };
 }
 
 function readRawFlags(db: Database, userId: number) {
@@ -650,6 +661,591 @@ describe("KarmaStore", () => {
       expect(readRawFlags(db, 71)).toEqual({
         warning_sent: 0,
         last_cooldown_reply_at: null,
+      });
+    });
+  });
+
+  test("records evaluation logs with nullable fields and sanitizes/truncates text", () => {
+    withStore(({ store }) => {
+      const fullInput: KarmaEvaluationLogInput = {
+        threadKey: "  -100:42  ",
+        telegramMessageId: 123,
+        userId: 101,
+        senderName: "Alice\n\u0000\tBob\u007f   Smith",
+        messageExcerpt: `hello\r\n\u001bworld ${"😡".repeat(250)}`,
+        mode: "hybrid",
+        sidecarVariant: "  rumodernbert\n-base  ",
+        sidecarConfidence: 0.42,
+        sidecarSeverity: "mild",
+        sidecarCategory: "provocation",
+        sidecarLatencyMs: 21.6,
+        outcome: "escalated",
+        remoteToxic: true,
+        remoteConfidence: 0.91,
+        remoteSeverity: "moderate",
+        remoteCategory: "insult",
+      };
+
+      const full: KarmaEvaluationLogRecord = store.recordEvaluationLog(
+        fullInput,
+        BASE_NOW,
+      );
+      expect(full).toMatchObject({
+        createdAt: BASE_NOW,
+        threadKey: "-100:42",
+        telegramMessageId: 123,
+        userId: 101,
+        senderName: "Alice Bob Smith",
+        mode: "hybrid",
+        sidecarVariant: "rumodernbert -base",
+        sidecarConfidence: 0.42,
+        sidecarSeverity: "mild",
+        sidecarCategory: "provocation",
+        sidecarLatencyMs: 22,
+        outcome: "escalated",
+        remoteToxic: true,
+        remoteConfidence: 0.91,
+        remoteSeverity: "moderate",
+        remoteCategory: "insult",
+      });
+      expect(Array.from(full.messageExcerpt ?? "")).toHaveLength(240);
+      expect(full.messageExcerpt).toStartWith("hello world ");
+
+      const minimal = store.recordEvaluationLog(
+        {
+          threadKey: "-100:43",
+          telegramMessageId: 0,
+          userId: 102,
+          senderName: "\u0000\n   \t",
+          messageExcerpt: "\u001f  \r\n",
+          mode: "remote",
+          sidecarLatencyMs: -5,
+          sidecarConfidence: Number.NaN,
+          outcome: "remote_only",
+          remoteToxic: null,
+          remoteConfidence: Number.POSITIVE_INFINITY,
+        },
+        BASE_NOW + 1,
+      );
+      expect(minimal).toMatchObject({
+        threadKey: "-100:43",
+        telegramMessageId: null,
+        userId: 102,
+        senderName: null,
+        messageExcerpt: null,
+        mode: "remote",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: 0,
+        outcome: "remote_only",
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      });
+
+      const longSender = store.recordEvaluationLog(
+        {
+          threadKey: "-100:43",
+          userId: 103,
+          senderName: "Я".repeat(135),
+          mode: "local",
+          outcome: "local_only",
+        },
+        BASE_NOW + 2,
+      );
+      expect(Array.from(longSender.senderName ?? "")).toHaveLength(120);
+
+      expect(() =>
+        store.recordEvaluationLog({
+          threadKey: "   ",
+          userId: 101,
+          mode: "remote",
+          outcome: "remote_only",
+        }),
+      ).toThrow("Invalid threadKey");
+      expect(() =>
+        store.recordEvaluationLog({
+          threadKey: "-100:1",
+          userId: 0,
+          mode: "remote",
+          outcome: "remote_only",
+        }),
+      ).toThrow("Invalid userId");
+      expect(DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS).toBe(100_000);
+      expect(DEFAULT_MAX_OTHER_EVAL_LOGS).toBe(50_000);
+    });
+  });
+
+  test("lists evaluation logs newest-first with limit, threadKey, and outcome filters", () => {
+    withStore(({ store }) => {
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "m1",
+        },
+        1000,
+      );
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:2",
+          userId: 2,
+          mode: "hybrid",
+          outcome: "escalated",
+          remoteToxic: true,
+          messageExcerpt: "m2",
+        },
+        2000,
+      );
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 3,
+          mode: "hybrid",
+          outcome: "escalated",
+          remoteToxic: false,
+          messageExcerpt: "m3",
+        },
+        2000,
+      );
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 4,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "m4",
+        },
+        3000,
+      );
+
+      expect(
+        store.listEvaluationLogs().map((row) => row.messageExcerpt),
+      ).toEqual(["m4", "m3", "m2", "m1"]);
+      expect(
+        store.listEvaluationLogs({ limit: 2 }).map((row) => row.messageExcerpt),
+      ).toEqual(["m4", "m3"]);
+      expect(store.listEvaluationLogs({ limit: 0 })).toEqual([]);
+      expect(
+        store
+          .listEvaluationLogs({ threadKey: "-100:1" })
+          .map((row) => row.messageExcerpt),
+      ).toEqual(["m4", "m3", "m1"]);
+      expect(
+        store
+          .listEvaluationLogs({ outcome: "escalated" })
+          .map((row) => row.messageExcerpt),
+      ).toEqual(["m3", "m2"]);
+      expect(
+        store
+          .listEvaluationLogs({ threadKey: "-100:1", outcome: "escalated" })
+          .map((row) => row.messageExcerpt),
+      ).toEqual(["m3"]);
+    });
+  });
+
+  test("prunes gate_skipped bucket independently without evicting older non-skipped outcomes", () => {
+    const db = new Database(":memory:");
+    try {
+      const store = new KarmaStore(db, () => BASE_NOW, {
+        maxGateSkippedEvalLogs: 3,
+        maxOtherEvalLogs: 10,
+      });
+
+      const nonSkippedOutcomes = [
+        "escalated",
+        "sidecar_fallback",
+        "local_only",
+        "remote_only",
+      ] as const;
+      for (const [idx, outcome] of nonSkippedOutcomes.entries()) {
+        store.recordEvaluationLog(
+          {
+            threadKey: "-100:1",
+            userId: 1,
+            mode: "hybrid",
+            outcome,
+            messageExcerpt: `keep-${outcome}`,
+          },
+          100 + idx,
+        );
+      }
+
+      // Flood gate_skipped with much newer timestamps
+      for (let i = 1; i <= 10; i++) {
+        store.recordEvaluationLog(
+          {
+            threadKey: "-100:1",
+            userId: 2,
+            mode: "hybrid",
+            outcome: "gate_skipped",
+            messageExcerpt: `skip-${i}`,
+          },
+          10_000 + i,
+        );
+      }
+
+      const logs = store.listEvaluationLogs({ limit: 20 });
+      expect(logs.map((r) => r.messageExcerpt)).toEqual([
+        "skip-10",
+        "skip-9",
+        "skip-8",
+        "keep-remote_only",
+        "keep-local_only",
+        "keep-sidecar_fallback",
+        "keep-escalated",
+      ]);
+      expect(store.getEvaluationLogSummary()).toMatchObject({
+        totalCount: 7,
+        gateSkippedCount: 3,
+        escalatedCount: 1,
+        sidecarFallbackCount: 1,
+        localOnlyCount: 1,
+        remoteOnlyCount: 1,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("prunes non-skipped bucket independently with out-of-order timestamps and id tie-breaking", () => {
+    const db = new Database(":memory:");
+    try {
+      const store = new KarmaStore(db, () => BASE_NOW, {
+        maxGateSkippedEvalLogs: 10,
+        maxOtherEvalLogs: 3,
+      });
+
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "keep-skip-old",
+        },
+        50,
+      );
+
+      // Out-of-order timestamps with duplicate ts=400 for (created_at DESC, id DESC) tie-breaking
+      const nonSkipped: Array<{
+        outcome: KarmaEvaluationLogInput["outcome"];
+        ts: number;
+        excerpt: string;
+      }> = [
+        { outcome: "escalated", ts: 400, excerpt: "e-400-a" },
+        { outcome: "remote_only", ts: 100, excerpt: "r-100" },
+        { outcome: "local_only", ts: 400, excerpt: "l-400-b" },
+        { outcome: "sidecar_fallback", ts: 300, excerpt: "s-300" },
+        { outcome: "escalated", ts: 200, excerpt: "e-200" },
+        { outcome: "remote_only", ts: 400, excerpt: "r-400-c" },
+      ];
+      for (const row of nonSkipped) {
+        store.recordEvaluationLog(
+          {
+            threadKey: "-100:1",
+            userId: 2,
+            mode: "hybrid",
+            outcome: row.outcome,
+            messageExcerpt: row.excerpt,
+          },
+          row.ts,
+        );
+      }
+
+      expect(
+        store.listEvaluationLogs({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["r-400-c", "l-400-b", "e-400-a", "keep-skip-old"]);
+      expect(store.getEvaluationLogSummary()).toMatchObject({
+        totalCount: 4,
+        gateSkippedCount: 1,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("supports maxEvalLogs fallback and per-bucket overrides", () => {
+    const fallback = createStoreWithOptions({ maxEvalLogs: 2 });
+    const skipOverride = createStoreWithOptions({
+      maxEvalLogs: 2,
+      maxGateSkippedEvalLogs: 4,
+    });
+    const otherOverride = createStoreWithOptions({
+      maxEvalLogs: 2,
+      maxOtherEvalLogs: 4,
+    });
+    try {
+      for (let i = 1; i <= 5; i++) {
+        for (const { store } of [fallback, skipOverride, otherOverride]) {
+          store.recordEvaluationLog(
+            {
+              threadKey: "-100:1",
+              userId: 1,
+              mode: "hybrid",
+              outcome: "gate_skipped",
+              messageExcerpt: `s-${i}`,
+            },
+            BASE_NOW + i,
+          );
+          store.recordEvaluationLog(
+            {
+              threadKey: "-100:1",
+              userId: 1,
+              mode: "hybrid",
+              outcome: "escalated",
+              messageExcerpt: `e-${i}`,
+            },
+            BASE_NOW + i,
+          );
+        }
+      }
+
+      expect(fallback.store.getEvaluationLogSummary()).toMatchObject({
+        totalCount: 4,
+        gateSkippedCount: 2,
+        escalatedCount: 2,
+      });
+      expect(skipOverride.store.getEvaluationLogSummary()).toMatchObject({
+        totalCount: 6,
+        gateSkippedCount: 4,
+        escalatedCount: 2,
+      });
+      expect(otherOverride.store.getEvaluationLogSummary()).toMatchObject({
+        totalCount: 6,
+        gateSkippedCount: 2,
+        escalatedCount: 4,
+      });
+    } finally {
+      fallback.db.close();
+      skipOverride.db.close();
+      otherOverride.db.close();
+    }
+  });
+
+  test("uses partial and covering indexes for prune and summary queries after ANALYZE", () => {
+    withStore(({ db, store }) => {
+      const threads = ["-100:1", "-100:2", "-100:3"];
+      for (let i = 0; i < 60; i++) {
+        store.recordEvaluationLog(
+          {
+            threadKey: threads[i % threads.length]!,
+            userId: (i % 5) + 1,
+            mode: "hybrid",
+            outcome: "gate_skipped",
+            messageExcerpt: `skip-${i}`,
+          },
+          BASE_NOW + i,
+        );
+      }
+      const otherOutcomes = [
+        "escalated",
+        "local_only",
+        "remote_only",
+        "sidecar_fallback",
+      ] as const;
+      for (let i = 0; i < 20; i++) {
+        store.recordEvaluationLog(
+          {
+            threadKey: threads[i % threads.length]!,
+            userId: (i % 5) + 1,
+            mode: "hybrid",
+            outcome: otherOutcomes[i % otherOutcomes.length]!,
+            remoteToxic: i % 2 === 0,
+            messageExcerpt: `other-${i}`,
+          },
+          BASE_NOW + 100 + i,
+        );
+      }
+
+      db.run("ANALYZE");
+
+      const indexNames = db
+        .query<{ name: string }, []>(
+          `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'karma_evaluation_logs'`,
+        )
+        .all()
+        .map((row) => row.name);
+
+      expect(indexNames).toEqual(
+        expect.arrayContaining([
+          "idx_karma_eval_logs_created",
+          "idx_karma_eval_logs_thread_created",
+          "idx_karma_eval_logs_outcome_created",
+          "idx_karma_eval_logs_non_skipped_created",
+          "idx_karma_eval_logs_summary",
+        ]),
+      );
+      expect(indexNames).not.toContain(
+        "idx_karma_eval_logs_gate_skipped_created",
+      );
+
+      const explain = (sql: string, ...params: Array<string | number>) =>
+        db
+          .query<{ detail: string }, Array<string | number>>(
+            `EXPLAIN QUERY PLAN ${sql}`,
+          )
+          .all(...params)
+          .map((row) => row.detail)
+          .join(" | ");
+
+      const pruneGateSkippedPlan = explain(
+        `DELETE FROM karma_evaluation_logs
+         WHERE id IN (
+           SELECT id FROM karma_evaluation_logs
+           WHERE outcome = 'gate_skipped'
+           ORDER BY created_at DESC, id DESC
+           LIMIT -1 OFFSET ?
+         )`,
+        DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS,
+      );
+      expect(pruneGateSkippedPlan).toContain(
+        "COVERING INDEX idx_karma_eval_logs_outcome_created",
+      );
+      expect(pruneGateSkippedPlan).not.toContain("TEMP B-TREE");
+
+      const pruneOtherPlan = explain(
+        `DELETE FROM karma_evaluation_logs
+         WHERE id IN (
+           SELECT id FROM karma_evaluation_logs
+           WHERE outcome != 'gate_skipped'
+           ORDER BY created_at DESC, id DESC
+           LIMIT -1 OFFSET ?
+         )`,
+        DEFAULT_MAX_OTHER_EVAL_LOGS,
+      );
+      expect(pruneOtherPlan).toContain(
+        "idx_karma_eval_logs_non_skipped_created",
+      );
+      expect(pruneOtherPlan).not.toContain("TEMP B-TREE");
+
+      const summaryPlan = explain(
+        `SELECT
+           COUNT(*) AS total_count,
+           COALESCE(SUM(CASE WHEN outcome = 'gate_skipped' THEN 1 ELSE 0 END), 0) AS gate_skipped_count,
+           COALESCE(SUM(CASE WHEN outcome = 'escalated' THEN 1 ELSE 0 END), 0) AS escalated_count,
+           COALESCE(SUM(CASE WHEN outcome = 'local_only' THEN 1 ELSE 0 END), 0) AS local_only_count,
+           COALESCE(SUM(CASE WHEN outcome = 'remote_only' THEN 1 ELSE 0 END), 0) AS remote_only_count,
+           COALESCE(SUM(CASE WHEN outcome = 'sidecar_fallback' THEN 1 ELSE 0 END), 0) AS sidecar_fallback_count,
+           COALESCE(SUM(CASE WHEN remote_toxic = 1 THEN 1 ELSE 0 END), 0) AS remote_toxic_count
+         FROM karma_evaluation_logs`,
+      );
+      expect(summaryPlan).toContain(
+        "COVERING INDEX idx_karma_eval_logs_summary",
+      );
+      expect(summaryPlan).not.toContain("TEMP B-TREE");
+    });
+  });
+
+  test("clamps listEvaluationLogs limit to MAX_SAFE_INTEGER without overflow", () => {
+    const { db, store } = createStoreWithOptions({
+      maxEvalLogs: Number.MAX_SAFE_INTEGER,
+    });
+    try {
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "escalated",
+          messageExcerpt: "safe-int",
+        },
+        BASE_NOW,
+      );
+      expect(
+        store.listEvaluationLogs({ limit: 1e20 }).map((r) => r.messageExcerpt),
+      ).toEqual(["safe-int"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("summarizes evaluation logs on empty table and with mixed outcomes", () => {
+    withStore(({ store }) => {
+      const empty: KarmaEvaluationLogSummary = store.getEvaluationLogSummary();
+      expect(empty).toEqual({
+        totalCount: 0,
+        gateSkippedCount: 0,
+        gateSkippedRate: 0,
+        escalatedCount: 0,
+        localOnlyCount: 0,
+        remoteOnlyCount: 0,
+        sidecarFallbackCount: 0,
+        remoteToxicCount: 0,
+      });
+
+      const entries: KarmaEvaluationLogInput[] = [
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+        },
+        {
+          threadKey: "-100:1",
+          userId: 2,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+        },
+        {
+          threadKey: "-100:1",
+          userId: 3,
+          mode: "hybrid",
+          outcome: "escalated",
+          remoteToxic: true,
+        },
+        {
+          threadKey: "-100:1",
+          userId: 4,
+          mode: "hybrid",
+          outcome: "escalated",
+          remoteToxic: false,
+        },
+        {
+          threadKey: "-100:1",
+          userId: 5,
+          mode: "local",
+          outcome: "local_only",
+        },
+        {
+          threadKey: "-100:1",
+          userId: 6,
+          mode: "remote",
+          outcome: "remote_only",
+          remoteToxic: true,
+        },
+        {
+          threadKey: "-100:1",
+          userId: 7,
+          mode: "hybrid",
+          outcome: "sidecar_fallback",
+          remoteToxic: null,
+        },
+        {
+          threadKey: "-100:1",
+          userId: 8,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+        },
+      ];
+      for (const [idx, entry] of entries.entries()) {
+        store.recordEvaluationLog(entry, BASE_NOW + idx);
+      }
+
+      expect(store.getEvaluationLogSummary()).toEqual({
+        totalCount: 8,
+        gateSkippedCount: 3,
+        gateSkippedRate: 3 / 8,
+        escalatedCount: 2,
+        localOnlyCount: 1,
+        remoteOnlyCount: 1,
+        sidecarFallbackCount: 1,
+        remoteToxicCount: 2,
       });
     });
   });

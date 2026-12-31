@@ -1,13 +1,18 @@
-import type { KarmaCategory, KarmaSeverity } from "./karma-store.ts";
+import type {
+  KarmaCategory,
+  KarmaEvaluationOutcome,
+  KarmaEvaluatorMode,
+  KarmaSeverity,
+} from "./karma-store.ts";
 import { type LogFields, type Logger, serializeError } from "./log.ts";
 import { sanitizePromptLabel } from "./prompt-sanitize.ts";
+
+export type { KarmaEvaluatorMode } from "./karma-store.ts";
 
 export const OPENROUTER_DECISIONS_URL =
   "https://openrouter.ai/api/v1/decisions";
 export const DEFAULT_KARMA_MODEL = "google/gemini-decision-2";
 export const DEFAULT_KARMA_GATE_THRESHOLD = 25;
-
-export type KarmaEvaluatorMode = "remote" | "hybrid" | "local";
 
 const DEFAULT_CONFIDENCE_THRESHOLD = 75;
 const MIN_CONFIDENCE_THRESHOLD = 50;
@@ -53,8 +58,30 @@ export type KarmaEvaluationResult =
       confidence: number;
     };
 
+export interface KarmaEvaluationTelemetry {
+  mode: KarmaEvaluatorMode;
+  outcome: KarmaEvaluationOutcome;
+  sidecarVariant: string | null;
+  sidecarConfidence: number | null;
+  sidecarSeverity: KarmaSeverity | null;
+  sidecarCategory: KarmaCategory | null;
+  sidecarLatencyMs: number | null;
+  remoteToxic: boolean | null;
+  remoteConfidence: number | null;
+  remoteSeverity: KarmaSeverity | null;
+  remoteCategory: KarmaCategory | null;
+}
+
+export interface KarmaEvaluationDetailedResult {
+  result: KarmaEvaluationResult;
+  telemetry: KarmaEvaluationTelemetry | null;
+}
+
 export interface KarmaEvaluator {
   evaluate(request: KarmaEvaluationRequest): Promise<KarmaEvaluationResult>;
+  evaluateWithDetails?(
+    request: KarmaEvaluationRequest,
+  ): Promise<KarmaEvaluationDetailedResult>;
 }
 
 export interface KarmaEvaluatorConfig {
@@ -331,8 +358,51 @@ interface ParsedSidecarResponse {
   confidence: number;
   severity: KarmaSeverity | null;
   category: KarmaCategory;
+  rawCategory: KarmaCategory | null;
   latencyMs?: number | undefined;
   variant?: string | undefined;
+}
+
+interface OpenRouterEvaluationDetails {
+  result: KarmaEvaluationResult;
+  remoteToxic: boolean | null;
+  remoteConfidence: number | null;
+  remoteSeverity: KarmaSeverity | null;
+  remoteCategory: KarmaCategory | null;
+}
+
+const FAILED_OPENROUTER_RESULT: OpenRouterEvaluationDetails = {
+  result: { toxic: false },
+  remoteToxic: null,
+  remoteConfidence: null,
+  remoteSeverity: null,
+  remoteCategory: null,
+};
+
+const EMPTY_SIDECAR_TELEMETRY = {
+  sidecarVariant: null,
+  sidecarConfidence: null,
+  sidecarSeverity: null,
+  sidecarCategory: null,
+  sidecarLatencyMs: null,
+} as const;
+
+const EMPTY_REMOTE_TELEMETRY = {
+  remoteToxic: null,
+  remoteConfidence: null,
+  remoteSeverity: null,
+  remoteCategory: null,
+} as const;
+
+function buildSidecarTelemetry(local: ParsedSidecarResponse | null) {
+  if (!local) return EMPTY_SIDECAR_TELEMETRY;
+  return {
+    sidecarVariant: local.variant ?? null,
+    sidecarConfidence: local.confidence,
+    sidecarSeverity: local.severity,
+    sidecarCategory: local.rawCategory,
+    sidecarLatencyMs: local.latencyMs ?? null,
+  };
 }
 
 async function evaluateViaSidecar(params: {
@@ -387,17 +457,18 @@ async function evaluateViaSidecar(params: {
     VALID_SEVERITIES.has(payload.severity as KarmaSeverity)
       ? (payload.severity as KarmaSeverity)
       : null;
-  const category: KarmaCategory =
+  const rawCategory: KarmaCategory | null =
     typeof payload.category === "string" &&
     VALID_CATEGORIES.has(payload.category as KarmaCategory)
       ? (payload.category as KarmaCategory)
-      : "insult";
+      : null;
 
   return {
     toxic: payload.toxic,
     confidence: payload.confidence,
     severity,
-    category,
+    category: rawCategory ?? "insult",
+    rawCategory,
     latencyMs:
       typeof payload.latencyMs === "number" &&
       Number.isFinite(payload.latencyMs)
@@ -415,7 +486,7 @@ async function evaluateViaOpenRouter(params: {
   request: KarmaEvaluationRequest;
   fetchFn: typeof fetch;
   logger?: Logger | undefined;
-}): Promise<KarmaEvaluationResult> {
+}): Promise<OpenRouterEvaluationDetails> {
   const payload = await postJson({
     url: OPENROUTER_DECISIONS_URL,
     headers: { Authorization: `Bearer ${params.apiKey}` },
@@ -431,14 +502,14 @@ async function evaluateViaOpenRouter(params: {
     extraLogFields: { model: params.model },
   });
   if (payload === null) {
-    return { toxic: false };
+    return FAILED_OPENROUTER_RESULT;
   }
 
   if (!isRecord(payload) || !isRecord(payload.answers)) {
     params.logger?.warn("karma_decision_malformed_payload", {
       model: params.model,
     });
-    return { toxic: false };
+    return FAILED_OPENROUTER_RESULT;
   }
 
   const {
@@ -453,7 +524,7 @@ async function evaluateViaOpenRouter(params: {
     )
   ) {
     params.logger?.warn("karma_decision_refusal", { model: params.model });
-    return { toxic: false };
+    return FAILED_OPENROUTER_RESULT;
   }
 
   if (
@@ -464,8 +535,23 @@ async function evaluateViaOpenRouter(params: {
     params.logger?.warn("karma_decision_invalid_directed_answer", {
       model: params.model,
     });
-    return { toxic: false };
+    return FAILED_OPENROUTER_RESULT;
   }
+
+  const rawSeverity: KarmaSeverity | null =
+    isRecord(severityAnswer) &&
+    severityAnswer.type === "choice" &&
+    typeof severityAnswer.choice === "string" &&
+    VALID_SEVERITIES.has(severityAnswer.choice as KarmaSeverity)
+      ? (severityAnswer.choice as KarmaSeverity)
+      : null;
+  const rawCategory: KarmaCategory | null =
+    isRecord(categoryAnswer) &&
+    categoryAnswer.type === "choice" &&
+    typeof categoryAnswer.choice === "string" &&
+    VALID_CATEGORIES.has(categoryAnswer.choice as KarmaCategory)
+      ? (categoryAnswer.choice as KarmaCategory)
+      : null;
 
   if (
     directedAnswer.noul < params.confidenceThreshold / 100 ||
@@ -475,25 +561,29 @@ async function evaluateViaOpenRouter(params: {
       (typeof severityAnswer.confidence !== "number" ||
         !Number.isFinite(severityAnswer.confidence) ||
         severityAnswer.confidence < MIN_CHOICE_CONFIDENCE)) ||
-    typeof severityAnswer.choice !== "string" ||
-    !VALID_SEVERITIES.has(severityAnswer.choice as KarmaSeverity)
+    rawSeverity === null
   ) {
-    return { toxic: false };
+    return {
+      result: { toxic: false },
+      remoteToxic: false,
+      remoteConfidence: directedAnswer.noul,
+      remoteSeverity: rawSeverity,
+      remoteCategory: rawCategory,
+    };
   }
 
-  const category: KarmaCategory =
-    isRecord(categoryAnswer) &&
-    categoryAnswer.type === "choice" &&
-    typeof categoryAnswer.choice === "string" &&
-    VALID_CATEGORIES.has(categoryAnswer.choice as KarmaCategory)
-      ? (categoryAnswer.choice as KarmaCategory)
-      : "insult";
-
+  const category: KarmaCategory = rawCategory ?? "insult";
   return {
-    toxic: true,
-    severity: severityAnswer.choice as KarmaSeverity,
-    category,
-    confidence: directedAnswer.noul,
+    result: {
+      toxic: true,
+      severity: rawSeverity,
+      category,
+      confidence: directedAnswer.noul,
+    },
+    remoteToxic: true,
+    remoteConfidence: directedAnswer.noul,
+    remoteSeverity: rawSeverity,
+    remoteCategory: category,
   };
 }
 
@@ -515,90 +605,146 @@ export function createKarmaEvaluator(
   );
   const logger = config.logger;
 
-  return {
-    async evaluate(
-      request: KarmaEvaluationRequest,
-    ): Promise<KarmaEvaluationResult> {
-      if (request.triggerMessage.trim().length === 0) {
-        return { toxic: false };
-      }
+  const evaluateWithDetails = async (
+    request: KarmaEvaluationRequest,
+  ): Promise<KarmaEvaluationDetailedResult> => {
+    if (request.triggerMessage.trim().length === 0) {
+      return { result: { toxic: false }, telemetry: null };
+    }
 
-      const dynamicSettings = config.getSettings?.();
-      const model =
-        (dynamicSettings?.model ?? config.model)?.trim() || DEFAULT_KARMA_MODEL;
-      const confidenceThreshold = clampThreshold(
-        dynamicSettings?.confidenceThreshold ?? config.confidenceThreshold,
-        DEFAULT_CONFIDENCE_THRESHOLD,
-        MIN_CONFIDENCE_THRESHOLD,
-        MAX_CONFIDENCE_THRESHOLD,
-      );
+    const dynamicSettings = config.getSettings?.();
+    const model =
+      (dynamicSettings?.model ?? config.model)?.trim() || DEFAULT_KARMA_MODEL;
+    const confidenceThreshold = clampThreshold(
+      dynamicSettings?.confidenceThreshold ?? config.confidenceThreshold,
+      DEFAULT_CONFIDENCE_THRESHOLD,
+      MIN_CONFIDENCE_THRESHOLD,
+      MAX_CONFIDENCE_THRESHOLD,
+    );
 
-      if (mode === "local") {
-        if (!sidecarUrl) {
-          logger?.warn("karma_sidecar_not_configured", { mode });
-          return { toxic: false };
-        }
-        const local = await evaluateViaSidecar({
-          sidecarUrl,
-          timeoutMs: sidecarTimeoutMs,
-          request,
-          confidenceThreshold,
-          fetchFn,
-          logger,
-        });
-        if (
-          !local ||
-          !local.toxic ||
-          local.confidence < confidenceThreshold / 100 ||
-          local.severity === null
-        ) {
-          return { toxic: false };
-        }
+    if (mode === "local") {
+      if (!sidecarUrl) {
+        logger?.warn("karma_sidecar_not_configured", { mode });
         return {
+          result: { toxic: false },
+          telemetry: {
+            mode,
+            outcome: "local_only",
+            ...EMPTY_SIDECAR_TELEMETRY,
+            ...EMPTY_REMOTE_TELEMETRY,
+          },
+        };
+      }
+      const local = await evaluateViaSidecar({
+        sidecarUrl,
+        timeoutMs: sidecarTimeoutMs,
+        request,
+        confidenceThreshold,
+        fetchFn,
+        logger,
+      });
+      const telemetry: KarmaEvaluationTelemetry = {
+        mode,
+        outcome: "local_only",
+        ...buildSidecarTelemetry(local),
+        ...EMPTY_REMOTE_TELEMETRY,
+      };
+      if (
+        !local ||
+        !local.toxic ||
+        local.confidence < confidenceThreshold / 100 ||
+        local.severity === null
+      ) {
+        return { result: { toxic: false }, telemetry };
+      }
+      return {
+        result: {
           toxic: true,
           severity: local.severity,
           category: local.category,
           confidence: local.confidence,
-        };
-      }
+        },
+        telemetry,
+      };
+    }
 
-      if (mode === "hybrid" && sidecarUrl) {
-        const local = await evaluateViaSidecar({
-          sidecarUrl,
-          timeoutMs: sidecarTimeoutMs,
-          request,
-          confidenceThreshold,
-          fetchFn,
-          logger,
-        });
-        if (local !== null) {
-          const skip = local.confidence < gateThreshold / 100;
-          logger?.info(
-            skip ? "karma_sidecar_gate_skipped" : "karma_sidecar_escalated",
-            {
-              confidence: local.confidence,
-              gateThreshold,
-              latencyMs: local.latencyMs,
-              variant: local.variant,
-            },
-          );
-          if (skip) {
-            return { toxic: false };
-          }
-        } else {
-          logger?.warn("karma_sidecar_fallback", { model });
-        }
-      }
+    let outcome: KarmaEvaluationOutcome = "remote_only";
+    let sidecarTelemetry = EMPTY_SIDECAR_TELEMETRY as {
+      sidecarVariant: string | null;
+      sidecarConfidence: number | null;
+      sidecarSeverity: KarmaSeverity | null;
+      sidecarCategory: KarmaCategory | null;
+      sidecarLatencyMs: number | null;
+    };
 
-      return evaluateViaOpenRouter({
-        apiKey: config.apiKey,
-        model,
-        confidenceThreshold,
-        timeoutMs,
+    if (mode === "hybrid" && sidecarUrl) {
+      const local = await evaluateViaSidecar({
+        sidecarUrl,
+        timeoutMs: sidecarTimeoutMs,
         request,
+        confidenceThreshold,
         fetchFn,
         logger,
       });
+      if (local !== null) {
+        const skip = local.confidence < gateThreshold / 100;
+        logger?.info(
+          skip ? "karma_sidecar_gate_skipped" : "karma_sidecar_escalated",
+          {
+            confidence: local.confidence,
+            gateThreshold,
+            latencyMs: local.latencyMs,
+            variant: local.variant,
+          },
+        );
+        sidecarTelemetry = buildSidecarTelemetry(local);
+        if (skip) {
+          return {
+            result: { toxic: false },
+            telemetry: {
+              mode,
+              outcome: "gate_skipped",
+              ...sidecarTelemetry,
+              ...EMPTY_REMOTE_TELEMETRY,
+            },
+          };
+        }
+        outcome = "escalated";
+      } else {
+        logger?.warn("karma_sidecar_fallback", { model });
+        outcome = "sidecar_fallback";
+      }
+    }
+
+    const remote = await evaluateViaOpenRouter({
+      apiKey: config.apiKey,
+      model,
+      confidenceThreshold,
+      timeoutMs,
+      request,
+      fetchFn,
+      logger,
+    });
+    return {
+      result: remote.result,
+      telemetry: {
+        mode,
+        outcome,
+        ...sidecarTelemetry,
+        remoteToxic: remote.remoteToxic,
+        remoteConfidence: remote.remoteConfidence,
+        remoteSeverity: remote.remoteSeverity,
+        remoteCategory: remote.remoteCategory,
+      },
+    };
+  };
+
+  return {
+    evaluateWithDetails,
+    async evaluate(
+      request: KarmaEvaluationRequest,
+    ): Promise<KarmaEvaluationResult> {
+      return (await evaluateWithDetails(request)).result;
     },
   };
 }

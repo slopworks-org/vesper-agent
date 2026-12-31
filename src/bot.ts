@@ -414,6 +414,7 @@ function scheduleKarmaEvaluation(
   runtime: BotRuntime,
   params: {
     threadKey: string;
+    telegramMessageId?: number | undefined;
     senderId: number | undefined;
     senderName: string;
     botUsername: string | undefined;
@@ -444,13 +445,33 @@ function scheduleKarmaEvaluation(
   void runtime.trackTask(
     (async () => {
       try {
-        const result = await karmaEvaluator.evaluate({
+        const evalReq = {
           botUsername: params.botUsername,
           botAliases,
           senderName: params.senderName,
           triggerMessage: trimmedTrigger,
           recentContext,
-        });
+        };
+        const { result, telemetry } = karmaEvaluator.evaluateWithDetails
+          ? await karmaEvaluator.evaluateWithDetails(evalReq)
+          : { result: await karmaEvaluator.evaluate(evalReq), telemetry: null };
+        if (telemetry !== null) {
+          try {
+            karmaStore.recordEvaluationLog(
+              {
+                threadKey: params.threadKey,
+                telegramMessageId: params.telegramMessageId,
+                userId: senderId,
+                senderName: params.senderName,
+                messageExcerpt: trimmedTrigger,
+                ...telemetry,
+              },
+              runtime.options.karmaNowMs?.(),
+            );
+          } catch (error) {
+            logger?.warn("karma_evaluation_log_failed", serializeError(error));
+          }
+        }
         if (
           !result.toxic ||
           !isKarmaApplicableSender(runtime.options, senderId)
@@ -2219,6 +2240,7 @@ interface UnpreparedBatchState {
   deferredVoiceReplies: PendingDeferredVoiceReply[];
   createdAtMs: number;
   rawTriggerTexts: string[];
+  karmaTelegramMessageId: number | undefined;
   karmaSenderId: number | undefined;
   karmaSenderName: string | undefined;
   karmaBotUsername: string | undefined;
@@ -2233,6 +2255,7 @@ function createEmptyUnpreparedBatch(): UnpreparedBatchState {
     deferredVoiceReplies: [],
     createdAtMs: 0,
     rawTriggerTexts: [],
+    karmaTelegramMessageId: undefined,
     karmaSenderId: undefined,
     karmaSenderName: undefined,
     karmaBotUsername: undefined,
@@ -2261,6 +2284,7 @@ function scheduleBatchKarmaEvaluation(
   );
   scheduleKarmaEvaluation(runtime, {
     threadKey,
+    telegramMessageId: batch.karmaTelegramMessageId,
     senderId: batch.karmaSenderId,
     senderName: batch.karmaSenderName,
     botUsername: batch.karmaBotUsername,
@@ -4422,6 +4446,7 @@ async function runThreadTurn(
       if (info.rawTriggerText.trim().length > 0) {
         prep.rawTriggerTexts.push(info.rawTriggerText);
       }
+      prep.karmaTelegramMessageId = info.replyTargetMessageId;
       prep.karmaSenderId = info.senderId;
       prep.karmaSenderName = info.senderName;
       prep.karmaBotUsername = info.botUsername;

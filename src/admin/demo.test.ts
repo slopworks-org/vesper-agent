@@ -276,6 +276,16 @@ describe("startDemoAdminServer", () => {
     expect(emptyKarma.body).toEqual({
       summary: state.karmaSummary,
       users: [],
+      evaluationSummary: {
+        totalCount: 0,
+        gateSkippedCount: 0,
+        gateSkippedRate: 0,
+        escalatedCount: 0,
+        localOnlyCount: 0,
+        remoteOnlyCount: 0,
+        sidecarFallbackCount: 0,
+        remoteToxicCount: 0,
+      },
     });
 
     const emptyMcp = await getJson("/api/mcp/servers");

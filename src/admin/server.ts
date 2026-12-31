@@ -839,6 +839,7 @@ export async function createAdminServer(
       const payload: AdminKarmaListResponse = {
         summary: karmaStore.getSummary(policy, nowMs),
         users: karmaStore.listUsers(policy, { nowMs }),
+        evaluationSummary: karmaStore.getEvaluationLogSummary(),
       };
       return jsonResponse(payload);
     }

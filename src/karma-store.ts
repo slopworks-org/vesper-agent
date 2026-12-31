@@ -10,6 +10,22 @@ export type KarmaSeverity = "mild" | "moderate" | "severe";
 export type KarmaCategory = "insult" | "harassment" | "provocation";
 export type KarmaEventKind =
   "offense" | "cliff" | "admin_adjust" | "admin_reset" | "admin_unblock";
+export type KarmaEvaluatorMode = "remote" | "hybrid" | "local";
+export type KarmaEvaluationOutcome =
+  | "gate_skipped"
+  | "escalated"
+  | "local_only"
+  | "remote_only"
+  | "sidecar_fallback";
+
+export const DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS = 100_000;
+export const DEFAULT_MAX_OTHER_EVAL_LOGS = 50_000;
+
+export interface KarmaStoreOptions {
+  maxEvalLogs?: number | undefined;
+  maxGateSkippedEvalLogs?: number | undefined;
+  maxOtherEvalLogs?: number | undefined;
+}
 
 export interface KarmaPolicy {
   warningThreshold: number; // default 35
@@ -75,6 +91,57 @@ export interface KarmaSummary {
   blockedCount: number;
 }
 
+export interface KarmaEvaluationLogInput {
+  threadKey: string;
+  telegramMessageId?: number | null | undefined;
+  userId: number;
+  senderName?: string | null | undefined;
+  messageExcerpt?: string | null | undefined;
+  mode: KarmaEvaluatorMode;
+  sidecarVariant?: string | null | undefined;
+  sidecarConfidence?: number | null | undefined;
+  sidecarSeverity?: KarmaSeverity | null | undefined;
+  sidecarCategory?: KarmaCategory | null | undefined;
+  sidecarLatencyMs?: number | null | undefined;
+  outcome: KarmaEvaluationOutcome;
+  remoteToxic?: boolean | null | undefined;
+  remoteConfidence?: number | null | undefined;
+  remoteSeverity?: KarmaSeverity | null | undefined;
+  remoteCategory?: KarmaCategory | null | undefined;
+}
+
+export interface KarmaEvaluationLogRecord {
+  id: number;
+  createdAt: number;
+  threadKey: string;
+  telegramMessageId: number | null;
+  userId: number;
+  senderName: string | null;
+  messageExcerpt: string | null;
+  mode: KarmaEvaluatorMode;
+  sidecarVariant: string | null;
+  sidecarConfidence: number | null;
+  sidecarSeverity: KarmaSeverity | null;
+  sidecarCategory: KarmaCategory | null;
+  sidecarLatencyMs: number | null;
+  outcome: KarmaEvaluationOutcome;
+  remoteToxic: boolean | null;
+  remoteConfidence: number | null;
+  remoteSeverity: KarmaSeverity | null;
+  remoteCategory: KarmaCategory | null;
+}
+
+export interface KarmaEvaluationLogSummary {
+  totalCount: number;
+  gateSkippedCount: number;
+  gateSkippedRate: number;
+  escalatedCount: number;
+  localOnlyCount: number;
+  remoteOnlyCount: number;
+  sidecarFallbackCount: number;
+  remoteToxicCount: number;
+}
+
 export type KarmaReplyDecision =
   | { allowed: false; reason: "blocked"; state: KarmaUserState }
   | {
@@ -119,6 +186,57 @@ interface KarmaEventRow {
   excerpt: string | null;
   created_at: number;
 }
+
+interface KarmaEvaluationLogRow {
+  id: number;
+  created_at: number;
+  thread_key: string;
+  telegram_message_id: number | null;
+  user_id: number;
+  sender_name: string | null;
+  message_excerpt: string | null;
+  mode: KarmaEvaluatorMode;
+  sidecar_variant: string | null;
+  sidecar_confidence: number | null;
+  sidecar_severity: KarmaSeverity | null;
+  sidecar_category: KarmaCategory | null;
+  sidecar_latency_ms: number | null;
+  outcome: KarmaEvaluationOutcome;
+  remote_toxic: number | null;
+  remote_confidence: number | null;
+  remote_severity: KarmaSeverity | null;
+  remote_category: KarmaCategory | null;
+}
+
+interface KarmaEvaluationLogSummaryRow {
+  total_count: number;
+  gate_skipped_count: number;
+  escalated_count: number;
+  local_only_count: number;
+  remote_only_count: number;
+  sidecar_fallback_count: number;
+  remote_toxic_count: number;
+}
+
+type InsertEvaluationLogParams = [
+  number,
+  string,
+  number | null,
+  number,
+  string | null,
+  string | null,
+  KarmaEvaluatorMode,
+  string | null,
+  number | null,
+  KarmaSeverity | null,
+  KarmaCategory | null,
+  number | null,
+  KarmaEvaluationOutcome,
+  number | null,
+  number | null,
+  KarmaSeverity | null,
+  KarmaCategory | null,
+];
 
 interface RecordKarmaEventInput {
   userId: number;
@@ -168,7 +286,11 @@ const MINUTE_MS = 60_000;
 const REPEAT_WINDOW_DAYS = 7;
 const STRIKE_DECAY_DAYS = 60;
 const MAX_EXCERPT_CODE_POINTS = 200;
+const MAX_EVAL_EXCERPT_CODE_POINTS = 240;
+const MAX_EVAL_SENDER_NAME_CODE_POINTS = 120;
+const MAX_EVAL_VARIANT_CODE_POINTS = 120;
 const DEFAULT_EVENT_LIMIT = 50;
+const DEFAULT_EVAL_LOG_LIMIT = 50;
 
 const roundScore = (v: number): number => Math.round(v * 10) / 10;
 const clampScore = (v: number): number =>
@@ -185,6 +307,41 @@ function truncateExcerpt(excerpt: string | undefined): string | null {
   return trimmed === null
     ? null
     : truncateCodePoints(trimmed, MAX_EXCERPT_CODE_POINTS);
+}
+
+function sanitizeLogText(
+  value: string | null | undefined,
+  maxCodePoints: number,
+): string | null {
+  if (value === null || value === undefined) return null;
+  const cleaned = value
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length === 0
+    ? null
+    : truncateCodePoints(cleaned, maxCodePoints);
+}
+
+function normalizePositiveMessageId(
+  value: number | null | undefined,
+): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+    ? value
+    : null;
+}
+
+function normalizeLatencyMs(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.round(value))
+    : null;
+}
+
+function normalizeFiniteNumber(
+  value: number | null | undefined,
+): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 function buildDefaultUserState(
@@ -252,6 +409,31 @@ function mapEventRow(row: KarmaEventRow): KarmaEventRecord {
     multiplier: row.multiplier,
     excerpt: row.excerpt,
     createdAt: row.created_at,
+  };
+}
+
+function mapEvaluationLogRow(
+  row: KarmaEvaluationLogRow,
+): KarmaEvaluationLogRecord {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    threadKey: row.thread_key,
+    telegramMessageId: row.telegram_message_id,
+    userId: row.user_id,
+    senderName: row.sender_name,
+    messageExcerpt: row.message_excerpt,
+    mode: row.mode,
+    sidecarVariant: row.sidecar_variant,
+    sidecarConfidence: row.sidecar_confidence,
+    sidecarSeverity: row.sidecar_severity,
+    sidecarCategory: row.sidecar_category,
+    sidecarLatencyMs: row.sidecar_latency_ms,
+    outcome: row.outcome,
+    remoteToxic: row.remote_toxic === null ? null : row.remote_toxic === 1,
+    remoteConfidence: row.remote_confidence,
+    remoteSeverity: row.remote_severity,
+    remoteCategory: row.remote_category,
   };
 }
 
@@ -329,11 +511,29 @@ function computeEffectiveState(
 export class KarmaStore {
   private readonly db: Database;
   private readonly getNowMs: () => number;
+  private readonly maxGateSkippedEvalLogs: number;
+  private readonly maxOtherEvalLogs: number;
   private readonly stmts: ReturnType<KarmaStore["prepareStatements"]>;
 
-  constructor(db: Database, getNowMs: () => number = () => Date.now()) {
+  constructor(
+    db: Database,
+    getNowMs: () => number = () => Date.now(),
+    options?: KarmaStoreOptions,
+  ) {
     this.db = db;
     this.getNowMs = getNowMs;
+    this.maxGateSkippedEvalLogs = clampInt(
+      options?.maxGateSkippedEvalLogs ?? options?.maxEvalLogs,
+      1,
+      Number.MAX_SAFE_INTEGER,
+      DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS,
+    );
+    this.maxOtherEvalLogs = clampInt(
+      options?.maxOtherEvalLogs ?? options?.maxEvalLogs,
+      1,
+      Number.MAX_SAFE_INTEGER,
+      DEFAULT_MAX_OTHER_EVAL_LOGS,
+    );
 
     this.db.run(`
       CREATE TABLE IF NOT EXISTS user_karma (
@@ -366,6 +566,37 @@ export class KarmaStore {
       );
       CREATE INDEX IF NOT EXISTS idx_karma_events_user_created
         ON karma_events(user_id, created_at DESC, id DESC);
+      CREATE TABLE IF NOT EXISTS karma_evaluation_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        thread_key TEXT NOT NULL,
+        telegram_message_id INTEGER,
+        user_id INTEGER NOT NULL,
+        sender_name TEXT,
+        message_excerpt TEXT,
+        mode TEXT NOT NULL,
+        sidecar_variant TEXT,
+        sidecar_confidence REAL,
+        sidecar_severity TEXT,
+        sidecar_category TEXT,
+        sidecar_latency_ms INTEGER,
+        outcome TEXT NOT NULL,
+        remote_toxic INTEGER,
+        remote_confidence REAL,
+        remote_severity TEXT,
+        remote_category TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_created
+        ON karma_evaluation_logs(created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_thread_created
+        ON karma_evaluation_logs(thread_key, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_outcome_created
+        ON karma_evaluation_logs(outcome, created_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_non_skipped_created
+        ON karma_evaluation_logs(created_at DESC, id DESC)
+        WHERE outcome != 'gate_skipped';
+      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_summary
+        ON karma_evaluation_logs(outcome, remote_toxic);
     `);
 
     this.stmts = this.prepareStatements(db);
@@ -417,6 +648,78 @@ export class KarmaStore {
         SELECT * FROM karma_events
         WHERE user_id = ?
         ORDER BY created_at DESC, id DESC LIMIT ?
+      `),
+      insertEvalLog: db.prepare<
+        KarmaEvaluationLogRow,
+        InsertEvaluationLogParams
+      >(`
+        INSERT INTO karma_evaluation_logs (
+          created_at, thread_key, telegram_message_id, user_id, sender_name,
+          message_excerpt, mode, sidecar_variant, sidecar_confidence,
+          sidecar_severity, sidecar_category, sidecar_latency_ms, outcome,
+          remote_toxic, remote_confidence, remote_severity, remote_category
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        RETURNING *
+      `),
+      pruneGateSkippedEvalLogs: db.prepare<never, [number]>(`
+        DELETE FROM karma_evaluation_logs
+        WHERE id IN (
+          SELECT id FROM karma_evaluation_logs
+          WHERE outcome = 'gate_skipped'
+          ORDER BY created_at DESC, id DESC
+          LIMIT -1 OFFSET ?
+        )
+      `),
+      pruneOtherEvalLogs: db.prepare<never, [number]>(`
+        DELETE FROM karma_evaluation_logs
+        WHERE id IN (
+          SELECT id FROM karma_evaluation_logs
+          WHERE outcome != 'gate_skipped'
+          ORDER BY created_at DESC, id DESC
+          LIMIT -1 OFFSET ?
+        )
+      `),
+      listEvalLogsAll: db.prepare<KarmaEvaluationLogRow, [number]>(`
+        SELECT * FROM karma_evaluation_logs
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      `),
+      listEvalLogsByThread: db.prepare<KarmaEvaluationLogRow, [string, number]>(
+        `
+        SELECT * FROM karma_evaluation_logs
+        WHERE thread_key = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      `,
+      ),
+      listEvalLogsByOutcome: db.prepare<
+        KarmaEvaluationLogRow,
+        [KarmaEvaluationOutcome, number]
+      >(`
+        SELECT * FROM karma_evaluation_logs
+        WHERE outcome = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      `),
+      listEvalLogsByThreadAndOutcome: db.prepare<
+        KarmaEvaluationLogRow,
+        [string, KarmaEvaluationOutcome, number]
+      >(`
+        SELECT * FROM karma_evaluation_logs
+        WHERE thread_key = ? AND outcome = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      `),
+      selectEvalLogSummary: db.prepare<KarmaEvaluationLogSummaryRow, []>(`
+        SELECT
+          COUNT(*) AS total_count,
+          COALESCE(SUM(CASE WHEN outcome = 'gate_skipped' THEN 1 ELSE 0 END), 0) AS gate_skipped_count,
+          COALESCE(SUM(CASE WHEN outcome = 'escalated' THEN 1 ELSE 0 END), 0) AS escalated_count,
+          COALESCE(SUM(CASE WHEN outcome = 'local_only' THEN 1 ELSE 0 END), 0) AS local_only_count,
+          COALESCE(SUM(CASE WHEN outcome = 'remote_only' THEN 1 ELSE 0 END), 0) AS remote_only_count,
+          COALESCE(SUM(CASE WHEN outcome = 'sidecar_fallback' THEN 1 ELSE 0 END), 0) AS sidecar_fallback_count,
+          COALESCE(SUM(CASE WHEN remote_toxic = 1 THEN 1 ELSE 0 END), 0) AS remote_toxic_count
+        FROM karma_evaluation_logs
       `),
     };
   }
@@ -878,5 +1181,99 @@ export class KarmaStore {
 
       return this.getUserDetail(input.userId, policy, { nowMs });
     })();
+  }
+
+  recordEvaluationLog(
+    input: KarmaEvaluationLogInput,
+    nowMs: number = this.getNowMs(),
+  ): KarmaEvaluationLogRecord {
+    assertValidUserId(input.userId);
+    const threadKey = input.threadKey.trim();
+    if (!threadKey) {
+      throw new Error("Invalid threadKey: expected a non-empty string.");
+    }
+
+    return this.db.transaction(() => {
+      const inserted = this.stmts.insertEvalLog.get(
+        nowMs,
+        threadKey,
+        normalizePositiveMessageId(input.telegramMessageId),
+        input.userId,
+        sanitizeLogText(input.senderName, MAX_EVAL_SENDER_NAME_CODE_POINTS),
+        sanitizeLogText(input.messageExcerpt, MAX_EVAL_EXCERPT_CODE_POINTS),
+        input.mode,
+        sanitizeLogText(input.sidecarVariant, MAX_EVAL_VARIANT_CODE_POINTS),
+        normalizeFiniteNumber(input.sidecarConfidence),
+        input.sidecarSeverity ?? null,
+        input.sidecarCategory ?? null,
+        normalizeLatencyMs(input.sidecarLatencyMs),
+        input.outcome,
+        input.remoteToxic === true ? 1 : input.remoteToxic === false ? 0 : null,
+        normalizeFiniteNumber(input.remoteConfidence),
+        input.remoteSeverity ?? null,
+        input.remoteCategory ?? null,
+      );
+      if (!inserted) {
+        throw new Error("Failed to insert karma evaluation log row.");
+      }
+
+      if (input.outcome === "gate_skipped") {
+        this.stmts.pruneGateSkippedEvalLogs.run(this.maxGateSkippedEvalLogs);
+      } else {
+        this.stmts.pruneOtherEvalLogs.run(this.maxOtherEvalLogs);
+      }
+
+      return mapEvaluationLogRow(inserted);
+    })();
+  }
+
+  listEvaluationLogs(options?: {
+    limit?: number | undefined;
+    threadKey?: string | undefined;
+    outcome?: KarmaEvaluationOutcome | undefined;
+  }): KarmaEvaluationLogRecord[] {
+    const limit = clampInt(
+      options?.limit,
+      0,
+      Math.min(
+        Number.MAX_SAFE_INTEGER,
+        this.maxGateSkippedEvalLogs + this.maxOtherEvalLogs,
+      ),
+      DEFAULT_EVAL_LOG_LIMIT,
+    );
+    if (limit === 0) return [];
+
+    const threadKey = normalizeOptionalText(options?.threadKey);
+    const outcome = options?.outcome;
+
+    const rows =
+      threadKey !== null
+        ? outcome !== undefined
+          ? this.stmts.listEvalLogsByThreadAndOutcome.all(
+              threadKey,
+              outcome,
+              limit,
+            )
+          : this.stmts.listEvalLogsByThread.all(threadKey, limit)
+        : outcome !== undefined
+          ? this.stmts.listEvalLogsByOutcome.all(outcome, limit)
+          : this.stmts.listEvalLogsAll.all(limit);
+    return rows.map(mapEvaluationLogRow);
+  }
+
+  getEvaluationLogSummary(): KarmaEvaluationLogSummary {
+    const row = this.stmts.selectEvalLogSummary.get();
+    const totalCount = row?.total_count ?? 0;
+    const gateSkippedCount = row?.gate_skipped_count ?? 0;
+    return {
+      totalCount,
+      gateSkippedCount,
+      gateSkippedRate: totalCount > 0 ? gateSkippedCount / totalCount : 0,
+      escalatedCount: row?.escalated_count ?? 0,
+      localOnlyCount: row?.local_only_count ?? 0,
+      remoteOnlyCount: row?.remote_only_count ?? 0,
+      sidecarFallbackCount: row?.sidecar_fallback_count ?? 0,
+      remoteToxicCount: row?.remote_toxic_count ?? 0,
+    };
   }
 }

@@ -3,7 +3,9 @@ import {
   createKarmaEvaluator,
   DEFAULT_KARMA_MODEL,
   type KarmaContextEntry,
+  type KarmaEvaluationDetailedResult,
   type KarmaEvaluationRequest,
+  type KarmaEvaluationTelemetry,
   OPENROUTER_DECISIONS_URL,
 } from "./karma-evaluator.ts";
 import { createLogger, type LogRecord } from "./log.ts";
@@ -732,5 +734,395 @@ describe("createKarmaEvaluator", () => {
     expect(secondHeader.length).toBeLessThanOrEqual(
       "Bot aliases: ".length + 300,
     );
+  });
+
+  test("evaluateWithDetails reports telemetry across all modes and outcomes", async () => {
+    // 1. Empty triggerMessage returns telemetry: null
+    const emptyEval = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "remote",
+      fetchFn: (async () => {
+        throw new Error("Should not fetch");
+      }) as unknown as typeof fetch,
+    });
+    const emptyDetailed: KarmaEvaluationDetailedResult =
+      await emptyEval.evaluateWithDetails!(req("   "));
+    expect(emptyDetailed).toEqual({
+      result: { toxic: false },
+      telemetry: null,
+    });
+
+    // 2. Local mode: toxic, non-toxic with missing/none category -> null, sidecar failure, missing sidecarUrl
+    let localStep = 0;
+    const localEval = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: SIDECAR_BASE,
+      mode: "local",
+      fetchFn: (async () => {
+        localStep += 1;
+        if (localStep === 1) {
+          return sidecarResp({
+            toxic: true,
+            confidence: 0.88,
+            severity: "moderate",
+            category: "harassment",
+            latencyMs: 17,
+            variant: "rumodernbert-base",
+          });
+        }
+        if (localStep === 2) {
+          return sidecarResp({
+            toxic: false,
+            confidence: 0.12,
+            severity: null,
+            category: "none",
+            latencyMs: 15,
+            variant: "rumodernbert-base",
+          });
+        }
+        if (localStep === 3) {
+          return sidecarResp({
+            toxic: true,
+            confidence: 0.9,
+            severity: "mild",
+            category: null,
+            latencyMs: 19,
+            variant: "rumodernbert-base",
+          });
+        }
+        return jsonResp({ error: "boom" }, 500);
+      }) as unknown as typeof fetch,
+    });
+
+    const localToxic = await localEval.evaluateWithDetails!(req("msg1"));
+    const localToxicTelemetry: KarmaEvaluationTelemetry | null =
+      localToxic.telemetry;
+    expect(localToxicTelemetry).toEqual({
+      mode: "local",
+      outcome: "local_only",
+      sidecarVariant: "rumodernbert-base",
+      sidecarConfidence: 0.88,
+      sidecarSeverity: "moderate",
+      sidecarCategory: "harassment",
+      sidecarLatencyMs: 17,
+      remoteToxic: null,
+      remoteConfidence: null,
+      remoteSeverity: null,
+      remoteCategory: null,
+    });
+    expect(localToxic.result).toEqual({
+      toxic: true,
+      severity: "moderate",
+      category: "harassment",
+      confidence: 0.88,
+    });
+    expect(await localEval.evaluateWithDetails!(req("msg2"))).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "local",
+        outcome: "local_only",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.12,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: 15,
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+    expect(await localEval.evaluateWithDetails!(req("msg3"))).toEqual({
+      result: {
+        toxic: true,
+        severity: "mild",
+        category: "insult",
+        confidence: 0.9,
+      },
+      telemetry: {
+        mode: "local",
+        outcome: "local_only",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.9,
+        sidecarSeverity: "mild",
+        sidecarCategory: null,
+        sidecarLatencyMs: 19,
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+    expect(await localEval.evaluateWithDetails!(req("msg4"))).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "local",
+        outcome: "local_only",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: null,
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+
+    const localUnconfigured = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "local",
+      fetchFn: (async () => {
+        throw new Error("Should not fetch");
+      }) as unknown as typeof fetch,
+    });
+    expect(await localUnconfigured.evaluateWithDetails!(req("msg"))).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "local",
+        outcome: "local_only",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: null,
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+
+    // 3. Hybrid gate_skipped
+    const hybridSkipCalls: string[] = [];
+    const hybridSkipEval = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: SIDECAR_BASE,
+      mode: "hybrid",
+      gateThreshold: 25,
+      fetchFn: (async (input) => {
+        hybridSkipCalls.push(String(input));
+        return sidecarResp({
+          toxic: false,
+          confidence: 0.08,
+          severity: null,
+          category: "none",
+          latencyMs: 12,
+          variant: "rumodernbert-base",
+        });
+      }) as typeof fetch,
+    });
+    expect(await hybridSkipEval.evaluateWithDetails!(req("clean"))).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "hybrid",
+        outcome: "gate_skipped",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.08,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: 12,
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+    expect(hybridSkipCalls).toEqual([SIDECAR_EVAL_URL]);
+
+    // 4. Hybrid escalated: toxic, non-toxic, and remote HTTP error
+    let escalatedStep = 0;
+    const hybridEscalatedEval = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: SIDECAR_BASE,
+      mode: "hybrid",
+      gateThreshold: 25,
+      fetchFn: (async (input) => {
+        if (String(input) === SIDECAR_EVAL_URL) {
+          return sidecarResp({
+            toxic: true,
+            confidence: 0.55,
+            severity: "mild",
+            category: "provocation",
+            latencyMs: 22,
+            variant: "rumodernbert-base",
+          });
+        }
+        escalatedStep += 1;
+        if (escalatedStep === 1) {
+          return decisionResp(0.86, "severe", "none", 0.9);
+        }
+        if (escalatedStep === 2) {
+          return decisionResp(0.32, "mild", "provocation", 0.7);
+        }
+        return new Response("upstream error", { status: 502 });
+      }) as typeof fetch,
+    });
+    expect(
+      await hybridEscalatedEval.evaluateWithDetails!(req("toxic")),
+    ).toEqual({
+      result: {
+        toxic: true,
+        severity: "severe",
+        category: "insult",
+        confidence: 0.86,
+      },
+      telemetry: {
+        mode: "hybrid",
+        outcome: "escalated",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.55,
+        sidecarSeverity: "mild",
+        sidecarCategory: "provocation",
+        sidecarLatencyMs: 22,
+        remoteToxic: true,
+        remoteConfidence: 0.86,
+        remoteSeverity: "severe",
+        remoteCategory: "insult",
+      },
+    });
+    expect(
+      await hybridEscalatedEval.evaluateWithDetails!(req("false-pos")),
+    ).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "hybrid",
+        outcome: "escalated",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.55,
+        sidecarSeverity: "mild",
+        sidecarCategory: "provocation",
+        sidecarLatencyMs: 22,
+        remoteToxic: false,
+        remoteConfidence: 0.32,
+        remoteSeverity: "mild",
+        remoteCategory: "provocation",
+      },
+    });
+    expect(
+      await hybridEscalatedEval.evaluateWithDetails!(req("remote-err")),
+    ).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "hybrid",
+        outcome: "escalated",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.55,
+        sidecarSeverity: "mild",
+        sidecarCategory: "provocation",
+        sidecarLatencyMs: 22,
+        remoteToxic: null,
+        remoteConfidence: null,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+
+    // 5. Hybrid sidecar_fallback
+    const fallbackEval = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl: SIDECAR_BASE,
+      mode: "hybrid",
+      fetchFn: (async (input) =>
+        String(input) === SIDECAR_EVAL_URL
+          ? jsonResp({ status: "loading" }, 503)
+          : decisionResp(0.92, "moderate", "insult", 0.9)) as typeof fetch,
+    });
+    expect(await fallbackEval.evaluateWithDetails!(req("fallback"))).toEqual({
+      result: {
+        toxic: true,
+        severity: "moderate",
+        category: "insult",
+        confidence: 0.92,
+      },
+      telemetry: {
+        mode: "hybrid",
+        outcome: "sidecar_fallback",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: null,
+        remoteToxic: true,
+        remoteConfidence: 0.92,
+        remoteSeverity: "moderate",
+        remoteCategory: "insult",
+      },
+    });
+
+    // 6. Hybrid without sidecarUrl -> remote_only
+    const hybridNoSidecar = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "hybrid",
+      fetchFn: (async () =>
+        decisionResp(0.15, "none", "none")) as unknown as typeof fetch,
+    });
+    expect(await hybridNoSidecar.evaluateWithDetails!(req("hi"))).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "hybrid",
+        outcome: "remote_only",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: null,
+        remoteToxic: false,
+        remoteConfidence: 0.15,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
+
+    // 7. Remote mode -> remote_only (toxic + non-toxic)
+    let remoteStep = 0;
+    const remoteEval = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      mode: "remote",
+      fetchFn: (async () => {
+        remoteStep += 1;
+        return remoteStep === 1
+          ? decisionResp(0.84, "mild", "provocation", 0.85)
+          : decisionResp(0.2, "none", "none");
+      }) as unknown as typeof fetch,
+    });
+    expect(await remoteEval.evaluateWithDetails!(req("r1"))).toEqual({
+      result: {
+        toxic: true,
+        severity: "mild",
+        category: "provocation",
+        confidence: 0.84,
+      },
+      telemetry: {
+        mode: "remote",
+        outcome: "remote_only",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: null,
+        remoteToxic: true,
+        remoteConfidence: 0.84,
+        remoteSeverity: "mild",
+        remoteCategory: "provocation",
+      },
+    });
+    expect(await remoteEval.evaluateWithDetails!(req("r2"))).toEqual({
+      result: { toxic: false },
+      telemetry: {
+        mode: "remote",
+        outcome: "remote_only",
+        sidecarVariant: null,
+        sidecarConfidence: null,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: null,
+        remoteToxic: false,
+        remoteConfidence: 0.2,
+        remoteSeverity: null,
+        remoteCategory: null,
+      },
+    });
   });
 });

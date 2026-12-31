@@ -783,10 +783,86 @@ describe("createAdminServer", () => {
       blockedCount: 1,
     });
 
+    karmaStore.recordEvaluationLog(
+      {
+        threadKey: "-100:1",
+        telegramMessageId: 10,
+        userId: 101_001,
+        senderName: "Alice",
+        messageExcerpt: "normal chat",
+        mode: "hybrid",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.08,
+        sidecarSeverity: null,
+        sidecarCategory: null,
+        sidecarLatencyMs: 14,
+        outcome: "gate_skipped",
+      },
+      fixedNow - 4_000,
+    );
+    karmaStore.recordEvaluationLog(
+      {
+        threadKey: "-100:1",
+        telegramMessageId: 11,
+        userId: 303_003,
+        senderName: "Mallory",
+        messageExcerpt: "abusive text",
+        mode: "hybrid",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.62,
+        sidecarSeverity: "severe",
+        sidecarCategory: "harassment",
+        sidecarLatencyMs: 22,
+        outcome: "escalated",
+        remoteToxic: true,
+        remoteConfidence: 0.95,
+        remoteSeverity: "severe",
+        remoteCategory: "harassment",
+      },
+      fixedNow - 3_000,
+    );
+    karmaStore.recordEvaluationLog(
+      {
+        threadKey: "-100:1",
+        telegramMessageId: 12,
+        userId: 202_002,
+        senderName: "Bob",
+        messageExcerpt: "borderline joke",
+        mode: "remote",
+        outcome: "remote_only",
+        remoteToxic: false,
+        remoteConfidence: 0.21,
+      },
+      fixedNow - 2_000,
+    );
+    karmaStore.recordEvaluationLog(
+      {
+        threadKey: "-100:1",
+        telegramMessageId: 13,
+        userId: 101_001,
+        senderName: "Alice",
+        messageExcerpt: "another normal chat",
+        mode: "hybrid",
+        sidecarConfidence: 0.05,
+        outcome: "gate_skipped",
+      },
+      fixedNow - 1_000,
+    );
+
     const list = await apiJson<AdminKarmaListResponse>("/api/karma");
     expect(list.status).toBe(200);
     expect(list.body.summary).toEqual(state.body.karmaSummary);
     expect(list.body.users.map((u) => u.userId)).toEqual([303_003, 202_002]);
+    expect(list.body.evaluationSummary).toEqual({
+      totalCount: 4,
+      gateSkippedCount: 2,
+      gateSkippedRate: 0.5,
+      escalatedCount: 1,
+      localOnlyCount: 0,
+      remoteOnlyCount: 1,
+      sidecarFallbackCount: 0,
+      remoteToxicCount: 1,
+    });
 
     for (const badId of ["0", "-5", "abc", "1.5"]) {
       expect((await api(`/api/karma/users/${badId}`)).status).toBe(400);
