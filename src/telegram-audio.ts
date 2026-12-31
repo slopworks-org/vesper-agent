@@ -1,4 +1,5 @@
-import type { VideoNote, Voice } from "grammy/types";
+import type { MessageEntity, VideoNote, Voice } from "grammy/types";
+import { sanitizeVoiceTranscript } from "./prompt-sanitize.ts";
 import {
   cancelResponseBodySafely,
   createSemaphore,
@@ -139,6 +140,85 @@ export function extractVoiceMetadata(
   }
 
   return null;
+}
+
+/**
+ * Extracts a sanitized on-device voice transcript from `message.caption` when
+ * a Telegram voice message carries substantive text beyond bot trigger entities.
+ * Never matches `video_note`, `audio`, or other non-`voice` media.
+ */
+export function extractVoiceCaptionTranscript(
+  source:
+    | {
+        voice?: Voice | undefined;
+        caption?: string | undefined;
+        caption_entities?: MessageEntity[] | undefined;
+      }
+    | undefined,
+  botInfo?: { id: number; username?: string | undefined } | undefined,
+): string | null {
+  if (!source?.voice || typeof source.caption !== "string") {
+    return null;
+  }
+  const caption = source.caption;
+  const botUsernameLower = botInfo?.username
+    ? `@${botInfo.username.toLowerCase()}`
+    : undefined;
+  const spans: [number, number][] = [];
+
+  for (const entity of source.caption_entities ?? []) {
+    if (!Number.isFinite(entity.offset) || !Number.isFinite(entity.length)) {
+      continue;
+    }
+    const start = Math.max(
+      0,
+      Math.min(caption.length, Math.floor(entity.offset)),
+    );
+    const end = Math.max(
+      start,
+      Math.min(caption.length, Math.floor(entity.offset + entity.length)),
+    );
+    if (end <= start) {
+      continue;
+    }
+    const isBotCommand = entity.type === "bot_command";
+    const isBotTextMention =
+      entity.type === "text_mention" &&
+      botInfo !== undefined &&
+      entity.user.id === botInfo.id;
+    const isBotMention =
+      entity.type === "mention" &&
+      botUsernameLower !== undefined &&
+      caption.slice(start, end).toLowerCase() === botUsernameLower;
+    if (isBotCommand || isBotTextMention || isBotMention) {
+      spans.push([start, end]);
+    }
+  }
+
+  let remaining = caption;
+  if (spans.length > 0) {
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let cursor = 0;
+    let stripped = "";
+    for (const [start, end] of spans) {
+      if (start > cursor) {
+        stripped += caption.slice(cursor, start);
+      }
+      if (end > cursor) {
+        cursor = end;
+      }
+    }
+    if (cursor < caption.length) {
+      stripped += caption.slice(cursor);
+    }
+    remaining = stripped;
+  }
+
+  if (!/[\p{L}\p{N}]/u.test(remaining)) {
+    return null;
+  }
+  const sanitized = sanitizeVoiceTranscript(caption);
+  return sanitized.length > 0 ? sanitized : null;
 }
 
 function hasBytesAt(

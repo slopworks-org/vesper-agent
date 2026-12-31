@@ -99,6 +99,7 @@ import {
   DEFAULT_MAX_TRANSCRIPT_CHARS,
   DEFAULT_PASSIVE_AUDIO_LOOKBACK_WINDOW_MS,
   type ExtractedVoiceMetadata,
+  extractVoiceCaptionTranscript,
   extractVoiceMetadata,
   MAX_VOICE_TRANSIENT_ATTEMPTS,
 } from "./telegram-audio.ts";
@@ -139,6 +140,7 @@ import {
   parseThreadKey,
   type StoredVoice,
   type UpdateVoiceTranscriptionInput,
+  VOICE_CAPTION_SKIP_REASON,
 } from "./thread-store.ts";
 import type { ToolExecutionContext } from "./tools/registry.ts";
 import { startTypingIndicator } from "./typing-indicator.ts";
@@ -524,6 +526,7 @@ interface PendingDeferredReply extends DeferredReplyAttachment {
 interface DeferredVoiceReply {
   replyToMessageId: number;
   voice: ExtractedVoiceMetadata;
+  captionTranscript?: string | undefined;
 }
 
 interface PendingDeferredVoiceReply extends DeferredVoiceReply {
@@ -1327,7 +1330,15 @@ function buildVoiceInput(
   voice: ExtractedVoiceMetadata,
   sourceRole: AttachmentSourceRole,
   originTelegramMessageId: number | undefined,
+  captionTranscript?: string | null,
 ): AppendChatVoiceInput {
+  if (captionTranscript) {
+    return toVoiceInput(voice, sourceRole, originTelegramMessageId, {
+      transcriptStatus: "skipped",
+      transcriptText: sourceRole === "reply" ? captionTranscript : null,
+      transcriptError: VOICE_CAPTION_SKIP_REASON,
+    });
+  }
   const cached = resolveCachedVoiceTranscript(
     runtime,
     threadKey,
@@ -1562,14 +1573,25 @@ function startVoiceTranscriptionJob(
     transcriptStatus: UpdateVoiceTranscriptionInput["transcriptStatus"],
     transcriptText: string | null,
     transcriptError: string | null,
-  ): boolean => {
-    let anyUpdated = false;
+  ): { updatedCount: number; anyVoiceExists: boolean } => {
+    let updatedCount = 0;
+    let anyVoiceExists = false;
     for (const voice of params.voices) {
+      const latest = runtime.store
+        .getVoicesForEventSeq(voice.eventSeq)
+        .find((v) => v.id === voice.id);
+      if (!latest) {
+        continue;
+      }
+      anyVoiceExists = true;
+      if (!isVoiceEligibleForTranscription(latest)) {
+        continue;
+      }
       if (
         applyVoiceTranscriptionUpdate(runtime, {
           threadKey: params.threadKey,
           epoch: params.epoch,
-          voice,
+          voice: latest,
           update: {
             transcriptStatus,
             transcriptText,
@@ -1578,13 +1600,13 @@ function startVoiceTranscriptionJob(
           },
           tailTriggerSeq: params.tailTriggerSeq,
           attachedTailUniqueIds: params.attachedTailUniqueIds,
-          isP2Voice: params.p2VoiceIds?.has(voice.id),
+          isP2Voice: params.p2VoiceIds?.has(latest.id),
         })
       ) {
-        anyUpdated = true;
+        updatedCount += 1;
       }
     }
-    return anyUpdated;
+    return { updatedCount, anyVoiceExists };
   };
 
   let jobPromise!: Promise<void>;
@@ -1597,11 +1619,7 @@ function startVoiceTranscriptionJob(
       );
       if (isAborted()) return;
       if (!download.ok) {
-        params.onResult?.({
-          transcribedCount: 0,
-          failedCount: download.kind === "too_large" ? 0 : params.voices.length,
-        });
-        updateJobVoices(
+        const { updatedCount } = updateJobVoices(
           download.kind === "too_large"
             ? "skipped"
             : download.kind === "permanent"
@@ -1610,6 +1628,10 @@ function startVoiceTranscriptionJob(
           null,
           download.reason,
         );
+        params.onResult?.({
+          transcribedCount: 0,
+          failedCount: download.kind === "too_large" ? 0 : updatedCount,
+        });
         return;
       }
       try {
@@ -1631,12 +1653,12 @@ function startVoiceTranscriptionJob(
           updateJobVoices("skipped", null, "no_speech");
         } else {
           const currentEpoch = runtime.store.getThreadEpoch(params.threadKey);
-          const anyUpdated = updateJobVoices("done", sanitized, null);
-          if (anyUpdated) {
-            params.onResult?.({
-              transcribedCount: params.voices.length,
-              failedCount: 0,
-            });
+          const { updatedCount, anyVoiceExists } = updateJobVoices(
+            "done",
+            sanitized,
+            null,
+          );
+          if (anyVoiceExists) {
             runtime.voiceTranscriptCache.set(
               params.threadKey,
               currentEpoch,
@@ -1644,13 +1666,15 @@ function startVoiceTranscriptionJob(
               sanitized,
             );
           }
+          if (updatedCount > 0) {
+            params.onResult?.({
+              transcribedCount: updatedCount,
+              failedCount: 0,
+            });
+          }
         }
       } catch (error) {
         if (isAborted()) return;
-        params.onResult?.({
-          transcribedCount: 0,
-          failedCount: params.voices.length,
-        });
         const kind =
           error instanceof AudioTranscriptionError ? error.kind : "transient";
         const safeError =
@@ -1669,11 +1693,15 @@ function startVoiceTranscriptionJob(
           },
           `Voice transcription failed (${params.fileUniqueId}, ${kind}): ${safeError}`,
         );
-        updateJobVoices(
+        const { updatedCount } = updateJobVoices(
           kind === "permanent" ? "failed_permanent" : "failed_transient",
           null,
           safeError,
         );
+        params.onResult?.({
+          transcribedCount: 0,
+          failedCount: updatedCount,
+        });
       }
     })
     .finally(() => {
@@ -1799,10 +1827,16 @@ function schedulePassiveEagerVoiceTranscription(
               );
               if (cached === null) return;
               for (const voice of group.voices) {
+                const latest = runtime.store
+                  .getVoicesForEventSeq(voice.eventSeq)
+                  .find((v) => v.id === voice.id);
+                if (!latest || !isVoiceEligibleForTranscription(latest)) {
+                  continue;
+                }
                 applyVoiceTranscriptionUpdate(runtime, {
                   threadKey,
                   epoch: currentEpoch,
-                  voice,
+                  voice: latest,
                   update: {
                     transcriptStatus: "done",
                     transcriptText: cached,
@@ -2341,6 +2375,7 @@ function collectReferencedVoices(
   epoch: number,
   message: Message,
   replyToMessageId: number | undefined,
+  botInfo: BotIdentity,
   seenRefKeys?: Set<string>,
 ): {
   voices: AppendChatVoiceInput[];
@@ -2360,8 +2395,18 @@ function collectReferencedVoices(
     const replyVoice = extractVoiceMetadata(replyTo);
     if (replyVoice) {
       seenRefKeys?.add(replyKey);
+      const replyCaptionTranscript = extractVoiceCaptionTranscript(
+        replyTo,
+        botInfo,
+      );
       if (runtime.store.hasActiveEventWithVoice(threadKey, replyToMessageId)) {
-        deferredVoiceReply = { replyToMessageId, voice: replyVoice };
+        deferredVoiceReply = {
+          replyToMessageId,
+          voice: replyVoice,
+          ...(replyCaptionTranscript !== null
+            ? { captionTranscript: replyCaptionTranscript }
+            : {}),
+        };
       } else {
         voices.push(
           buildVoiceInput(
@@ -2371,6 +2416,7 @@ function collectReferencedVoices(
             replyVoice,
             "reply",
             replyToMessageId,
+            replyCaptionTranscript,
           ),
         );
       }
@@ -2640,24 +2686,30 @@ function buildProactiveIncomingMessage(
   senderName: string,
   primaryVoice?: ExtractedVoiceMetadata | null | undefined,
   resolvePrimaryVoice = true,
+  botInfo?: BotIdentity | undefined,
 ): ProactiveWindowMessage {
-  const voiceTranscript = resolvePrimaryVoice
-    ? resolveCachedVoiceTranscriptForMessage(
-        runtime,
-        threadKey,
-        epoch,
-        message,
-        primaryVoice,
-      )
-    : undefined;
-  const replyToVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
-    runtime,
-    threadKey,
-    epoch,
-    getValidReplyTarget(message),
-  );
-  const verifiedUserId = resolveVerifiedSenderUserId(message);
+  const voiceTranscript =
+    resolvePrimaryVoice &&
+    extractVoiceCaptionTranscript(message, botInfo) === null
+      ? resolveCachedVoiceTranscriptForMessage(
+          runtime,
+          threadKey,
+          epoch,
+          message,
+          primaryVoice,
+        )
+      : undefined;
   const replyTo = getValidReplyTarget(message);
+  const replyToVoiceTranscript =
+    extractVoiceCaptionTranscript(replyTo, botInfo) === null
+      ? resolveCachedVoiceTranscriptForMessage(
+          runtime,
+          threadKey,
+          epoch,
+          replyTo,
+        )
+      : null;
+  const verifiedUserId = resolveVerifiedSenderUserId(message);
   const replyToTextRaw = mergeTextWithVoiceTranscript(
     replyTo ? getMessageText(replyTo).trim() : "",
     replyToVoiceTranscript,
@@ -2685,7 +2737,7 @@ function recordProactiveIncomingMessage(
   runtime: BotRuntime,
   params: {
     threadKey: string;
-    botId: number;
+    botInfo: BotIdentity;
     excludeSeqs: readonly number[];
     message: Message;
     text: string;
@@ -2695,7 +2747,7 @@ function recordProactiveIncomingMessage(
 ): void {
   const epoch = runtime.store.getThreadEpoch(params.threadKey);
   ensureProactiveWindowHydrated(runtime, params.threadKey, epoch, {
-    botId: params.botId,
+    botId: params.botInfo.id,
     excludeSeqs: new Set(params.excludeSeqs),
     maxMessages: PROACTIVE_WINDOW_CONTEXT_LIMIT,
   });
@@ -2710,6 +2762,7 @@ function recordProactiveIncomingMessage(
       params.senderName,
       params.primaryVoice,
       params.primaryVoice !== undefined,
+      params.botInfo,
     ),
     epoch,
   );
@@ -3510,6 +3563,8 @@ function scheduleProactiveEvaluation(
     candidate.text,
     candidate.senderName,
     candidate.primaryVoice,
+    true,
+    { id: candidate.botId, username: candidate.botUsername },
   );
   if (
     getProactivePreFilterSkipReason(targetMessage) !== null ||
@@ -3682,6 +3737,7 @@ function ingestUserMessageEvent(
       epoch,
       params.message,
       params.replyToMessageId,
+      params.botInfo,
       params.seenRefKeys,
     );
     if (params.primaryVoice) {
@@ -3693,6 +3749,7 @@ function ingestUserMessageEvent(
           params.primaryVoice,
           "primary",
           params.message.message_id,
+          extractVoiceCaptionTranscript(params.message, params.botInfo),
         ),
       );
     }
@@ -3792,28 +3849,26 @@ function ingestThreadQueueItem(
 
     let voiceInputs: AppendChatVoiceInput[] = [];
     let supersedePriorMessageVoices = false;
-    if (primaryVoice) {
-      const existingVoices = runtime.store.getActiveVoicesForMessage(
-        threadKey,
-        message.message_id,
-      );
-      if (
-        !existingVoices.some(
-          (v) => v.fileUniqueId === primaryVoice.fileUniqueId,
-        )
-      ) {
-        voiceInputs = [
-          buildVoiceInput(
-            runtime,
-            threadKey,
-            runtime.store.getThreadEpoch(threadKey),
-            primaryVoice,
-            "primary",
-            message.message_id,
-          ),
-        ];
-        supersedePriorMessageVoices = existingVoices.length > 0;
-      }
+    const captionTranscript = extractVoiceCaptionTranscript(message, ctx.me);
+    const existingVoices = primaryVoice
+      ? runtime.store.getActiveVoicesForMessage(threadKey, message.message_id)
+      : [];
+    const hasSameVoice =
+      primaryVoice !== null &&
+      existingVoices.some((v) => v.fileUniqueId === primaryVoice.fileUniqueId);
+    if (primaryVoice && !hasSameVoice) {
+      voiceInputs = [
+        buildVoiceInput(
+          runtime,
+          threadKey,
+          runtime.store.getThreadEpoch(threadKey),
+          primaryVoice,
+          "primary",
+          message.message_id,
+          captionTranscript,
+        ),
+      ];
+      supersedePriorMessageVoices = existingVoices.length > 0;
     }
 
     const attachmentsToStore = isSameMedia ? [] : taggedAttachments;
@@ -3843,13 +3898,68 @@ function ingestThreadQueueItem(
 
     if (inserted && seq !== null) {
       const postEditEpoch = runtime.store.getThreadEpoch(threadKey);
-      const cachedVoiceTranscript = resolveCachedVoiceTranscriptForMessage(
-        runtime,
-        threadKey,
-        postEditEpoch,
-        message,
-        primaryVoice,
-      );
+      if (primaryVoice && hasSameVoice) {
+        const matching = existingVoices.filter(
+          (v) => v.fileUniqueId === primaryVoice.fileUniqueId,
+        );
+        if (captionTranscript !== null) {
+          for (const v of matching) {
+            if (isVoiceEligibleForTranscription(v)) {
+              applyVoiceTranscriptionUpdate(runtime, {
+                threadKey,
+                epoch: postEditEpoch,
+                voice: v,
+                update: {
+                  transcriptStatus: "skipped",
+                  transcriptText: null,
+                  transcriptError: VOICE_CAPTION_SKIP_REASON,
+                },
+              });
+            }
+          }
+        } else {
+          for (const v of matching) {
+            if (
+              v.transcriptStatus === "skipped" &&
+              v.transcriptError === VOICE_CAPTION_SKIP_REASON
+            ) {
+              const cached = resolveCachedVoiceTranscript(
+                runtime,
+                threadKey,
+                postEditEpoch,
+                v.fileUniqueId,
+              );
+              applyVoiceTranscriptionUpdate(runtime, {
+                threadKey,
+                epoch: postEditEpoch,
+                voice: v,
+                update:
+                  cached !== null
+                    ? {
+                        transcriptStatus: "done",
+                        transcriptText: cached,
+                        transcriptError: null,
+                      }
+                    : {
+                        transcriptStatus: "pending",
+                        transcriptText: null,
+                        transcriptError: null,
+                      },
+              });
+            }
+          }
+        }
+      }
+      const cachedVoiceTranscript =
+        captionTranscript === null
+          ? resolveCachedVoiceTranscriptForMessage(
+              runtime,
+              threadKey,
+              postEditEpoch,
+              message,
+              primaryVoice,
+            )
+          : null;
       ensureProactiveWindowHydrated(runtime, threadKey, postEditEpoch, {
         botId: ctx.me.id,
         excludeSeqs: new Set([seq]),
@@ -3888,7 +3998,7 @@ function ingestThreadQueueItem(
     }
     recordProactiveIncomingMessage(runtime, {
       threadKey,
-      botId: item.ctx.me.id,
+      botInfo: item.ctx.me,
       excludeSeqs: [seq],
       message: item.message,
       text: item.text,
@@ -3934,7 +4044,7 @@ function ingestThreadQueueItem(
 
     recordProactiveIncomingMessage(runtime, {
       threadKey,
-      botId: item.ctx.me.id,
+      botInfo: item.ctx.me,
       excludeSeqs: [seq],
       message: item.message,
       text: item.text,
@@ -4047,7 +4157,7 @@ function ingestThreadQueueItem(
       allowedItems.find((e) => e.text.trim().length > 0) ?? allowedItems[0]!;
     recordProactiveIncomingMessage(runtime, {
       threadKey,
-      botId: rep.ctx.me.id,
+      botInfo: rep.ctx.me,
       excludeSeqs: insertedSeqs,
       message: rep.message,
       text: joinedText,
@@ -4153,7 +4263,13 @@ function reattachEvictedDeferredMedia(
         snap && snap.fileUniqueId === deferred.voice.fileUniqueId
           ? toVoiceInput(deferred.voice, "reply", deferred.replyToMessageId, {
               transcriptStatus: snap.transcriptStatus,
-              transcriptText: snap.transcriptText,
+              transcriptText:
+                snap.transcriptStatus === "skipped" &&
+                snap.transcriptError === VOICE_CAPTION_SKIP_REASON &&
+                snap.transcriptText === null &&
+                deferred.captionTranscript
+                  ? deferred.captionTranscript
+                  : snap.transcriptText,
               transcriptError: snap.transcriptError,
               transcriptAttempts: snap.transcriptAttempts,
             })
@@ -4164,6 +4280,7 @@ function reattachEvictedDeferredMedia(
               deferred.voice,
               "reply",
               deferred.replyToMessageId,
+              deferred.captionTranscript,
             );
       runtime.store.attachVoicesToEvent(deferred.eventSeq, [input]);
     }

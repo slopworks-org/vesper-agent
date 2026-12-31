@@ -53,6 +53,7 @@ import {
 import {
   ChatThreadStore,
   type ChatThreadStoreOptions,
+  VOICE_CAPTION_SKIP_REASON,
 } from "./thread-store.ts";
 
 const BOT_INFO: BotFullInfo = {
@@ -4770,7 +4771,7 @@ describe("voice messages lazy transcription", () => {
         await send(voiceMsg(4, "f-p3-newest", "u-p3-newest", 30, t - 30));
         await send(
           voiceMsg(5, "f-trigger", "u-trigger", 10, t, {
-            caption: "@vesper_agent_bot explain",
+            caption: "@vesper_agent_bot",
             mention: true,
             replyToMessage: makeReplyMsg({
               messageId: 2,
@@ -4804,7 +4805,7 @@ describe("voice messages lazy transcription", () => {
         await send(voiceMsg(7, "f-long-a", "u-long-a", 260, t2 - 5));
         await send(
           voiceMsg(8, "f-long-b", "u-long-b", 260, t2, {
-            caption: "@vesper_agent_bot summarize",
+            caption: "@vesper_agent_bot",
             mention: true,
           }),
         );
@@ -5095,7 +5096,7 @@ describe("voice messages lazy transcription", () => {
         const callsBeforeRetranscribe = transcribeCalls.length;
         await send(
           voiceMsg(20, "f-edit", "u-edit-1", 9, t + 30, {
-            caption: "@vesper_agent_bot again",
+            caption: "@vesper_agent_bot",
             mention: true,
           }),
         );
@@ -5356,6 +5357,656 @@ describe("voice messages lazy transcription", () => {
         expect(customVoice?.transcriptStatus).toBe("done");
         expect(customVoice?.transcriptText).toBe(
           "large custom apiRoot transcript",
+        );
+      },
+    );
+  });
+
+  test("skips download and ASR for captioned voices in both lazy and eager modes, including oversized and audioEnabled=false", async () => {
+    for (const eagerAudioTranscription of [false, true]) {
+      let downloads = 0;
+      let transcriptions = 0;
+      await withTestBot(
+        "got it",
+        {
+          summarize: "summary",
+          settings: {
+            audioEnabled: false,
+          },
+          botOptions: {
+            eagerAudioTranscription,
+            maxAudioDurationSec: 5,
+            maxAudioBytes: 100,
+            downloadAudio: async () => {
+              downloads += 1;
+              return mockAudioOk();
+            },
+            audioTranscriber: mockTranscriber(() => {
+              transcriptions += 1;
+              return "should not run";
+            }),
+          },
+        },
+        async ({ bot, store, send, requests }) => {
+          const t = 1_700_700_000;
+          await send(
+            voiceMsg(1, "f-cap-passive", "u-cap-passive", 999, t, {
+              fileSize: 99_999,
+              caption: "On-device passive transcript",
+            }),
+          );
+          await send(
+            voiceMsg(2, "f-cap-trigger", "u-cap-trigger", 600, t + 5, {
+              fileSize: 99_999,
+              caption: "@vesper_agent_bot check the deploy logs",
+              mention: true,
+            }),
+          );
+          await send(
+            voiceMsg(3, "f-cap-reply", "u-cap-reply", 42, t + 10, {
+              caption: "Replying with my own caption",
+              replyToMessage: botReplyMsg("Previous reply", 10),
+            }),
+          );
+          await bot.stop();
+
+          expect(downloads).toBe(0);
+          expect(transcriptions).toBe(0);
+          for (const msgId of [1, 2, 3]) {
+            expect(
+              store.getActivePrimaryVoiceForMessage("-1001", msgId),
+            ).toMatchObject({
+              transcriptStatus: "skipped",
+              transcriptText: null,
+              transcriptError: VOICE_CAPTION_SKIP_REASON,
+            });
+          }
+
+          const prompt = msgText(requests[0]?.messages ?? []);
+          expect(prompt).toContain(
+            "Alice: On-device passive transcript\n[voice 16:39]",
+          );
+          expect(prompt).toContain(
+            "Alice: @vesper_agent_bot check the deploy logs\n[voice 10:00]",
+          );
+          expect(prompt).not.toContain("(not transcribed)");
+          expect(
+            prompt.match(/On-device passive transcript/g)?.length ?? 0,
+          ).toBe(1);
+        },
+      );
+    }
+  });
+
+  test("still downloads and transcribes voices with bare @bot mention or /cmd@bot caption", async () => {
+    const downloadedIds: string[] = [];
+    await withTestBot(
+      "ok",
+      {
+        summarize: "summary",
+        botOptions: {
+          downloadAudio: async (voice) => {
+            downloadedIds.push(voice.fileUniqueId);
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber((req) => `asr(${req.durationSec})`),
+        },
+      },
+      async ({ send, requests }) => {
+        const t = 1_700_710_000;
+        await send(
+          voiceMsg(1, "f-bare", "u-bare", 11, t, {
+            caption: "@vesper_agent_bot",
+            mention: true,
+          }),
+        );
+        await send(
+          voiceMsg(2, "f-cmd", "u-cmd", 12, t + 5, {
+            caption: "/ask@vesper_agent_bot",
+            captionEntities: [{ type: "bot_command", offset: 0, length: 21 }],
+          }),
+        );
+
+        expect(downloadedIds).toEqual(["u-bare", "u-cmd"]);
+        const prompt1 = msgText(requests[0]?.messages ?? []);
+        expect(prompt1).toContain("[voice 0:11]: asr(11)");
+      },
+    );
+  });
+
+  test("handles edited_message adding caption to pending/done voice and removing caption from from_caption voice", async () => {
+    const downloadedIds: string[] = [];
+    await withTestBot(
+      "ok",
+      {
+        summarize: "summary",
+        botOptions: {
+          downloadAudio: async (voice) => {
+            downloadedIds.push(voice.fileUniqueId);
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber(
+            (req) => `asr-edit(${req.durationSec})`,
+          ),
+        },
+      },
+      async ({ store, send, requests }) => {
+        const t = 1_700_720_000;
+        // 1. Passive uncaptioned voice edited to add a TinyASR caption -> skipped/from_caption
+        await send(voiceMsg(1, "f-add", "u-add", 15, t));
+        expect(
+          store.getActivePrimaryVoiceForMessage("-1001", 1)?.transcriptStatus,
+        ).toBe("pending");
+        await send(
+          makeEditUpdate({
+            updateId: 101,
+            messageId: 1,
+            date: t,
+            editDate: t + 2,
+            from: u(101, "Alice"),
+            voice: voiceRef("f-add", "u-add", 15),
+            caption: "Added local transcript",
+          }),
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 1)).toMatchObject(
+          {
+            transcriptStatus: "skipped",
+            transcriptText: null,
+            transcriptError: VOICE_CAPTION_SKIP_REASON,
+          },
+        );
+
+        // 2. Passive captioned voice edited to remove caption -> reset to pending
+        await send(
+          voiceMsg(2, "f-rm", "u-rm", 16, t + 5, {
+            caption: "Initial local transcript",
+          }),
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "skipped",
+            transcriptError: VOICE_CAPTION_SKIP_REASON,
+          },
+        );
+        await send(
+          makeEditUpdate({
+            updateId: 102,
+            messageId: 2,
+            date: t + 5,
+            editDate: t + 7,
+            from: u(101, "Alice"),
+            voice: voiceRef("f-rm", "u-rm", 16),
+            caption: "",
+          }),
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "pending",
+            transcriptText: null,
+            transcriptError: null,
+          },
+        );
+
+        // 3. Trigger transcribes ONLY u-rm, not u-add
+        await send(
+          mentionMsg(3, "@vesper_agent_bot go", u(102, "Bob"), {
+            date: t + 10,
+          }),
+        );
+        expect(downloadedIds).toEqual(["u-rm"]);
+        const prompt = msgText(requests[0]?.messages ?? []);
+        expect(prompt).toContain("[voice 0:16]: asr-edit(16)");
+        expect(prompt).toContain("Alice (edited): Added local transcript");
+
+        // 4. Editing an already-done voice with a caption keeps it done
+        await send(
+          makeEditUpdate({
+            updateId: 103,
+            messageId: 2,
+            date: t + 5,
+            editDate: t + 12,
+            from: u(101, "Alice"),
+            voice: voiceRef("f-rm", "u-rm", 16),
+            caption: "Late local transcript",
+          }),
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "done",
+            transcriptText: "asr-edit(16)",
+          },
+        );
+      },
+    );
+  });
+
+  test("preserves full long caption (>200 chars) on replied voices both when missing and when evicted via deferredVoiceReplies", async () => {
+    let downloads = 0;
+    let transcriptions = 0;
+    const longCaption = `Full transcript start ${"segment ".repeat(35)}end marker`;
+    expect(longCaption.length).toBeGreaterThan(250);
+
+    await withTestBot(
+      "ok",
+      {
+        stopOnFinally: true,
+        summarize: "- Compacted",
+        settings: { passiveAudioLookbackCount: 2 },
+        storeOptions: {
+          maxContextChars: 240,
+          retainContextChars: 110,
+          maxSummaryChars: 80,
+          maxActiveImages: 2,
+        },
+        botOptions: {
+          downloadAudio: async () => {
+            downloads += 1;
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber(() => {
+            transcriptions += 1;
+            return "should not run";
+          }),
+        },
+      },
+      async ({ store, send, requests }) => {
+        const t = 1_700_730_000;
+        // Case A: replied voice NOT in active events
+        await send(
+          mentionMsg(2, "@vesper_agent_bot reply to missing", u(102, "Bob"), {
+            date: t,
+            replyToMessage: makeReplyMsg({
+              messageId: 1,
+              date: t - 60,
+              from: u(101, "Alice"),
+              voice: voiceRef("f-rep-miss", "u-rep-miss", 25),
+              caption: longCaption,
+            }),
+          }),
+        );
+        expect(downloads).toBe(0);
+        expect(transcriptions).toBe(0);
+        const promptA = msgText(requests[0]?.messages ?? []);
+        expect(promptA).toContain(`[replied voice 0:25]: ${longCaption}`);
+
+        // Case B: replied voice IS in active events, then evicted by compaction
+        await send(
+          voiceMsg(10, "f-rep-evict", "u-rep-evict", 31, t + 10, {
+            caption: longCaption,
+          }),
+        );
+        expect(store.hasActiveEventWithVoice("-1001", 10)).toBe(true);
+        await send(
+          mentionMsg(
+            11,
+            `@vesper_agent_bot ${"force compaction now please ".repeat(14).trim()}`,
+            u(102, "Bob"),
+            {
+              date: t + 20,
+              replyToMessage: makeReplyMsg({
+                messageId: 10,
+                date: t + 10,
+                from: u(101, "Alice"),
+                voice: voiceRef("f-rep-evict", "u-rep-evict", 31),
+                caption: longCaption,
+              }),
+            },
+          ),
+        );
+        expect(downloads).toBe(0);
+        expect(transcriptions).toBe(0);
+        expect(store.hasActiveEventWithVoice("-1001", 10)).toBe(false);
+        const promptB = msgText(requests[1]?.messages ?? []);
+        expect(promptB).toContain(`[replied voice 0:31]: ${longCaption}`);
+      },
+    );
+  });
+
+  test("does not poison transcript cache with captioned voices and still transcribes video_note", async () => {
+    const downloadedIds: string[] = [];
+    await withTestBot(
+      "ok",
+      {
+        summarize: "summary",
+        botOptions: {
+          downloadAudio: async (voice) => {
+            downloadedIds.push(voice.fileUniqueId);
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber((req) => `asr(${req.durationSec})`),
+        },
+      },
+      async ({ store, send, requests }) => {
+        const t = 1_700_740_000;
+        // Same file_unique_id sent first WITH a caption -> must not populate cache
+        await send(
+          voiceMsg(1, "f-same-cap", "u-same", 14, t, {
+            caption: "Caption only, not cached",
+          }),
+        );
+        expect(
+          store.findCachedTranscriptInThread("-1001", "u-same"),
+        ).toBeNull();
+
+        // Same file_unique_id sent later WITHOUT a caption -> must download and run ASR
+        await send(
+          voiceMsg(2, "f-same-raw", "u-same", 14, t + 5, {
+            caption: "@vesper_agent_bot",
+            mention: true,
+          }),
+        );
+        expect(downloadedIds).toEqual(["u-same"]);
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "done",
+            transcriptText: "asr(14)",
+          },
+        );
+
+        // video_note with caption still runs ASR
+        await send(
+          makeGroupUpdate({
+            updateId: 3,
+            messageId: 3,
+            date: t + 10,
+            from: u(101, "Alice"),
+            caption: "@vesper_agent_bot describe",
+            mention: true,
+            extra: {
+              video_note: {
+                file_id: "vn-cap",
+                file_unique_id: "uvn-cap",
+                length: 240,
+                duration: 7,
+              },
+            },
+          }),
+        );
+        expect(downloadedIds).toEqual(["u-same", "uvn-cap"]);
+        const prompt2 = msgText(requests[1]?.messages ?? []);
+        expect(prompt2).toContain("[voice 0:07]: asr(7)");
+      },
+    );
+  });
+
+  test("does not duplicate cached ASR transcript onto from_caption voice in live or hydrated proactive windows", async () => {
+    const t = 1_700_750_000;
+    const sharedUniqueId = "u-proactive-shared";
+    const cachedTranscript = "earlier cached ASR text";
+    const captionText = "On-device caption text";
+
+    // Live proactive window: send uncaptioned voice, transcribe via eager ASR to populate cache,
+    // then send captioned voice with the same file_unique_id.
+    const live = createShadowHarness({
+      eagerAudioTranscription: true,
+      downloadAudio: async () => mockAudioOk(),
+      audioTranscriber: mockTranscriber(() => cachedTranscript),
+    });
+    try {
+      await live.send(voiceMsg(1, "f-live-1", sharedUniqueId, 10, t));
+      await live.bot.stop();
+      expect(
+        live.store.findCachedTranscriptInThread("-1001", sharedUniqueId),
+      ).toBe(cachedTranscript);
+
+      await live.send(
+        voiceMsg(2, "f-live-2", sharedUniqueId, 10, t + 5, {
+          caption: captionText,
+        }),
+      );
+      await live.bot.stop();
+
+      const liveTarget = live.predictCalls
+        .at(-1)
+        ?.messages.find((m) => m.msgId === 2);
+      expect(liveTarget).toBeDefined();
+      expect(liveTarget?.text).toBe(captionText);
+      expect(liveTarget?.text).not.toContain(cachedTranscript);
+      expect(liveTarget?.media).toBe("voice_message");
+    } finally {
+      live.store.close();
+    }
+
+    // Hydrated proactive window: fresh bot instance hydrates from SQLite where both the earlier
+    // done voice and the later from_caption voice share the same file_unique_id.
+    const hydratedStore = new ChatThreadStore(":memory:");
+    hydratedStore.appendEvent({
+      threadKey: "-1001",
+      kind: "message",
+      role: "user",
+      content: "Alice:",
+      telegramMessageId: 10,
+      senderId: 101,
+      senderName: "Alice",
+      createdAt: t * 1000,
+      voices: [
+        {
+          fileId: "f-hyd-1",
+          fileUniqueId: sharedUniqueId,
+          duration: 10,
+          sourceRole: "primary",
+          originTelegramMessageId: 10,
+          transcriptStatus: "done",
+          transcriptText: cachedTranscript,
+        },
+      ],
+    });
+    hydratedStore.appendEvent({
+      threadKey: "-1001",
+      kind: "message",
+      role: "user",
+      content: `Alice: ${captionText}`,
+      telegramMessageId: 11,
+      senderId: 101,
+      senderName: "Alice",
+      createdAt: (t + 5) * 1000,
+      voices: [
+        {
+          fileId: "f-hyd-2",
+          fileUniqueId: sharedUniqueId,
+          duration: 10,
+          sourceRole: "primary",
+          originTelegramMessageId: 11,
+          transcriptStatus: "skipped",
+          transcriptText: null,
+          transcriptError: VOICE_CAPTION_SKIP_REASON,
+        },
+      ],
+    });
+    const hydrated = createShadowHarness({
+      store: hydratedStore,
+    });
+    try {
+      await hydrated.send(
+        textMsg(12, "What do you think?", u(102, "Bob"), { date: t + 10 }),
+      );
+      await hydrated.bot.stop();
+
+      const hydratedMsg = hydrated.predictCalls
+        .at(-1)
+        ?.messages.find((m) => m.msgId === 11);
+      expect(hydratedMsg).toBeDefined();
+      expect(hydratedMsg?.text).toBe(captionText);
+      expect(hydratedMsg?.text).not.toContain(cachedTranscript);
+      expect(hydratedMsg?.media).toBe("voice_message");
+    } finally {
+      hydrated.store.close();
+    }
+  });
+
+  test("preserves skipped/from_caption when edited_message adds a caption during in-flight eager ASR (success and failure)", async () => {
+    for (const outcome of ["success", "failure"] as const) {
+      const asrStarted = createDeferred<void>();
+      const releaseAsr = createDeferred<void>();
+      const asrFinished = createDeferred<void>();
+      const proactive = createShadowHarness({
+        eagerAudioTranscription: true,
+        downloadAudio: async () => mockAudioOk(),
+        audioTranscriber: {
+          async transcribe() {
+            asrStarted.resolve();
+            try {
+              await releaseAsr.promise;
+              if (outcome === "failure") {
+                throw new AudioTranscriptionError(
+                  "upstream boom",
+                  "permanent",
+                  { statusCode: 415 },
+                );
+              }
+              return { text: "in-flight ASR result", model: "mock" };
+            } finally {
+              asrFinished.resolve();
+            }
+          },
+        },
+      });
+      try {
+        const t = 1_700_760_000;
+        const caption = "Edited on-device caption";
+        await proactive.send(
+          voiceMsg(1, `f-race-${outcome}`, `u-race-${outcome}`, 12, t),
+        );
+        await asrStarted.promise;
+
+        // While ASR is still in flight, Android saveLocalTranscription() edits in the caption.
+        await proactive.send(
+          makeEditUpdate({
+            updateId: 101,
+            messageId: 1,
+            date: t,
+            editDate: t + 1,
+            from: u(101, "Alice"),
+            voice: voiceRef(`f-race-${outcome}`, `u-race-${outcome}`, 12),
+            caption,
+          }),
+        );
+        expect(
+          proactive.store.getActivePrimaryVoiceForMessage("-1001", 1),
+        ).toMatchObject({
+          transcriptStatus: "skipped",
+          transcriptText: null,
+          transcriptError: VOICE_CAPTION_SKIP_REASON,
+        });
+
+        releaseAsr.resolve();
+        await asrFinished.promise;
+        await Bun.sleep(15);
+        await proactive.send(
+          textMsg(2, "What do you think?", u(102, "Bob"), { date: t + 5 }),
+        );
+        while (proactive.predictCalls.length === 0) {
+          await Bun.sleep(5);
+        }
+        await proactive.bot.stop();
+
+        // Voice must remain skipped/from_caption (never overwritten with done or failed_*).
+        expect(
+          proactive.store.getActivePrimaryVoiceForMessage("-1001", 1),
+        ).toMatchObject({
+          transcriptStatus: "skipped",
+          transcriptText: null,
+          transcriptError: VOICE_CAPTION_SKIP_REASON,
+        });
+
+        const promptText = proactive.store
+          .getPromptSnapshot("-1001")
+          .messages.map((m) => String(m.content))
+          .join("\n");
+        expect(promptText).not.toContain("in-flight ASR result");
+        expect(promptText).toContain(caption);
+
+        const winMsg = proactive.predictCalls
+          .at(-1)
+          ?.messages.find((m) => m.msgId === 1);
+        expect(winMsg?.text).toBe(caption);
+        expect(winMsg?.text).not.toContain("in-flight ASR result");
+
+        if (outcome === "success") {
+          expect(
+            proactive.store.findCachedTranscriptInThread(
+              "-1001",
+              `u-race-${outcome}`,
+            ),
+          ).toBeNull();
+        }
+      } finally {
+        proactive.store.close();
+      }
+    }
+  });
+
+  test("restores a from_caption voice directly to cached done transcript when edited_message removes its caption", async () => {
+    const downloadedIds: string[] = [];
+    await withTestBot(
+      "ok",
+      {
+        summarize: "summary",
+        botOptions: {
+          downloadAudio: async (voice) => {
+            downloadedIds.push(voice.fileUniqueId);
+            return mockAudioOk();
+          },
+          audioTranscriber: mockTranscriber(() => "cached real ASR"),
+        },
+      },
+      async ({ store, send, requests }) => {
+        const t = 1_700_770_000;
+        // First message populates the transcript cache for u-restore.
+        await send(
+          voiceMsg(1, "f-restore-1", "u-restore", 10, t, {
+            caption: "@vesper_agent_bot",
+            mention: true,
+          }),
+        );
+        expect(downloadedIds).toEqual(["u-restore"]);
+        expect(store.findCachedTranscriptInThread("-1001", "u-restore")).toBe(
+          "cached real ASR",
+        );
+
+        // Second message arrives with a caption -> skipped/from_caption (no download).
+        await send(
+          voiceMsg(2, "f-restore-2", "u-restore", 10, t + 5, {
+            caption: "Temporary caption",
+          }),
+        );
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "skipped",
+            transcriptText: null,
+            transcriptError: VOICE_CAPTION_SKIP_REASON,
+          },
+        );
+
+        // Edit removes caption -> restores directly from cache to done without downloading.
+        await send(
+          makeEditUpdate({
+            updateId: 102,
+            messageId: 2,
+            date: t + 5,
+            editDate: t + 7,
+            from: u(101, "Alice"),
+            voice: voiceRef("f-restore-2", "u-restore", 10),
+            caption: "",
+          }),
+        );
+        expect(downloadedIds).toEqual(["u-restore"]);
+        expect(store.getActivePrimaryVoiceForMessage("-1001", 2)).toMatchObject(
+          {
+            transcriptStatus: "done",
+            transcriptText: "cached real ASR",
+            transcriptError: null,
+          },
+        );
+
+        await send(
+          mentionMsg(3, "@vesper_agent_bot check", u(102, "Bob"), {
+            date: t + 10,
+          }),
+        );
+        expect(downloadedIds).toEqual(["u-restore"]);
+        expect(msgText(requests[1]?.messages ?? [])).toContain(
+          "[voice 0:10]: cached real ASR",
         );
       },
     );
@@ -6511,7 +7162,7 @@ describe("background context compaction", () => {
           voiceMsg(21, "trigger-voice-21", "uniq-voice-21", 3, 1_700_000_021, {
             userId: 102,
             firstName: "Bob",
-            caption: "@vesper_agent_bot describe this photo",
+            caption: "@vesper_agent_bot",
             mention: true,
             replyToMessage: makeReplyMsg({
               messageId: 20,
