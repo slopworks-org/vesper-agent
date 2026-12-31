@@ -690,7 +690,7 @@ describe("end-to-end prompt prefix stability contract", () => {
           duration: 7,
           date: BASE_DATE + 2,
           from: BOB,
-          caption: "@vesper_agent_bot listen to this",
+          caption: "@vesper_agent_bot",
           mentionBot: true,
         });
 

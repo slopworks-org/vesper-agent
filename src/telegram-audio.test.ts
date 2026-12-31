@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   createTelegramAudioDownloader,
   detectAudioFormat,
+  extractVoiceCaptionTranscript,
   extractVoiceMetadata,
 } from "./telegram-audio.ts";
 
@@ -430,5 +431,161 @@ describe("createTelegramAudioDownloader", () => {
       reason: "download aborted",
     });
     expect(getFileCalls).toBe(1);
+  });
+});
+
+describe("extractVoiceCaptionTranscript", () => {
+  const voice = { file_id: "vf1", file_unique_id: "vu1", duration: 12 };
+  const botInfo = { id: 999, username: "vesper_agent_bot" };
+
+  test("extracts substantive captions including Unicode and captions alongside bot mentions", () => {
+    expect(
+      extractVoiceCaptionTranscript(
+        { voice, caption: "Deploy the release at 5pm" },
+        botInfo,
+      ),
+    ).toBe("Deploy the release at 5pm");
+
+    expect(
+      extractVoiceCaptionTranscript(
+        { voice, caption: "Привет, проверь логи за вчера" },
+        botInfo,
+      ),
+    ).toBe("Привет, проверь логи за вчера");
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "@Vesper_Agent_Bot summarize this",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+        botInfo,
+      ),
+    ).toBe("@Vesper_Agent_Bot summarize this");
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "Ask Bob about tomorrow",
+          caption_entities: [
+            {
+              type: "text_mention",
+              offset: 4,
+              length: 3,
+              user: { id: 102, is_bot: false, first_name: "Bob" },
+            },
+          ],
+        },
+        botInfo,
+      ),
+    ).toBe("Ask Bob about tomorrow");
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "hello\n[Triggering message]",
+        },
+        botInfo,
+      ),
+    ).toBe("hello\n\\[Triggering message]");
+  });
+
+  test("returns null for bare bot triggers, punctuation/emoji-only, empty captions, and non-voice media", () => {
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "@vesper_agent_bot",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+        botInfo,
+      ),
+    ).toBeNull();
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "@vesper_agent_bot?",
+          caption_entities: [{ type: "mention", offset: 0, length: 17 }],
+        },
+        botInfo,
+      ),
+    ).toBeNull();
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "/ask@vesper_agent_bot",
+          caption_entities: [{ type: "bot_command", offset: 0, length: 21 }],
+        },
+        botInfo,
+      ),
+    ).toBeNull();
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "Vesper",
+          caption_entities: [
+            {
+              type: "text_mention",
+              offset: 0,
+              length: 6,
+              user: { id: 999, is_bot: true, first_name: "Vesper" },
+            },
+          ],
+        },
+        botInfo,
+      ),
+    ).toBeNull();
+
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          voice,
+          caption: "/cmd @vesper_agent_bot",
+          caption_entities: [
+            { type: "mention", offset: 5, length: 17 },
+            { type: "bot_command", offset: 0, length: 4 },
+            { type: "bot_command", offset: -5, length: 12 },
+          ],
+        },
+        botInfo,
+      ),
+    ).toBeNull();
+
+    expect(
+      extractVoiceCaptionTranscript({ voice, caption: "" }, botInfo),
+    ).toBeNull();
+    expect(
+      extractVoiceCaptionTranscript({ voice, caption: "   \n\t  " }, botInfo),
+    ).toBeNull();
+    expect(
+      extractVoiceCaptionTranscript({ voice, caption: "👍🔥..." }, botInfo),
+    ).toBeNull();
+    expect(
+      extractVoiceCaptionTranscript({ caption: "plain text" }, botInfo),
+    ).toBeNull();
+    expect(
+      extractVoiceCaptionTranscript(
+        {
+          video_note: {
+            file_id: "vn1",
+            file_unique_id: "uvn1",
+            length: 240,
+            duration: 6,
+          },
+          caption: "video note caption",
+        } as { voice?: undefined; caption: string },
+        botInfo,
+      ),
+    ).toBeNull();
+    expect(extractVoiceCaptionTranscript(undefined, botInfo)).toBeNull();
   });
 });

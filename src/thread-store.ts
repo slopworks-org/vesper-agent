@@ -17,6 +17,7 @@ export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
 export const DEFAULT_MAX_CONTEXT_CHARS = 120_000;
 export const DEFAULT_MAX_RECENT_SUMMARIES = 4;
 export const DEFAULT_MAX_ACTIVE_IMAGES = 6;
+export const VOICE_CAPTION_SKIP_REASON = "from_caption";
 const DEFAULT_IMAGE_CONTEXT_CHAR_WEIGHT = 4_000;
 
 type ChatEventKind = "message" | "edit" | "assistant";
@@ -840,6 +841,7 @@ export class ChatThreadStore {
           (SELECT v.file_unique_id FROM chat_event_voices v
            WHERE v.event_seq = e.seq AND v.superseded_by_seq IS NULL
              AND v.source_role = 'primary'
+             AND (v.transcript_status != 'skipped' OR COALESCE(v.transcript_error, '') != '${VOICE_CAPTION_SKIP_REASON}')
            ORDER BY v.id ASC LIMIT 1) AS primary_voice_file_unique_id,
           (SELECT v.transcript_text FROM chat_event_voices v
            WHERE v.event_seq = e.seq AND v.superseded_by_seq IS NULL
@@ -1972,8 +1974,13 @@ function formatVoiceLine(voice: VoiceFormatFields): string {
         ? `[${prefix}]: ${sanitized}`
         : `[${prefix} (no speech)]`;
     }
-    case "skipped":
+    case "skipped": {
+      if (voice.transcriptError === VOICE_CAPTION_SKIP_REASON) {
+        const sanitized = sanitizeVoiceTranscript(voice.transcriptText ?? "");
+        return sanitized ? `[${prefix}]: ${sanitized}` : `[${prefix}]`;
+      }
       return `[${prefix} (${formatSkippedVoiceReason(voice.transcriptError)})]`;
+    }
     case "failed_permanent":
     case "failed_transient":
       return `[${prefix} (transcription unavailable)]`;

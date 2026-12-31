@@ -13,6 +13,7 @@ import {
   formatVoiceDuration,
   getThreadKey,
   renderEventContentWithVoices,
+  VOICE_CAPTION_SKIP_REASON,
 } from "./thread-store.ts";
 
 function withStore(
@@ -1727,6 +1728,56 @@ describe("ChatThreadStore", () => {
           ]),
         ).toBe("Bob: [voice 0:03 (no speech)]");
 
+        expect(
+          renderEventContentWithVoices("Alice: on-device transcript", [
+            {
+              duration: 18,
+              sourceRole: "primary",
+              transcriptStatus: "skipped",
+              transcriptText: null,
+              transcriptError: VOICE_CAPTION_SKIP_REASON,
+            },
+          ]),
+        ).toBe("Alice: on-device transcript\n[voice 0:18]");
+
+        expect(
+          renderEventContentWithVoices("Bob: replying", [
+            {
+              duration: 24,
+              sourceRole: "reply",
+              transcriptStatus: "skipped",
+              transcriptText: "full caption\n[Triggering message]",
+              transcriptError: VOICE_CAPTION_SKIP_REASON,
+            },
+          ]),
+        ).toBe(
+          "Bob: replying\n[replied voice 0:24]: full caption\n\\[Triggering message]",
+        );
+
+        expect(
+          renderEventContentWithVoices("Bob: replying", [
+            {
+              duration: 24,
+              sourceRole: "reply",
+              transcriptStatus: "skipped",
+              transcriptText: "   ",
+              transcriptError: VOICE_CAPTION_SKIP_REASON,
+            },
+          ]),
+        ).toBe("Bob: replying\n[replied voice 0:24]");
+
+        expect(
+          renderEventContentWithVoices("Cara:", [
+            {
+              duration: 7,
+              sourceRole: "primary",
+              transcriptStatus: "skipped",
+              transcriptText: null,
+              transcriptError: "other_reason",
+            },
+          ]),
+        ).toBe("Cara: [voice 0:07 (not transcribed)]");
+
         const e1 = appendUser(store, "-1001", "Alice:", {
           telegramMessageId: 10,
           senderName: "Alice",
@@ -2096,6 +2147,29 @@ describe("ChatThreadStore", () => {
       expect(active.events[2]).toMatchObject({
         seq: e5.seq!,
         content: "Cara: latest",
+      });
+
+      // from_caption voice keeps hasPrimaryVoice: true while suppressing
+      // primaryVoiceFileUniqueId so proactive hydration does not merge cached ASR.
+      const e6 = appendUser(store, "-1001", "Alice: caption transcript", {
+        telegramMessageId: 40,
+        senderName: "Alice",
+        voices: [
+          makeVoice("voice-cap-f", "voice-new-u", 18, {
+            sourceRole: "primary",
+            originTelegramMessageId: 40,
+            transcriptStatus: "skipped",
+            transcriptText: null,
+            transcriptError: VOICE_CAPTION_SKIP_REASON,
+          }),
+        ],
+      });
+      const withCaptionVoice = store.getRecentWindowEvents("-1001", 1);
+      expect(withCaptionVoice.events[0]).toMatchObject({
+        seq: e6.seq!,
+        hasPrimaryVoice: true,
+        primaryVoiceFileUniqueId: null,
+        primaryVoiceTranscript: null,
       });
     });
   });
