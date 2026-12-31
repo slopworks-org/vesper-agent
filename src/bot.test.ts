@@ -24,10 +24,12 @@ import {
   ensureGroupBotSettings,
   ERROR_MESSAGE,
 } from "./bot.ts";
-import type {
-  KarmaEvaluationRequest,
-  KarmaEvaluationResult,
-  KarmaEvaluator,
+import {
+  createKarmaEvaluator,
+  type KarmaEvaluationRequest,
+  type KarmaEvaluationResult,
+  type KarmaEvaluator,
+  OPENROUTER_DECISIONS_URL,
 } from "./karma-evaluator.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "./karma-store.ts";
 import type { LogFields, Logger } from "./log.ts";
@@ -3803,6 +3805,163 @@ describe("karma integration in createBot", () => {
         expect(evalRequests[2]?.botAliases).toEqual(["vesp", "веспер"]);
       },
     );
+  });
+
+  test("persists karma_evaluation_logs for real createKarmaEvaluator gate-skipped and escalated toxic turns", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const karmaStore = new KarmaStore(store.getDatabase(), () => nowBase);
+    const { logger } = createTestLogger();
+    const sidecarUrl = "http://chat-karma:8789";
+    let turn = 0;
+
+    const karmaEvaluator = createKarmaEvaluator({
+      apiKey: "sk-or-test-key",
+      sidecarUrl,
+      mode: "hybrid",
+      gateThreshold: 25,
+      logger,
+      fetchFn: (async (input) => {
+        const url = String(input);
+        if (url === `${sidecarUrl}/evaluate`) {
+          turn += 1;
+          return new Response(
+            JSON.stringify(
+              turn === 1
+                ? {
+                    toxic: false,
+                    confidence: 0.08,
+                    severity: null,
+                    category: "none",
+                    latencyMs: 11,
+                    variant: "rumodernbert-base",
+                  }
+                : {
+                    toxic: true,
+                    confidence: 0.68,
+                    severity: "mild",
+                    category: "insult",
+                    latencyMs: 19,
+                    variant: "rumodernbert-base",
+                  },
+            ),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url === OPENROUTER_DECISIONS_URL) {
+          return new Response(
+            JSON.stringify({
+              answers: {
+                directed_at_bot: { type: "noul", noul: 0.91 },
+                severity: {
+                  type: "choice",
+                  choice: "moderate",
+                  confidence: 0.87,
+                },
+                category: {
+                  type: "choice",
+                  choice: "insult",
+                  confidence: 0.84,
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        throw new Error(`Unexpected fetch to ${url}`);
+      }) as typeof fetch,
+    });
+
+    const { bot, send } = setupTestBot("ok", {
+      store,
+      botOptions: {
+        karmaStore,
+        karmaEvaluator,
+        karmaNowMs: () => nowBase,
+        logger,
+      },
+    });
+
+    try {
+      await send(
+        makeGroupUpdate({
+          messageId: 701,
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot hello there",
+          mention: true,
+        }),
+      );
+      await bot.stop();
+
+      expect(
+        karmaStore.getUserState(101, DEFAULT_KARMA_POLICY, nowBase),
+      ).toBeNull();
+      expect(karmaStore.listEvaluationLogs()).toEqual([
+        expect.objectContaining({
+          threadKey: "-1001",
+          telegramMessageId: 701,
+          userId: 101,
+          senderName: "Alice",
+          messageExcerpt: "@vesper_agent_bot hello there",
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          sidecarVariant: "rumodernbert-base",
+          sidecarConfidence: 0.08,
+          sidecarSeverity: null,
+          sidecarCategory: null,
+          sidecarLatencyMs: 11,
+          remoteToxic: null,
+          remoteConfidence: null,
+          remoteSeverity: null,
+          remoteCategory: null,
+        }),
+      ]);
+
+      await send(
+        makeGroupUpdate({
+          messageId: 702,
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot you are useless",
+          mention: true,
+        }),
+      );
+      await bot.stop();
+
+      const detail = karmaStore.getUserDetail(101, DEFAULT_KARMA_POLICY, {
+        nowMs: nowBase,
+      });
+      expect(detail.tracked).toBe(true);
+      expect(detail.events).toHaveLength(1);
+      expect(karmaStore.listEvaluationLogs()[0]).toMatchObject({
+        threadKey: "-1001",
+        telegramMessageId: 702,
+        userId: 101,
+        senderName: "Alice",
+        messageExcerpt: "@vesper_agent_bot you are useless",
+        mode: "hybrid",
+        outcome: "escalated",
+        sidecarVariant: "rumodernbert-base",
+        sidecarConfidence: 0.68,
+        sidecarSeverity: "mild",
+        sidecarCategory: "insult",
+        sidecarLatencyMs: 19,
+        remoteToxic: true,
+        remoteConfidence: 0.91,
+        remoteSeverity: "moderate",
+        remoteCategory: "insult",
+      });
+      expect(karmaStore.getEvaluationLogSummary()).toEqual({
+        totalCount: 2,
+        gateSkippedCount: 1,
+        gateSkippedRate: 0.5,
+        escalatedCount: 1,
+        localOnlyCount: 0,
+        remoteOnlyCount: 0,
+        sidecarFallbackCount: 0,
+        remoteToxicCount: 1,
+      });
+    } finally {
+      store.close();
+    }
   });
 });
 

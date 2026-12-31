@@ -1,6 +1,7 @@
 import type { AgentReasoningEffort } from "../agent.ts";
 import type { CompactThreadResult } from "../compaction.ts";
 import type {
+  KarmaEvaluationLogSummary,
   KarmaEventRecord,
   KarmaSummary,
   KarmaUserState,
@@ -165,6 +166,7 @@ export interface AdminRemindersResponse {
 export interface AdminKarmaListResponse {
   summary: KarmaSummary;
   users: KarmaUserState[];
+  evaluationSummary: KarmaEvaluationLogSummary;
 }
 
 export interface AdminKarmaUserDetailResponse {
