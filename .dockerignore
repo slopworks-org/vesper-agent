@@ -36,7 +36,8 @@ logs
 *.swp
 .DS_Store
 
-# docker / docs (not needed in the image)
+# docker / docs / repo assets (not needed in the image)
+assets
 Dockerfile
 .dockerignore
 docker-compose.yml
