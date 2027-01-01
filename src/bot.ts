@@ -8,7 +8,7 @@ import type {
   MessageOriginChat,
 } from "grammy/types";
 import {
-  isChatIngestAllowed,
+  isChatAllowed,
   isReplyAllowed,
   resolveVerifiedSenderUserId,
 } from "./access-control.ts";
@@ -675,7 +675,10 @@ function isMessageChatIngestAllowed(
   options: CreateBotOptions,
   message: Pick<Message, "chat">,
 ): boolean {
-  return isChatIngestAllowed(options.settingsStore?.get(), message.chat.id);
+  return isChatAllowed(
+    options.settingsStore?.get().allowedChatIds,
+    message.chat.id,
+  );
 }
 
 function isMessageReplyAllowed(

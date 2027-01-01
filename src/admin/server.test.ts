@@ -414,7 +414,7 @@ describe("createAdminServer", () => {
     expect(stateRes.body.status.bot.username).toBe("vesper_test_bot");
     expect(stateRes.body.overriddenKeys).toEqual([]);
     expect(stateRes.body.settings.allowedUserIds).toEqual([]);
-    expect(stateRes.body.settings.allowedChatUsers).toEqual({});
+    expect(stateRes.body.settings.chatAccessRules).toEqual({});
     expect(stateRes.body.knownUsers).toEqual([
       { userId: 424_242, senderName: "Alice", lastSeenAt: 1_750_000_000_000 },
     ]);
@@ -422,12 +422,12 @@ describe("createAdminServer", () => {
     const badPatch = await patchSettings<AdminErrorResponse>({
       maxContextChars: 100,
       allowedUserIds: [-1001],
-      allowedChatUsers: { "1001": [1] },
+      chatAccessRules: { "1001": { mode: "all" } },
     });
     expect(badPatch.status).toBe(400);
     expect(badPatch.body.fieldErrors?.maxContextChars).toBeDefined();
     expect(badPatch.body.fieldErrors?.allowedUserIds).toBeDefined();
-    expect(badPatch.body.fieldErrors?.allowedChatUsers).toBeDefined();
+    expect(badPatch.body.fieldErrors?.chatAccessRules).toBeDefined();
 
     expect(
       (
@@ -452,7 +452,10 @@ describe("createAdminServer", () => {
       repliesEnabled: false,
       allowedChatIds: [-100555],
       allowedUserIds: [424_242, 987_654],
-      allowedChatUsers: { "-100555": [424_242], "-100666": [] },
+      chatAccessRules: {
+        "-100555": { mode: "allowlist", userIds: [424_242] },
+        "-100666": { mode: "global" },
+      },
     });
     expect(patched.status).toBe(200);
     expect(patched.body.settings).toMatchObject({
@@ -460,24 +463,26 @@ describe("createAdminServer", () => {
       repliesEnabled: false,
       allowedChatIds: [-100555],
       allowedUserIds: [424_242, 987_654],
-      allowedChatUsers: { "-100555": [424_242] },
+      chatAccessRules: {
+        "-100555": { mode: "allowlist", userIds: [424_242] },
+      },
     });
     expect(settingsStore.get().model).toBe("anthropic/claude-sonnet-4");
     expect(settingsStore.get().allowedUserIds).toEqual([424_242, 987_654]);
-    expect(settingsStore.get().allowedChatUsers).toEqual({
-      "-100555": [424_242],
+    expect(settingsStore.get().chatAccessRules).toEqual({
+      "-100555": { mode: "allowlist", userIds: [424_242] },
     });
 
     const partialReset = await apiJson<AdminSettingsResponse>(
       "/api/settings/reset",
       {
         method: "POST",
-        body: { keys: ["allowedUserIds", "allowedChatUsers"] },
+        body: { keys: ["allowedUserIds", "chatAccessRules"] },
       },
     );
     expect(partialReset.status).toBe(200);
     expect(partialReset.body.settings.allowedUserIds).toEqual([]);
-    expect(partialReset.body.settings.allowedChatUsers).toEqual({});
+    expect(partialReset.body.settings.chatAccessRules).toEqual({});
     expect(partialReset.body.settings.allowedChatIds).toEqual([-100555]);
 
     const fullReset = await apiJson<AdminSettingsResponse>(
@@ -488,7 +493,7 @@ describe("createAdminServer", () => {
     expect(fullReset.body.overriddenKeys).toEqual([]);
     expect(settingsStore.get().repliesEnabled).toBe(true);
     expect(settingsStore.get().allowedUserIds).toEqual([]);
-    expect(settingsStore.get().allowedChatUsers).toEqual({});
+    expect(settingsStore.get().chatAccessRules).toEqual({});
   });
 
   test("inspects threads, compacts on demand, clears thread memory with epoch rotation, and reapplies group settings", async () => {
@@ -550,7 +555,7 @@ describe("createAdminServer", () => {
     expect(getReapplyCalls()).toBe(1);
   });
 
-  test("computes thread isAllowed using two-level OR ingestion semantics", async () => {
+  test("computes thread isAllowed strictly from allowedChatIds regardless of global allowedUserIds", async () => {
     const { store, settingsStore, apiJson } = await startTestAdminServer();
     store.appendEvent({
       threadKey: "-10042",
@@ -585,18 +590,27 @@ describe("createAdminServer", () => {
     );
     expect(blockedDetail.body.thread.isAllowed).toBe(false);
 
-    // Adding global allowedUserIds makes all groups ingest-allowed (OR model)
+    // Adding global allowedUserIds keeps unlisted group blocked (mandatory group gate)
     settingsStore.update({ allowedUserIds: [101] });
-    const orThreads = await apiJson<AdminThreadsResponse>("/api/threads");
+    const combinedThreads = await apiJson<AdminThreadsResponse>("/api/threads");
     expect(
       Object.fromEntries(
-        orThreads.body.threads.map((t) => [t.threadKey, t.isAllowed]),
+        combinedThreads.body.threads.map((t) => [t.threadKey, t.isAllowed]),
       ),
-    ).toEqual({ "-10042": true, "-10099": true });
-    const unblockedDetail = await apiJson<AdminThreadDetailResponse>(
+    ).toEqual({ "-10042": true, "-10099": false });
+    const stillBlockedDetail = await apiJson<AdminThreadDetailResponse>(
       "/api/threads/-10099",
     );
-    expect(unblockedDetail.body.thread.isAllowed).toBe(true);
+    expect(stillBlockedDetail.body.thread.isAllowed).toBe(false);
+
+    // Clearing allowedChatIds opens all groups
+    settingsStore.update({ allowedChatIds: [] });
+    const openThreads = await apiJson<AdminThreadsResponse>("/api/threads");
+    expect(
+      Object.fromEntries(
+        openThreads.body.threads.map((t) => [t.threadKey, t.isAllowed]),
+      ),
+    ).toEqual({ "-10042": true, "-10099": true });
   });
 
   test("supports reverse-proxy subpaths with canonical trailing-slash redirect", async () => {

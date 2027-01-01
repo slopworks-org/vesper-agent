@@ -607,24 +607,31 @@ describe("createAutosaveController", () => {
       expect(h.data.saved[key]).toEqual([...val]);
     }
 
-    h.edit("allowedChatUsers", { "-1001234567890": [123456789] }, "immediate");
+    h.edit(
+      "chatAccessRules",
+      {
+        "-1001234567890": { mode: "allowlist", userIds: [123456789] },
+      },
+      "immediate",
+    );
     await sleep(5);
-    expect(h.data.saved.allowedChatUsers).toEqual({
-      "-1001234567890": [123456789],
+    expect(h.data.saved.chatAccessRules).toEqual({
+      "-1001234567890": { mode: "allowlist", userIds: [123456789] },
     });
-    expect(h.data.draft.allowedChatUsers).toEqual({
-      "-1001234567890": [123456789],
+    expect(h.data.draft.chatAccessRules).toEqual({
+      "-1001234567890": { mode: "allowlist", userIds: [123456789] },
     });
-    expect(h.data.draft.allowedChatUsers).not.toBe(
-      h.data.saved.allowedChatUsers,
-    );
-    expect(h.data.draft.allowedChatUsers["-1001234567890"]).not.toBe(
-      h.data.saved.allowedChatUsers["-1001234567890"],
-    );
-    h.data.draft.allowedChatUsers["-1001234567890"]!.push(987654321);
-    expect(h.data.saved.allowedChatUsers["-1001234567890"]).toEqual([
-      123456789,
-    ]);
+    expect(h.data.draft.chatAccessRules).not.toBe(h.data.saved.chatAccessRules);
+    const draftRule = h.data.draft.chatAccessRules["-1001234567890"]!;
+    const savedRule = h.data.saved.chatAccessRules["-1001234567890"]!;
+    expect(draftRule).not.toBe(savedRule);
+    if (draftRule.mode === "allowlist") {
+      draftRule.userIds.push(987654321);
+    }
+    expect(h.data.saved.chatAccessRules["-1001234567890"]).toEqual({
+      mode: "allowlist",
+      userIds: [123456789],
+    });
   });
 
   test("resync() restores dirty error or invalid state after cancelAndWaitForIdle()", async () => {

@@ -69,7 +69,7 @@ describe("RuntimeSettingsStore", () => {
         expect(snapshot.settings.repliesEnabled).toBe(true);
         expect(snapshot.settings.allowedChatIds).toEqual([]);
         expect(snapshot.settings.allowedUserIds).toEqual([]);
-        expect(snapshot.settings.allowedChatUsers).toEqual({});
+        expect(snapshot.settings.chatAccessRules).toEqual({});
         expect(snapshot.overriddenKeys).toEqual([]);
       },
       {
@@ -88,9 +88,11 @@ describe("RuntimeSettingsStore", () => {
         repliesEnabled: false,
         allowedChatIds: [-1001, -1002, -1001],
         allowedUserIds: [202, 101, 202, 303],
-        allowedChatUsers: {
-          "-01001": [202, 101, 202],
-          "-1002": [],
+        chatAccessRules: {
+          "-1001": { mode: "allowlist", userIds: [202, 101, 202] },
+          "-1002": { mode: "all" },
+          "-1003": { mode: "global" },
+          "-1004": { mode: "allowlist", userIds: [] },
         },
         maxContextChars: 64_000,
       });
@@ -102,8 +104,9 @@ describe("RuntimeSettingsStore", () => {
       expect(updated.settings.repliesEnabled).toBe(false);
       expect(updated.settings.allowedChatIds).toEqual([-1001, -1002]);
       expect(updated.settings.allowedUserIds).toEqual([202, 101, 303]);
-      expect(updated.settings.allowedChatUsers).toEqual({
-        "-1001": [202, 101],
+      expect(updated.settings.chatAccessRules).toEqual({
+        "-1001": { mode: "allowlist", userIds: [202, 101] },
+        "-1002": { mode: "all" },
       });
       expect(updated.overriddenKeys).toEqual([
         "model",
@@ -111,7 +114,7 @@ describe("RuntimeSettingsStore", () => {
         "repliesEnabled",
         "allowedChatIds",
         "allowedUserIds",
-        "allowedChatUsers",
+        "chatAccessRules",
         "maxContextChars",
       ]);
 
@@ -173,60 +176,72 @@ describe("RuntimeSettingsStore", () => {
       }
 
       const tooManyChats = Object.fromEntries(
-        Array.from({ length: 501 }, (_, idx) => [`-${1000 + idx}`, [1]]),
+        Array.from({ length: 501 }, (_, idx) => [
+          `-${1000 + idx}`,
+          { mode: "all" },
+        ]),
       );
       for (const badMap of [
         null,
         [],
         "not-an-object",
         new Date(),
-        new Map([["-1001", [1]]]),
+        new Map([["-1001", { mode: "all" }]]),
         new Set([-1001]),
         tooManyChats,
-        { "1001": [1] },
-        { "0": [1] },
-        { "-0": [1] },
-        { abc: [1] },
-        { "-9007199254740992": [1] },
-        { "-1001": "123" },
-        { "-1001": [0] },
-        { "-1001": [-5] },
-        { "-1001": [12.5] },
-        { "-1001": [Number.MAX_SAFE_INTEGER + 1] },
-        { "-1001": Array.from({ length: 501 }, (_, idx) => idx + 1) },
+        { "1001": { mode: "all" } },
+        { "0": { mode: "all" } },
+        { "-0": { mode: "all" } },
+        { "-01001": { mode: "all" } },
+        { abc: { mode: "all" } },
+        { "-9007199254740992": { mode: "all" } },
+        { "-1001": null },
+        { "-1001": [] },
+        { "-1001": new Date() },
+        { "-1001": { mode: "custom" } },
+        { "-1001": { mode: "all", userIds: [1] } },
+        { "-1001": { mode: "global", extra: true } },
+        { "-1001": { mode: "allowlist" } },
+        { "-1001": { mode: "allowlist", userIds: "123" } },
+        { "-1001": { mode: "allowlist", userIds: [0] } },
+        { "-1001": { mode: "allowlist", userIds: [-5] } },
+        { "-1001": { mode: "allowlist", userIds: [12.5] } },
         {
-          "-01001": Array.from({ length: 300 }, (_, idx) => idx + 1),
-          "-1001": Array.from({ length: 201 }, (_, idx) => idx + 301),
+          "-1001": {
+            mode: "allowlist",
+            userIds: [Number.MAX_SAFE_INTEGER + 1],
+          },
+        },
+        {
+          "-1001": {
+            mode: "allowlist",
+            userIds: Array.from({ length: 501 }, (_, idx) => idx + 1),
+          },
+        },
+        {
+          "-1001": { mode: "allowlist", userIds: [1], extra: "bad" },
         },
       ]) {
         expectValidationError(
           store,
-          { allowedChatUsers: badMap },
-          "allowedChatUsers",
+          { chatAccessRules: badMap },
+          "chatAccessRules",
         );
       }
 
-      // Duplicate keys canonicalizing to the same chatId merge deduplicating in order
-      const mergedCanonical = store.update({
-        allowedChatUsers: {
-          "-01001": [202, 101],
-          "-1001": [101, 303, 202],
+      // Default "global" and empty "allowlist" entries are normalized away so empty maps are not stored as overrides
+      const emptyNormalized = store.update({
+        chatAccessRules: {
+          "-1001": { mode: "global" },
+          "-1002": { mode: "allowlist", userIds: [] },
         },
       });
-      expect(mergedCanonical.settings.allowedChatUsers).toEqual({
-        "-1001": [202, 101, 303],
-      });
-
-      // Empty per-chat arrays are normalized away so empty maps are not stored as overrides
-      const emptyNormalized = store.update({
-        allowedChatUsers: { "-1001": [], "-1002": [] },
-      });
-      expect(emptyNormalized.settings.allowedChatUsers).toEqual({});
-      expect(emptyNormalized.overriddenKeys).not.toContain("allowedChatUsers");
+      expect(emptyNormalized.settings.chatAccessRules).toEqual({});
+      expect(emptyNormalized.overriddenKeys).not.toContain("chatAccessRules");
     });
   });
 
-  test("falls back gracefully on corrupt allowedUserIds and allowedChatUsers DB rows while preserving valid overrides", () => {
+  test("falls back gracefully on corrupt allowedUserIds and chatAccessRules DB rows while preserving valid overrides", () => {
     withStore((store1, db) => {
       store1.update({ model: "openai/gpt-4.1-mini", allowedChatIds: [-1001] });
       db.prepare(
@@ -234,13 +249,17 @@ describe("RuntimeSettingsStore", () => {
       ).run("allowedUserIds", JSON.stringify([-10, 0]), Date.now());
       db.prepare(
         "INSERT OR REPLACE INTO bot_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
-      ).run("allowedChatUsers", JSON.stringify({ "1001": [1] }), Date.now());
+      ).run(
+        "chatAccessRules",
+        JSON.stringify({ "1001": { mode: "all" } }),
+        Date.now(),
+      );
 
       const store2 = new RuntimeSettingsStore(db);
       expect(store2.get().model).toBe("openai/gpt-4.1-mini");
       expect(store2.get().allowedChatIds).toEqual([-1001]);
       expect(store2.get().allowedUserIds).toEqual([]);
-      expect(store2.get().allowedChatUsers).toEqual({});
+      expect(store2.get().chatAccessRules).toEqual({});
     });
   });
 
@@ -251,17 +270,19 @@ describe("RuntimeSettingsStore", () => {
         imagesEnabled: false,
         imageDetail: "high",
         allowedUserIds: [111, 222],
-        allowedChatUsers: { "-1001": [111] },
+        chatAccessRules: {
+          "-1001": { mode: "allowlist", userIds: [111] },
+        },
       });
 
       const partial = store.reset([
         "model",
         "allowedUserIds",
-        "allowedChatUsers",
+        "chatAccessRules",
       ]);
       expect(partial.settings.model).toBe(DEFAULT_MODEL);
       expect(partial.settings.allowedUserIds).toEqual([]);
-      expect(partial.settings.allowedChatUsers).toEqual({});
+      expect(partial.settings.chatAccessRules).toEqual({});
       expect(partial.settings.imagesEnabled).toBe(false);
       expect(partial.overriddenKeys).toEqual(["imagesEnabled", "imageDetail"]);
 
@@ -1004,43 +1025,64 @@ describe("admin web state helpers", () => {
     draft.model = "anthropic/claude-sonnet-4";
     draft.allowedChatIds = [-100999];
     draft.allowedUserIds = [101, 202];
-    draft.allowedChatUsers = { "-100999": [101, 202] };
+    draft.chatAccessRules = {
+      "-100999": { mode: "allowlist", userIds: [101, 202] },
+    };
     expect(saved.allowedUserIds).toEqual([]);
-    expect(saved.allowedChatUsers).toEqual({});
+    expect(saved.chatAccessRules).toEqual({});
     expect(isSettingsDirty(saved, draft)).toBe(true);
     const diff = computeSettingsDiff(saved, draft);
     expect(diff).toEqual({
       model: "anthropic/claude-sonnet-4",
       allowedChatIds: [-100999],
       allowedUserIds: [101, 202],
-      allowedChatUsers: { "-100999": [101, 202] },
+      chatAccessRules: {
+        "-100999": { mode: "allowlist", userIds: [101, 202] },
+      },
     });
     // Diff clones nested arrays so later mutations don't alias draft
-    diff.allowedChatUsers!["-100999"]!.push(303);
-    expect(draft.allowedChatUsers["-100999"]).toEqual([101, 202]);
+    const diffRule = diff.chatAccessRules!["-100999"]!;
+    if (diffRule.mode === "allowlist") {
+      diffRule.userIds.push(303);
+    }
+    expect(draft.chatAccessRules["-100999"]).toEqual({
+      mode: "allowlist",
+      userIds: [101, 202],
+    });
 
-    // Key-order-independent equality for allowedChatUsers, order-sensitive for arrays
+    // Key-order-independent equality for chatAccessRules, order-sensitive for userIds
     const a = cloneRuntimeSettings(DEFAULT_RUNTIME_SETTINGS);
     const b = cloneRuntimeSettings(DEFAULT_RUNTIME_SETTINGS);
-    a.allowedChatUsers = { "-1001": [1, 2], "-1002": [3] };
-    b.allowedChatUsers = { "-1002": [3], "-1001": [1, 2] };
+    a.chatAccessRules = {
+      "-1001": { mode: "allowlist", userIds: [1, 2] },
+      "-1002": { mode: "all" },
+    };
+    b.chatAccessRules = {
+      "-1002": { mode: "all" },
+      "-1001": { mode: "allowlist", userIds: [1, 2] },
+    };
     expect(isSettingsDirty(a, b)).toBe(false);
-    b.allowedChatUsers = { "-1002": [3], "-1001": [2, 1] };
+    b.chatAccessRules = {
+      "-1002": { mode: "all" },
+      "-1001": { mode: "allowlist", userIds: [2, 1] },
+    };
     expect(isSettingsDirty(a, b)).toBe(true);
 
     expect(validateDraftSettings(draft)).toEqual({});
 
     draft.allowedChatIds = [123];
     draft.allowedUserIds = [-5];
-    draft.allowedChatUsers = { "123": [1] };
+    draft.chatAccessRules = { "123": { mode: "all" } };
     const allowlistErrors = validateDraftSettings(draft);
     expect(allowlistErrors.allowedChatIds).toBeDefined();
     expect(allowlistErrors.allowedUserIds).toBeDefined();
-    expect(allowlistErrors.allowedChatUsers).toBeDefined();
+    expect(allowlistErrors.chatAccessRules).toBeDefined();
 
     draft.allowedChatIds = [-100999];
     draft.allowedUserIds = [101, 202];
-    draft.allowedChatUsers = { "-100999": [101, 202] };
+    draft.chatAccessRules = {
+      "-100999": { mode: "allowlist", userIds: [101, 202] },
+    };
     draft.retainContextPercent = 70;
     draft.maxSummaryPercent = 30;
     expect(validateDraftSettings(draft).maxSummaryPercent).toBeDefined();

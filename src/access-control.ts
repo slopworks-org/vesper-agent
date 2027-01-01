@@ -8,10 +8,23 @@ export const SYNTHETIC_TELEGRAM_SENDER_IDS: ReadonlySet<number> = new Set([
   777_000, 136_817_688, 1_087_968_824,
 ]);
 
+export type ChatUserAccessMode = "all" | "global" | "allowlist";
+
+export type ChatUserAccessRule =
+  | { mode: "all" }
+  | { mode: "global" }
+  | { mode: "allowlist"; userIds: number[] };
+
+type ChatUserAccessRuleReadonly =
+  | { readonly mode: "all" }
+  | { readonly mode: "global" }
+  | { readonly mode: "allowlist"; readonly userIds: readonly number[] };
+
 export interface AccessPolicy {
   allowedChatIds?: readonly number[] | undefined;
   allowedUserIds?: readonly number[] | undefined;
-  allowedChatUsers?: Readonly<Record<string, readonly number[]>> | undefined;
+  chatAccessRules?:
+    Readonly<Record<string, ChatUserAccessRuleReadonly>> | undefined;
 }
 
 export interface AccessTarget {
@@ -46,22 +59,17 @@ export function resolveVerifiedSenderUserId(
 }
 
 /**
- * Returns the non-empty per-chat user allowlist for `chatId`, or `undefined`
- * when no per-chat user restriction is configured for that chat.
+ * Evaluates whether a group chat is allowed for context ingestion and replies.
+ * Empty `allowedChatIds` allows all group chats; non-empty requires `chatId` match.
  */
-export function getChatUserAllowlist(
-  allowedChatUsers: Readonly<Record<string, readonly number[]>> | undefined,
+export function isChatAllowed(
+  allowedChatIds: readonly number[] | undefined,
   chatId: number,
-): readonly number[] | undefined {
-  if (!allowedChatUsers) {
-    return undefined;
+): boolean {
+  if (!allowedChatIds || allowedChatIds.length === 0) {
+    return true;
   }
-  const key = String(chatId);
-  if (!Object.hasOwn(allowedChatUsers, key)) {
-    return undefined;
-  }
-  const users = allowedChatUsers[key];
-  return users && users.length > 0 ? users : undefined;
+  return allowedChatIds.includes(chatId);
 }
 
 export function isUserAllowed(
@@ -83,50 +91,51 @@ export function isUserAllowed(
 }
 
 /**
- * Evaluates whether messages and edits from `chatId` should be ingested into
- * thread context:
- * - Always allowed when `policy` is undefined, `allowedChatIds` is empty, or
- *   `allowedUserIds` is non-empty (since global allowed users can trigger
- *   replies in any group chat and need full group context).
- * - Restricted to `allowedChatIds` only when `allowedChatIds` is non-empty and
- *   `allowedUserIds` is empty.
+ * Resolves the effective per-chat user access rule for `chatId`.
+ * Entries for chats not in `allowedChatIds` (or when `allowedChatIds` is empty)
+ * and empty allowlist rules fall back to `{ mode: "global" }`.
  */
-export function isChatIngestAllowed(
+export function resolveChatAccessRule(
   policy: AccessPolicy | undefined,
   chatId: number,
-): boolean {
-  if (!policy) {
-    return true;
+): ChatUserAccessRuleReadonly {
+  if (
+    !policy?.allowedChatIds ||
+    policy.allowedChatIds.length === 0 ||
+    !policy.allowedChatIds.includes(chatId)
+  ) {
+    return { mode: "global" };
   }
-  const hasAllowedChats = Boolean(
-    policy.allowedChatIds && policy.allowedChatIds.length > 0,
-  );
-  const hasAllowedUsers = Boolean(
-    policy.allowedUserIds && policy.allowedUserIds.length > 0,
-  );
-  if (!hasAllowedChats || hasAllowedUsers) {
-    return true;
+  const rules = policy.chatAccessRules;
+  const key = String(chatId);
+  if (!rules || !Object.hasOwn(rules, key)) {
+    return { mode: "global" };
   }
-  return policy.allowedChatIds!.includes(chatId);
+  const rule = rules[key];
+  if (!rule || rule.mode === "global") {
+    return { mode: "global" };
+  }
+  if (rule.mode === "all") {
+    return { mode: "all" };
+  }
+  if (rule.mode === "allowlist" && rule.userIds.length > 0) {
+    return rule;
+  }
+  return { mode: "global" };
 }
 
 /**
- * Evaluates whether a message is allowed to trigger a bot reply under the
- * two-level OR access policy:
- * - Open mode: if both `allowedChatIds` and `allowedUserIds` are empty, all
- *   groups and all senders (including anonymous admins & channel posts) are
- *   allowed.
- * - Otherwise, a message is allowed if:
- *   1. Global user match: `allowedUserIds` is non-empty AND sender has a
- *      verified human user ID in `allowedUserIds` (in any group), OR
- *   2. Group match (+ Level 2 per-chat user restriction): `allowedChatIds` is
- *      non-empty AND `chat.id` is in `allowedChatIds` AND either
- *      `allowedChatUsers[String(chat.id)]` is absent/empty (allowing all
- *      senders in that group) or sender has a verified human user ID in that
- *      per-chat list.
- *
- * Orphaned `allowedChatUsers` entries for chats not in `allowedChatIds` have
- * no effect.
+ * Evaluates whether a message is allowed to trigger a bot reply:
+ * 1. Chat-level gate is always enforced: when `allowedChatIds` is non-empty,
+ *    `chat.id` must be listed (for both ingestion and replies).
+ * 2. Inside an allowed chat, per-chat `chatAccessRules[String(chat.id)]`
+ *    determines who can trigger replies (defaulting to `{ mode: "global" }`):
+ *    - `"all"`: anyone in this group (including anonymous admins & channel posts)
+ *      can trigger replies, overriding global `allowedUserIds`.
+ *    - `"global"`: follows global `allowedUserIds` (empty allows everyone;
+ *      non-empty requires a verified human user ID in `allowedUserIds`).
+ *    - `"allowlist"`: allows verified human users in `allowedUserIds` OR
+ *      `rule.userIds` (synthetic/proxy senders are always denied).
  */
 export function isReplyAllowed(
   policy: AccessPolicy | undefined,
@@ -135,32 +144,25 @@ export function isReplyAllowed(
   if (!policy) {
     return true;
   }
-  const hasAllowedChats = Boolean(
-    policy.allowedChatIds && policy.allowedChatIds.length > 0,
-  );
-  const hasAllowedUsers = Boolean(
-    policy.allowedUserIds && policy.allowedUserIds.length > 0,
-  );
-  if (!hasAllowedChats && !hasAllowedUsers) {
+  if (!isChatAllowed(policy.allowedChatIds, target.chat.id)) {
+    return false;
+  }
+
+  const rule = resolveChatAccessRule(policy, target.chat.id);
+  if (rule.mode === "all") {
     return true;
   }
 
   const verifiedUserId = resolveVerifiedSenderUserId(target);
-
-  if (hasAllowedUsers && isUserAllowed(policy.allowedUserIds, verifiedUserId)) {
-    return true;
+  if (rule.mode === "global") {
+    return isUserAllowed(policy.allowedUserIds, verifiedUserId);
   }
 
-  if (hasAllowedChats && policy.allowedChatIds!.includes(target.chat.id)) {
-    const chatUsers = getChatUserAllowlist(
-      policy.allowedChatUsers,
-      target.chat.id,
-    );
-    if (!chatUsers) {
-      return true;
-    }
-    return isUserAllowed(chatUsers, verifiedUserId);
+  if (verifiedUserId === undefined) {
+    return false;
   }
-
-  return false;
+  return (
+    (policy.allowedUserIds?.includes(verifiedUserId) ?? false) ||
+    rule.userIds.includes(verifiedUserId)
+  );
 }
