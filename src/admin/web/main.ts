@@ -21,7 +21,9 @@ import {
   routesEqual,
 } from "./routing.ts";
 import {
+  renderAccessChatScreen,
   renderAccessScreen,
+  resetAccessChatScreenState,
   resetAccessScreenState,
 } from "./screens/access.ts";
 import {
@@ -123,6 +125,7 @@ const PARENT_CHILD_ROUTES: Readonly<
   provider: "model",
   "karma-user": "karma",
   "mcp-server": "tools",
+  "access-chat": "access",
 };
 
 let data: AppData | null = null;
@@ -287,7 +290,19 @@ function resetAllScreenStates(): void {
 }
 
 function syncScreenResets(from: Route | undefined, to: Route): void {
-  if (from?.name === "access" || to.name === "access") resetAccessScreenState();
+  if (
+    (from?.name === "access" || from?.name === "access-chat") &&
+    to.name !== "access" &&
+    to.name !== "access-chat"
+  ) {
+    resetAccessScreenState();
+  }
+  if (
+    from?.name === "access-chat" &&
+    (to.name !== "access-chat" || to.chatId !== from.chatId)
+  ) {
+    resetAccessChatScreenState();
+  }
   if (from?.name === "aliases" && to.name !== "aliases") {
     resetAliasesScreenState();
   }
@@ -1667,6 +1682,10 @@ function navigate(route: Route): void {
   autosave.flush();
   const top = navStack.at(-1);
   if (top && routesEqual(top.route, route)) return;
+  if (navStack.length >= 2 && routesEqual(navStack.at(-2)!.route, route)) {
+    goBack();
+    return;
+  }
   if (top) top.scrollY = getScrollY();
   pendingHistoryBacks = 0;
   syncScreenResets(top?.route, route);
@@ -1800,6 +1819,8 @@ function renderScreenContent(ctx: ScreenContext, route: Route): HTMLElement {
       return renderKarmaUserScreen(ctx, route.userId);
     case "mcp-server":
       return renderMcpServerScreen(ctx, route.serverId);
+    case "access-chat":
+      return renderAccessChatScreen(ctx, route.chatId);
     default:
       return SIMPLE_SCREENS[route.name](ctx);
   }

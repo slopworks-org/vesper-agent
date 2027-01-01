@@ -23,7 +23,12 @@ describe("parseRouteFromSearch", () => {
     const screens: Array<
       Exclude<
         Route["name"],
-        "home" | "thread-detail" | "provider" | "karma-user" | "mcp-server"
+        | "home"
+        | "thread-detail"
+        | "provider"
+        | "karma-user"
+        | "mcp-server"
+        | "access-chat"
       >
     > = [
       "model",
@@ -125,6 +130,25 @@ describe("parseRouteFromSearch", () => {
       name: "home",
     });
   });
+
+  test("parses access-chat with negative integer chatId and falls back to home when invalid", () => {
+    expect(
+      parseRouteFromSearch("?screen=access-chat&chatId=-1002145980205"),
+    ).toEqual({
+      name: "access-chat",
+      chatId: -1002145980205,
+    });
+    for (const search of [
+      "?screen=access-chat",
+      "?screen=access-chat&chatId=0",
+      "?screen=access-chat&chatId=-0",
+      "?screen=access-chat&chatId=1001",
+      "?screen=access-chat&chatId=abc",
+      "?screen=access-chat&chatId=-9007199254740992",
+    ]) {
+      expect(parseRouteFromSearch(search)).toEqual({ name: "home" });
+    }
+  });
 });
 
 describe("buildNavStackForRoute", () => {
@@ -170,6 +194,14 @@ describe("buildNavStackForRoute", () => {
           { name: "home" },
           { name: "tools" },
           { name: "mcp-server", serverId: "github-a1b2c3" },
+        ],
+      ],
+      [
+        { name: "access-chat", chatId: -1002145980205 },
+        [
+          { name: "home" },
+          { name: "access" },
+          { name: "access-chat", chatId: -1002145980205 },
         ],
       ],
     ];
@@ -269,6 +301,28 @@ describe("buildRouteUrl", () => {
       }),
     ).toBe(`/?theme=dark${hash}`);
   });
+
+  test("builds and cleans access and access-chat query params", () => {
+    expect(url("/", "?theme=dark", { name: "access" })).toBe(
+      `/?theme=dark&screen=access${hash}`,
+    );
+    expect(
+      url("/", "?theme=dark", {
+        name: "access-chat",
+        chatId: -1002145980205,
+      }),
+    ).toBe(`/?theme=dark&screen=access-chat&chatId=-1002145980205${hash}`);
+    expect(
+      url("/", "?theme=dark&screen=access-chat&chatId=-1002145980205", {
+        name: "access",
+      }),
+    ).toBe(`/?theme=dark&screen=access${hash}`);
+    expect(
+      url("/", "?theme=dark&screen=access-chat&chatId=-1002145980205", {
+        name: "home",
+      }),
+    ).toBe(`/?theme=dark${hash}`);
+  });
 });
 
 describe("routesEqual", () => {
@@ -320,6 +374,17 @@ describe("routesEqual", () => {
         { name: "mcp-server", serverId: "b" },
         false,
       ],
+      [
+        { name: "access-chat", chatId: -1001 },
+        { name: "access-chat", chatId: -1001 },
+        true,
+      ],
+      [
+        { name: "access-chat", chatId: -1001 },
+        { name: "access-chat", chatId: -1002 },
+        false,
+      ],
+      [{ name: "access-chat", chatId: -1001 }, { name: "access" }, false],
     ];
     for (const [a, b, expected] of cases) {
       expect(routesEqual(a, b)).toBe(expected);

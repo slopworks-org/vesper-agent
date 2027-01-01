@@ -78,15 +78,21 @@ describe("startDemoAdminServer", () => {
     expect(
       state.threads.some((t) => t.threadKey === DEMO_PRIMARY_THREAD_KEY),
     ).toBe(true);
+    // Unlisted chat (-1002145980399) is always blocked when allowedChatIds is non-empty
     expect(state.threads.some((t) => !t.isAllowed)).toBe(true);
     expect(state.knownUsers.length).toBe(5);
     expect(state.settings.allowedUserIds.length).toBeGreaterThan(0);
+    expect(state.settings.chatAccessRules).toEqual({
+      "-1002145980112": { mode: "all" },
+      "-1002145980205": { mode: "allowlist", userIds: [201_100_004] },
+    });
     expect(
       state.knownUsers.some(
         (u) => !state.settings.allowedUserIds.includes(u.userId),
       ),
     ).toBe(true);
     expect(state.overriddenKeys).toContain("allowedUserIds");
+    expect(state.overriddenKeys).toContain("chatAccessRules");
     expect(state.overriddenKeys.length).toBeGreaterThan(0);
     expect(state.karmaSummary).toEqual({
       trackedCount: 4,
@@ -263,6 +269,7 @@ describe("startDemoAdminServer", () => {
     expect(state.knownUsers).toEqual([]);
     expect(state.settings.allowedChatIds).toEqual([]);
     expect(state.settings.allowedUserIds).toEqual([]);
+    expect(state.settings.chatAccessRules).toEqual({});
     expect(state.overriddenKeys).toEqual([]);
     expect(state.karmaSummary).toEqual({
       trackedCount: 0,

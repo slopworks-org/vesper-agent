@@ -1,3 +1,4 @@
+import type { ChatUserAccessRule } from "../access-control.ts";
 import type {
   AgentImageDetail,
   AgentReasoningEffort,
@@ -38,6 +39,7 @@ export interface RuntimeSettings {
   triggerAliases: string[];
   allowedChatIds: number[];
   allowedUserIds: number[];
+  chatAccessRules: Record<string, ChatUserAccessRule>;
 
   // Context & Semantic Compaction
   maxContextChars: number;
@@ -192,6 +194,10 @@ type SettingSpec<T = unknown> =
       sign: "negative" | "positive";
       default: readonly number[];
     }
+  | {
+      kind: "chatAccessRuleMap";
+      default: Readonly<Record<string, ChatUserAccessRule>>;
+    }
   | { kind: "aliasList"; default: readonly string[] }
   | { kind: "domainList"; label: string; default: readonly string[] };
 
@@ -298,6 +304,7 @@ const SETTING_SPECS: {
   triggerAliases: { kind: "aliasList", default: DEFAULT_TRIGGER_ALIASES },
   allowedChatIds: { kind: "idList", sign: "negative", default: [] },
   allowedUserIds: { kind: "idList", sign: "positive", default: [] },
+  chatAccessRules: { kind: "chatAccessRuleMap", default: {} },
   maxContextChars: int(
     120_000,
     4_000,
@@ -427,10 +434,49 @@ const SETTING_SPECS: {
 export const SETTING_KEYS = Object.keys(SETTING_SPECS) as RuntimeSettingKey[];
 export const SETTING_KEY_SET = new Set<string>(SETTING_KEYS);
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function cloneChatAccessRule(rule: ChatUserAccessRule): ChatUserAccessRule {
+  if (rule.mode === "allowlist") {
+    return { mode: "allowlist", userIds: [...rule.userIds] };
+  }
+  return { mode: rule.mode };
+}
+
+function cloneChatAccessRules(
+  map: Readonly<Record<string, ChatUserAccessRule>>,
+): Record<string, ChatUserAccessRule> {
+  const copy: Record<string, ChatUserAccessRule> = {};
+  for (const [chatId, rule] of Object.entries(map)) {
+    copy[chatId] = cloneChatAccessRule(rule);
+  }
+  return copy;
+}
+
+export function cloneSettingValue<K extends RuntimeSettingKey>(
+  value: RuntimeSettings[K],
+): RuntimeSettings[K] {
+  if (Array.isArray(value)) {
+    return [...value] as RuntimeSettings[K];
+  }
+  if (isPlainObject(value)) {
+    return cloneChatAccessRules(
+      value as Readonly<Record<string, ChatUserAccessRule>>,
+    ) as RuntimeSettings[K];
+  }
+  return value;
+}
+
 const BASE_DEFAULTS = Object.fromEntries(
   SETTING_KEYS.map((key) => {
     const val = SETTING_SPECS[key].default;
-    return [key, Array.isArray(val) ? [...val] : val];
+    return [key, cloneSettingValue(val as RuntimeSettings[typeof key])];
   }),
 ) as unknown as RuntimeSettings;
 
@@ -442,6 +488,7 @@ export function cloneRuntimeSettings(
     triggerAliases: [...settings.triggerAliases],
     allowedChatIds: [...settings.allowedChatIds],
     allowedUserIds: [...settings.allowedUserIds],
+    chatAccessRules: cloneChatAccessRules(settings.chatAccessRules),
     toolUrlFetchAllowedDomains: [...settings.toolUrlFetchAllowedDomains],
     toolUrlFetchBlockedDomains: [...settings.toolUrlFetchBlockedDomains],
   };
@@ -472,10 +519,22 @@ export const DEFAULT_RUNTIME_SETTINGS: Readonly<RuntimeSettings> =
   buildRuntimeSettingsDefaults({});
 
 export function valuesEqual(a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((v, idx) => v === b[idx]);
+  if (a === b) {
+    return true;
   }
-  return a === b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, idx) => valuesEqual(v, b[idx]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const aEntries = Object.entries(a);
+    if (aEntries.length !== Object.keys(b).length) {
+      return false;
+    }
+    return aEntries.every(
+      ([key, val]) => Object.hasOwn(b, key) && valuesEqual(val, b[key]),
+    );
+  }
+  return false;
 }
 
 export function normalizeTriggerAlias(raw: string): string {
@@ -617,6 +676,89 @@ function validateTelegramIdList(
     }
   }
   return { values: unique };
+}
+
+const CANONICAL_NEGATIVE_CHAT_ID_KEY_PATTERN = /^-[1-9]\d*$/;
+
+function validateChatAccessRuleMap(rawValue: unknown): {
+  values?: Record<string, ChatUserAccessRule>;
+  error?: string;
+} {
+  if (!isPlainObject(rawValue)) {
+    return {
+      error:
+        "Per-group access rules must be a JSON object mapping group IDs to access rules.",
+    };
+  }
+  const entries = Object.entries(rawValue);
+  if (entries.length > 500) {
+    return {
+      error: "At most 500 per-group access rules are supported.",
+    };
+  }
+  const normalized: Record<string, ChatUserAccessRule> = {};
+  for (const [rawKey, rawRule] of entries) {
+    if (!CANONICAL_NEGATIVE_CHAT_ID_KEY_PATTERN.test(rawKey)) {
+      return {
+        error:
+          "Per-group access rule keys must be canonical negative Telegram group chat IDs (e.g. -1001234567890).",
+      };
+    }
+    const chatId = Number(rawKey);
+    if (!Number.isSafeInteger(chatId) || chatId >= 0) {
+      return {
+        error:
+          "Per-group access rule keys must be canonical negative Telegram group chat IDs (e.g. -1001234567890).",
+      };
+    }
+    if (!isPlainObject(rawRule)) {
+      return {
+        error: "Each per-group access rule must be a JSON object.",
+      };
+    }
+    const ruleKeys = Object.keys(rawRule);
+    const mode = rawRule.mode;
+    if (mode === "all") {
+      if (!ruleKeys.every((k) => k === "mode")) {
+        return {
+          error:
+            'Per-group "all" access rule must only include the mode field.',
+        };
+      }
+      normalized[rawKey] = { mode: "all" };
+      continue;
+    }
+    if (mode === "global") {
+      if (!ruleKeys.every((k) => k === "mode")) {
+        return {
+          error:
+            'Per-group "global" access rule must only include the mode field.',
+        };
+      }
+      continue;
+    }
+    if (mode === "allowlist") {
+      if (!ruleKeys.every((k) => k === "mode" || k === "userIds")) {
+        return {
+          error:
+            'Per-group "allowlist" access rule must only include mode and userIds fields.',
+        };
+      }
+      const listResult = validateTelegramIdList(rawRule.userIds, "positive");
+      if (listResult.error !== undefined) {
+        return { error: listResult.error };
+      }
+      const users = listResult.values ?? [];
+      if (users.length > 0) {
+        normalized[rawKey] = { mode: "allowlist", userIds: users };
+      }
+      continue;
+    }
+    return {
+      error: "Per-group access mode must be one of: all, global, allowlist.",
+    };
+  }
+  return { values: normalized };
 }
 
 function validateSlug(
@@ -818,6 +960,13 @@ export function validateRuntimeSettingsPatch(
 
       case "idList": {
         const res = validateTelegramIdList(rawValue, spec.sign);
+        if (res.error) fieldErrors[typedKey] = res.error;
+        else if (res.values) nextRecord[typedKey] = res.values;
+        break;
+      }
+
+      case "chatAccessRuleMap": {
+        const res = validateChatAccessRuleMap(rawValue);
         if (res.error) fieldErrors[typedKey] = res.error;
         else if (res.values) nextRecord[typedKey] = res.values;
         break;

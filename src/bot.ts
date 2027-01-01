@@ -671,7 +671,7 @@ function getEffectiveMediaSettings(options: CreateBotOptions) {
   };
 }
 
-function isChatIngestAllowed(
+function isMessageChatIngestAllowed(
   options: CreateBotOptions,
   message: Pick<Message, "chat">,
 ): boolean {
@@ -2496,7 +2496,7 @@ function resolveReplyCandidate(
   if (item.kind === "message") {
     if (
       (mode === "trigger" ? !item.triggered : item.triggered) ||
-      !isChatIngestAllowed(runtime.options, item.message) ||
+      !isMessageChatIngestAllowed(runtime.options, item.message) ||
       !isMessageReplyAllowed(runtime.options, item.message)
     ) {
       return null;
@@ -2512,7 +2512,7 @@ function resolveReplyCandidate(
     };
   } else {
     const allowed = item.items.filter((e) =>
-      isChatIngestAllowed(runtime.options, e.message),
+      isMessageChatIngestAllowed(runtime.options, e.message),
     );
     if (allowed.length === 0) return null;
     const rep =
@@ -3852,7 +3852,7 @@ function ingestThreadQueueItem(
       primaryVoice,
       media,
     } = item;
-    if (!isChatIngestAllowed(runtime.options, message)) {
+    if (!isMessageChatIngestAllowed(runtime.options, message)) {
       return { insertedSeqs: [] };
     }
     const taggedAttachments = tagAttachments(
@@ -4003,7 +4003,7 @@ function ingestThreadQueueItem(
   const mediaOptions = getExtractMediaOptions(runtime.options);
 
   if (item.kind === "late_media_group") {
-    if (!isChatIngestAllowed(runtime.options, item.message)) {
+    if (!isMessageChatIngestAllowed(runtime.options, item.message)) {
       return { insertedSeqs: [] };
     }
     const { inserted, seq, attachmentsToStore } = ingestUserMessageEvent(
@@ -4032,7 +4032,7 @@ function ingestThreadQueueItem(
   }
 
   if (item.kind === "message") {
-    if (!isChatIngestAllowed(runtime.options, item.message)) {
+    if (!isMessageChatIngestAllowed(runtime.options, item.message)) {
       return { insertedSeqs: [] };
     }
     const senderId = resolveVerifiedSenderUserId(item.message);
@@ -4105,7 +4105,7 @@ function ingestThreadQueueItem(
 
   // item.kind === "media_group"
   const allowedItems = item.items.filter((e) =>
-    isChatIngestAllowed(runtime.options, e.message),
+    isMessageChatIngestAllowed(runtime.options, e.message),
   );
   if (allowedItems.length === 0) return { insertedSeqs: [] };
 
@@ -5007,7 +5007,7 @@ async function handleIncomingMessage(
 
   if (
     !isGroupChat(message.chat.type) ||
-    !isChatIngestAllowed(runtime.options, message)
+    !isMessageChatIngestAllowed(runtime.options, message)
   ) {
     return;
   }
@@ -5112,7 +5112,7 @@ function handleEditedMessage(
   if (
     !isGroupChat(message.chat.type) ||
     ctx.from?.id === ctx.me.id ||
-    !isChatIngestAllowed(runtime.options, message)
+    !isMessageChatIngestAllowed(runtime.options, message)
   ) {
     return;
   }

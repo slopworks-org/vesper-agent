@@ -592,7 +592,7 @@ describe("createAutosaveController", () => {
     h.expectState({ kind: "saved" });
   });
 
-  test("clones array settings when syncing draft from saved so draft and saved are not aliased", async () => {
+  test("clones array and map settings when syncing draft from saved so draft and saved are not aliased", async () => {
     const h = createTestHarness({ debounceMs: 25 });
     for (const [key, val, extra] of [
       ["allowedChatIds", [-1001234567890], -1009999999999],
@@ -606,6 +606,32 @@ describe("createAutosaveController", () => {
       h.data.draft[key].push(extra);
       expect(h.data.saved[key]).toEqual([...val]);
     }
+
+    h.edit(
+      "chatAccessRules",
+      {
+        "-1001234567890": { mode: "allowlist", userIds: [123456789] },
+      },
+      "immediate",
+    );
+    await sleep(5);
+    expect(h.data.saved.chatAccessRules).toEqual({
+      "-1001234567890": { mode: "allowlist", userIds: [123456789] },
+    });
+    expect(h.data.draft.chatAccessRules).toEqual({
+      "-1001234567890": { mode: "allowlist", userIds: [123456789] },
+    });
+    expect(h.data.draft.chatAccessRules).not.toBe(h.data.saved.chatAccessRules);
+    const draftRule = h.data.draft.chatAccessRules["-1001234567890"]!;
+    const savedRule = h.data.saved.chatAccessRules["-1001234567890"]!;
+    expect(draftRule).not.toBe(savedRule);
+    if (draftRule.mode === "allowlist") {
+      draftRule.userIds.push(987654321);
+    }
+    expect(h.data.saved.chatAccessRules["-1001234567890"]).toEqual({
+      mode: "allowlist",
+      userIds: [123456789],
+    });
   });
 
   test("resync() restores dirty error or invalid state after cancelAndWaitForIdle()", async () => {

@@ -8,6 +8,7 @@ import type { ProactiveHealthStatus } from "../../proactive-trigger.ts";
 import type { KnownUserSummary } from "../../thread-store.ts";
 import {
   cloneRuntimeSettings,
+  cloneSettingValue,
   DEFAULT_RUNTIME_SETTINGS,
   isValidDomainHostname,
   isValidTriggerAlias,
@@ -52,6 +53,7 @@ export type Route =
   | { name: "prompt" }
   | { name: "aliases" }
   | { name: "access" }
+  | { name: "access-chat"; chatId: number }
   | { name: "context" }
   | { name: "media" }
   | { name: "threads" }
@@ -225,7 +227,7 @@ export function computeSettingsDiff(
     const savedVal = saved[key];
     const draftVal = draft[key];
     if (!valuesEqual(savedVal, draftVal)) {
-      diff[key] = Array.isArray(draftVal) ? [...draftVal] : draftVal;
+      diff[key] = cloneSettingValue(draftVal);
     }
   }
   return diff as Partial<RuntimeSettings>;

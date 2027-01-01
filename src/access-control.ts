@@ -8,9 +8,23 @@ export const SYNTHETIC_TELEGRAM_SENDER_IDS: ReadonlySet<number> = new Set([
   777_000, 136_817_688, 1_087_968_824,
 ]);
 
+export type ChatUserAccessMode = "all" | "global" | "allowlist";
+
+export type ChatUserAccessRule =
+  | { mode: "all" }
+  | { mode: "global" }
+  | { mode: "allowlist"; userIds: number[] };
+
+type ChatUserAccessRuleReadonly =
+  | { readonly mode: "all" }
+  | { readonly mode: "global" }
+  | { readonly mode: "allowlist"; readonly userIds: readonly number[] };
+
 export interface AccessPolicy {
   allowedChatIds?: readonly number[] | undefined;
   allowedUserIds?: readonly number[] | undefined;
+  chatAccessRules?:
+    Readonly<Record<string, ChatUserAccessRuleReadonly>> | undefined;
 }
 
 export interface AccessTarget {
@@ -44,6 +58,10 @@ export function resolveVerifiedSenderUserId(
   return userId;
 }
 
+/**
+ * Evaluates whether a group chat is allowed for context ingestion and replies.
+ * Empty `allowedChatIds` allows all group chats; non-empty requires `chatId` match.
+ */
 export function isChatAllowed(
   allowedChatIds: readonly number[] | undefined,
   chatId: number,
@@ -73,15 +91,51 @@ export function isUserAllowed(
 }
 
 /**
- * Evaluates whether a message is allowed to trigger a bot reply under the
- * combined two-axis AND policy:
- * - Empty `allowedChatIds` allows all group chats; non-empty requires `chat.id` match.
- * - Empty `allowedUserIds` allows all senders (including anonymous/channel senders);
- *   non-empty requires a verified human user ID in `allowedUserIds`.
- *
- * Group context ingestion is governed separately by `isChatAllowed`, so all
- * messages in allowed groups still enter thread history even when
- * `allowedUserIds` restricts who can trigger replies.
+ * Resolves the effective per-chat user access rule for `chatId`.
+ * Entries for chats not in `allowedChatIds` (or when `allowedChatIds` is empty)
+ * and empty allowlist rules fall back to `{ mode: "global" }`.
+ */
+export function resolveChatAccessRule(
+  policy: AccessPolicy | undefined,
+  chatId: number,
+): ChatUserAccessRuleReadonly {
+  if (
+    !policy?.allowedChatIds ||
+    policy.allowedChatIds.length === 0 ||
+    !policy.allowedChatIds.includes(chatId)
+  ) {
+    return { mode: "global" };
+  }
+  const rules = policy.chatAccessRules;
+  const key = String(chatId);
+  if (!rules || !Object.hasOwn(rules, key)) {
+    return { mode: "global" };
+  }
+  const rule = rules[key];
+  if (!rule || rule.mode === "global") {
+    return { mode: "global" };
+  }
+  if (rule.mode === "all") {
+    return { mode: "all" };
+  }
+  if (rule.mode === "allowlist" && rule.userIds.length > 0) {
+    return rule;
+  }
+  return { mode: "global" };
+}
+
+/**
+ * Evaluates whether a message is allowed to trigger a bot reply:
+ * 1. Chat-level gate is always enforced: when `allowedChatIds` is non-empty,
+ *    `chat.id` must be listed (for both ingestion and replies).
+ * 2. Inside an allowed chat, per-chat `chatAccessRules[String(chat.id)]`
+ *    determines who can trigger replies (defaulting to `{ mode: "global" }`):
+ *    - `"all"`: anyone in this group (including anonymous admins & channel posts)
+ *      can trigger replies, overriding global `allowedUserIds`.
+ *    - `"global"`: follows global `allowedUserIds` (empty allows everyone;
+ *      non-empty requires a verified human user ID in `allowedUserIds`).
+ *    - `"allowlist"`: allows verified human users in `allowedUserIds` OR
+ *      `rule.userIds` (synthetic/proxy senders are always denied).
  */
 export function isReplyAllowed(
   policy: AccessPolicy | undefined,
@@ -93,6 +147,22 @@ export function isReplyAllowed(
   if (!isChatAllowed(policy.allowedChatIds, target.chat.id)) {
     return false;
   }
+
+  const rule = resolveChatAccessRule(policy, target.chat.id);
+  if (rule.mode === "all") {
+    return true;
+  }
+
   const verifiedUserId = resolveVerifiedSenderUserId(target);
-  return isUserAllowed(policy.allowedUserIds, verifiedUserId);
+  if (rule.mode === "global") {
+    return isUserAllowed(policy.allowedUserIds, verifiedUserId);
+  }
+
+  if (verifiedUserId === undefined) {
+    return false;
+  }
+  return (
+    (policy.allowedUserIds?.includes(verifiedUserId) ?? false) ||
+    rule.userIds.includes(verifiedUserId)
+  );
 }

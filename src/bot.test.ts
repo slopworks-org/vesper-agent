@@ -1972,7 +1972,7 @@ describe("createBot", () => {
     );
   });
 
-  test("ingests full chat context while restricting reply triggers with chat and user allowlists", async () => {
+  test("ingests full chat context while enforcing mandatory group gate and 3 per-chat access modes", async () => {
     await withTestBot(
       "allowlist reply",
       {
@@ -1985,6 +1985,7 @@ describe("createBot", () => {
       async ({ store, settingsStore, calls, send, requests }) => {
         const alice = u(101, "Alice");
         const bob = u(202, "Bob");
+        const cara = u(303, "Cara");
         const groupSender = {
           id: -1001,
           type: "supergroup",
@@ -2018,10 +2019,13 @@ describe("createBot", () => {
           "Bob: @vesper_agent_bot user-only blocked",
         );
 
-        // 3. Both lists non-empty: unlisted chats ignored; allowed chats ingest all, only listed verified users trigger
+        // 3. Mandatory group gate + default mode="global":
+        //    - Unlisted chat -2002 is NOT ingested and does NOT trigger even for global Alice
+        //    - Allowed chat -1001 ingests all senders, only verified global users trigger
         settingsStore!.update({
           allowedChatIds: [-1001],
           allowedUserIds: [101, 777000, 136817688, 1087968824],
+          chatAccessRules: {},
         });
         await send(
           mentionMsg(4, "@vesper_agent_bot wrong chat", alice, {
@@ -2077,7 +2081,7 @@ describe("createBot", () => {
         expect(requests).toHaveLength(2);
 
         await send(
-          mentionMsg(10, "@vesper_agent_bot hello from allowed user", alice),
+          mentionMsg(10, "@vesper_agent_bot hello from global user", alice),
         );
         expect(requests).toHaveLength(3);
         const ctx3 = msgText(requests[2]!.messages);
@@ -2087,7 +2091,7 @@ describe("createBot", () => {
           "Linked Channel: @vesper_agent_bot linked channel",
           "Send As Channel: @vesper_agent_bot channel bot",
           "User: @vesper_agent_bot missing from",
-          "Alice: @vesper_agent_bot hello from allowed user",
+          "Alice: @vesper_agent_bot hello from global user",
         ]) {
           expect(ctx3).toContain(expected);
         }
@@ -2098,27 +2102,82 @@ describe("createBot", () => {
             .toSorted((a, b) => a - b),
         ).toEqual([101, 202]);
 
-        // Replies to bot & to disallowed user
+        // 4. Per-chat mode="all": overrides global allowedUserIds for -1001 (allows Bob & anon),
+        //    while unlisted chat -2002 remains blocked even for global Alice
+        settingsStore!.update({
+          allowedChatIds: [-1001],
+          allowedUserIds: [101],
+          chatAccessRules: { "-1001": { mode: "all" } },
+        });
+        await send(
+          mentionMsg(11, "@vesper_agent_bot mode all allows bob", bob),
+        );
+        expect(requests).toHaveLength(4);
+        await send(
+          mentionMsg(12, "@vesper_agent_bot still blocked chat", alice, {
+            chatId: -2002,
+          }),
+        );
+        expect(requests).toHaveLength(4);
+        expect(snapshotText(store, "-2002")).not.toContain(
+          "still blocked chat",
+        );
+
+        // 5. Per-chat mode="allowlist": allows global Alice OR per-chat Bob, blocks Cara & synthetic senders
+        settingsStore!.update({
+          allowedChatIds: [-1001],
+          allowedUserIds: [101],
+          chatAccessRules: {
+            "-1001": { mode: "allowlist", userIds: [202] },
+          },
+        });
+        await send(
+          mentionMsg(
+            13,
+            "@vesper_agent_bot cara blocked in additive mode",
+            cara,
+          ),
+        );
+        expect(requests).toHaveLength(4);
+        await send(
+          mentionMsg(14, "@vesper_agent_bot bob allowed in additive mode", bob),
+        );
+        expect(requests).toHaveLength(5);
+        await send(
+          mentionMsg(
+            15,
+            "@vesper_agent_bot global alice allowed in additive mode",
+            alice,
+          ),
+        );
+        expect(requests).toHaveLength(6);
+
+        // Replies to bot & to disallowed user under default mode="global"
+        settingsStore!.update({
+          allowedChatIds: [-1001],
+          allowedUserIds: [101],
+          chatAccessRules: {},
+        });
         const botReply801 = botReplyMsg("allowlist reply", 801, {
           chatTitle: "Allowed Group",
         });
         await send(
-          textMsg(11, "follow up from disallowed user", bob, {
+          textMsg(16, "follow up from disallowed user", bob, {
             replyToMessage: botReply801,
           }),
         );
-        expect(requests).toHaveLength(3);
+        expect(requests).toHaveLength(6);
         await send(
-          textMsg(12, "follow up from allowed user", alice, {
+          textMsg(17, "follow up from allowed user", alice, {
             replyToMessage: botReply801,
           }),
         );
-        expect(requests).toHaveLength(4);
-        expect(msgText(requests[3]!.messages)).toContain(
+        expect(requests).toHaveLength(7);
+        expect(msgText(requests[6]!.messages)).toContain(
           'Bob (reply to @vesper_agent_bot: "allowlist reply"): follow up from disallowed user',
         );
         await send(
-          mentionMsg(13, "@vesper_agent_bot explain Bob's question", alice, {
+          mentionMsg(18, "@vesper_agent_bot explain Bob's question", alice, {
             replyToMessage: makeReplyMsg({
               messageId: 5,
               date: 1_700_000_005,
@@ -2128,27 +2187,27 @@ describe("createBot", () => {
             }),
           }),
         );
-        expect(requests).toHaveLength(5);
+        expect(requests).toHaveLength(8);
 
-        // Edits in allowed vs blocked chat
+        // Edits in allowed vs blocked chat (blocked chat ignored even for global Alice)
         for (const edit of [
           {
-            messageId: 14,
-            editDate: 1_700_000_011,
+            messageId: 19,
+            editDate: 1_700_000_019,
             chatTitle: "Allowed Group",
             from: bob,
             text: "unlisted user edit in allowed chat",
           },
           {
-            messageId: 15,
-            editDate: 1_700_000_012,
+            messageId: 20,
+            editDate: 1_700_000_020,
             chatTitle: "Allowed Group",
             from: alice,
             text: "allowed edit",
           },
           {
-            messageId: 16,
-            editDate: 1_700_000_013,
+            messageId: 21,
+            editDate: 1_700_000_021,
             chatId: -2002,
             chatTitle: "Blocked Group",
             from: alice,
@@ -2169,13 +2228,13 @@ describe("createBot", () => {
         // Owner private /admin and /start work even when ownerId is NOT in allowedUserIds
         const beforeAdmin = callsOf(calls, "sendMessage").length;
         await send(
-          textMsg(17, "/admin", u(555, "Owner"), {
+          textMsg(22, "/admin", u(555, "Owner"), {
             chatId: 555,
             chatType: "private",
           }),
         );
         await send(
-          textMsg(18, "/start", u(555, "Owner"), {
+          textMsg(23, "/start", u(555, "Owner"), {
             chatId: 555,
             chatType: "private",
           }),
@@ -2186,11 +2245,11 @@ describe("createBot", () => {
 
         settingsStore!.reset();
         await send(
-          mentionMsg(19, "@vesper_agent_bot open again after reset", bob, {
+          mentionMsg(24, "@vesper_agent_bot open again after reset", bob, {
             chatId: -2002,
           }),
         );
-        expect(requests).toHaveLength(6);
+        expect(requests).toHaveLength(9);
       },
     );
   });
@@ -2203,6 +2262,7 @@ describe("createBot", () => {
         settings: {
           allowedChatIds: [-1001, -2002],
           allowedUserIds: [101],
+          chatAccessRules: {},
           mediaGroupDebounceMs: 100,
           mediaGroupMaxWaitMs: 500,
         },

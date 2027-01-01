@@ -1,4 +1,8 @@
-import type { RuntimeSettingKey, RuntimeSettings } from "../settings-store.ts";
+import {
+  cloneSettingValue,
+  type RuntimeSettingKey,
+  type RuntimeSettings,
+} from "../settings-schema.ts";
 import type { AdminSettingsResponse } from "../types.ts";
 import { ApiError } from "./api.ts";
 import {
@@ -64,15 +68,6 @@ function stringArraysEqual(
   b: readonly string[],
 ): boolean {
   return a.length === b.length && a.every((item, idx) => item === b[idx]);
-}
-
-function cloneSettingValue<K extends RuntimeSettingKey>(
-  value: RuntimeSettings[K],
-): RuntimeSettings[K] {
-  if (Array.isArray(value)) {
-    return [...value] as RuntimeSettings[K];
-  }
-  return value;
 }
 
 /**
