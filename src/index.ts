@@ -1,5 +1,5 @@
 import type { BotFullInfo } from "grammy/types";
-import { isChatAllowed } from "./access-control.ts";
+import { isReplyAllowed } from "./access-control.ts";
 import {
   createOpenRouterDecisionModelCatalog,
   createOpenRouterTranscriptionModelCatalog,
@@ -223,7 +223,15 @@ async function main(): Promise<void> {
     store: reminderStore,
     shouldDeliver: (reminder) => {
       const live = settingsStore.get();
-      if (!isChatAllowed(live.allowedChatIds, reminder.chatId)) {
+      if (
+        !isReplyAllowed(live, {
+          chat: { id: reminder.chatId },
+          from:
+            reminder.createdByUserId !== null
+              ? { id: reminder.createdByUserId }
+              : undefined,
+        })
+      ) {
         return "cancel";
       }
       if (!live.repliesEnabled || !live.toolRemindersEnabled) {

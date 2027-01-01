@@ -592,7 +592,7 @@ describe("createAutosaveController", () => {
     h.expectState({ kind: "saved" });
   });
 
-  test("clones array settings when syncing draft from saved so draft and saved are not aliased", async () => {
+  test("clones array and map settings when syncing draft from saved so draft and saved are not aliased", async () => {
     const h = createTestHarness({ debounceMs: 25 });
     for (const [key, val, extra] of [
       ["allowedChatIds", [-1001234567890], -1009999999999],
@@ -606,6 +606,25 @@ describe("createAutosaveController", () => {
       h.data.draft[key].push(extra);
       expect(h.data.saved[key]).toEqual([...val]);
     }
+
+    h.edit("allowedChatUsers", { "-1001234567890": [123456789] }, "immediate");
+    await sleep(5);
+    expect(h.data.saved.allowedChatUsers).toEqual({
+      "-1001234567890": [123456789],
+    });
+    expect(h.data.draft.allowedChatUsers).toEqual({
+      "-1001234567890": [123456789],
+    });
+    expect(h.data.draft.allowedChatUsers).not.toBe(
+      h.data.saved.allowedChatUsers,
+    );
+    expect(h.data.draft.allowedChatUsers["-1001234567890"]).not.toBe(
+      h.data.saved.allowedChatUsers["-1001234567890"],
+    );
+    h.data.draft.allowedChatUsers["-1001234567890"]!.push(987654321);
+    expect(h.data.saved.allowedChatUsers["-1001234567890"]).toEqual([
+      123456789,
+    ]);
   });
 
   test("resync() restores dirty error or invalid state after cancelAndWaitForIdle()", async () => {

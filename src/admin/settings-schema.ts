@@ -38,6 +38,7 @@ export interface RuntimeSettings {
   triggerAliases: string[];
   allowedChatIds: number[];
   allowedUserIds: number[];
+  allowedChatUsers: Record<string, number[]>;
 
   // Context & Semantic Compaction
   maxContextChars: number;
@@ -192,6 +193,10 @@ type SettingSpec<T = unknown> =
       sign: "negative" | "positive";
       default: readonly number[];
     }
+  | {
+      kind: "chatUserMap";
+      default: Readonly<Record<string, readonly number[]>>;
+    }
   | { kind: "aliasList"; default: readonly string[] }
   | { kind: "domainList"; label: string; default: readonly string[] };
 
@@ -298,6 +303,7 @@ const SETTING_SPECS: {
   triggerAliases: { kind: "aliasList", default: DEFAULT_TRIGGER_ALIASES },
   allowedChatIds: { kind: "idList", sign: "negative", default: [] },
   allowedUserIds: { kind: "idList", sign: "positive", default: [] },
+  allowedChatUsers: { kind: "chatUserMap", default: {} },
   maxContextChars: int(
     120_000,
     4_000,
@@ -427,10 +433,34 @@ const SETTING_SPECS: {
 export const SETTING_KEYS = Object.keys(SETTING_SPECS) as RuntimeSettingKey[];
 export const SETTING_KEY_SET = new Set<string>(SETTING_KEYS);
 
+function cloneChatUserMap(
+  map: Readonly<Record<string, readonly number[]>>,
+): Record<string, number[]> {
+  const copy: Record<string, number[]> = {};
+  for (const [chatId, userIds] of Object.entries(map)) {
+    copy[chatId] = [...userIds];
+  }
+  return copy;
+}
+
+export function cloneSettingValue<K extends RuntimeSettingKey>(
+  value: RuntimeSettings[K],
+): RuntimeSettings[K] {
+  if (Array.isArray(value)) {
+    return [...value] as RuntimeSettings[K];
+  }
+  if (value !== null && typeof value === "object") {
+    return cloneChatUserMap(
+      value as Readonly<Record<string, readonly number[]>>,
+    ) as RuntimeSettings[K];
+  }
+  return value;
+}
+
 const BASE_DEFAULTS = Object.fromEntries(
   SETTING_KEYS.map((key) => {
     const val = SETTING_SPECS[key].default;
-    return [key, Array.isArray(val) ? [...val] : val];
+    return [key, cloneSettingValue(val as RuntimeSettings[typeof key])];
   }),
 ) as unknown as RuntimeSettings;
 
@@ -442,6 +472,7 @@ export function cloneRuntimeSettings(
     triggerAliases: [...settings.triggerAliases],
     allowedChatIds: [...settings.allowedChatIds],
     allowedUserIds: [...settings.allowedUserIds],
+    allowedChatUsers: cloneChatUserMap(settings.allowedChatUsers),
     toolUrlFetchAllowedDomains: [...settings.toolUrlFetchAllowedDomains],
     toolUrlFetchBlockedDomains: [...settings.toolUrlFetchBlockedDomains],
   };
@@ -472,10 +503,31 @@ export const DEFAULT_RUNTIME_SETTINGS: Readonly<RuntimeSettings> =
   buildRuntimeSettingsDefaults({});
 
 export function valuesEqual(a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((v, idx) => v === b[idx]);
+  if (a === b) {
+    return true;
   }
-  return a === b;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((v, idx) => valuesEqual(v, b[idx]));
+  }
+  if (
+    typeof a === "object" &&
+    a !== null &&
+    !Array.isArray(a) &&
+    typeof b === "object" &&
+    b !== null &&
+    !Array.isArray(b)
+  ) {
+    const aEntries = Object.entries(a as Record<string, unknown>);
+    const bRecord = b as Record<string, unknown>;
+    if (aEntries.length !== Object.keys(bRecord).length) {
+      return false;
+    }
+    return aEntries.every(
+      ([key, val]) =>
+        Object.hasOwn(bRecord, key) && valuesEqual(val, bRecord[key]),
+    );
+  }
+  return false;
 }
 
 export function normalizeTriggerAlias(raw: string): string {
@@ -617,6 +669,80 @@ function validateTelegramIdList(
     }
   }
   return { values: unique };
+}
+
+const NEGATIVE_CHAT_ID_KEY_PATTERN = /^-\d+$/;
+
+function validateChatUserMap(rawValue: unknown): {
+  values?: Record<string, number[]>;
+  error?: string;
+} {
+  if (
+    typeof rawValue !== "object" ||
+    rawValue === null ||
+    Array.isArray(rawValue)
+  ) {
+    return {
+      error:
+        "Per-group user allowlists must be a JSON object mapping group IDs to user ID lists.",
+    };
+  }
+  const proto: unknown = Object.getPrototypeOf(rawValue);
+  if (proto !== Object.prototype && proto !== null) {
+    return {
+      error:
+        "Per-group user allowlists must be a JSON object mapping group IDs to user ID lists.",
+    };
+  }
+  const entries = Object.entries(rawValue as Record<string, unknown>);
+  if (entries.length > 500) {
+    return {
+      error: "At most 500 per-group user allowlists are supported.",
+    };
+  }
+  const normalized: Record<string, number[]> = {};
+  for (const [rawKey, rawList] of entries) {
+    if (!NEGATIVE_CHAT_ID_KEY_PATTERN.test(rawKey)) {
+      return {
+        error:
+          "Per-group allowlist keys must be negative Telegram group chat IDs (e.g. -1001234567890).",
+      };
+    }
+    const chatId = Number(rawKey);
+    if (!Number.isSafeInteger(chatId) || chatId >= 0) {
+      return {
+        error:
+          "Per-group allowlist keys must be negative Telegram group chat IDs (e.g. -1001234567890).",
+      };
+    }
+    const canonicalKey = String(chatId);
+    const listResult = validateTelegramIdList(rawList, "positive");
+    if (listResult.error !== undefined) {
+      return { error: listResult.error };
+    }
+    const users = listResult.values ?? [];
+    if (users.length === 0) {
+      continue;
+    }
+    const existing = normalized[canonicalKey];
+    if (existing) {
+      const seen = new Set(existing);
+      for (const uid of users) {
+        if (!seen.has(uid)) {
+          seen.add(uid);
+          existing.push(uid);
+        }
+      }
+      if (existing.length > 500) {
+        return {
+          error: "At most 500 allowed user IDs are supported.",
+        };
+      }
+    } else {
+      normalized[canonicalKey] = users;
+    }
+  }
+  return { values: normalized };
 }
 
 function validateSlug(
@@ -818,6 +944,13 @@ export function validateRuntimeSettingsPatch(
 
       case "idList": {
         const res = validateTelegramIdList(rawValue, spec.sign);
+        if (res.error) fieldErrors[typedKey] = res.error;
+        else if (res.values) nextRecord[typedKey] = res.values;
+        break;
+      }
+
+      case "chatUserMap": {
+        const res = validateChatUserMap(rawValue);
         if (res.error) fieldErrors[typedKey] = res.error;
         else if (res.values) nextRecord[typedKey] = res.values;
         break;

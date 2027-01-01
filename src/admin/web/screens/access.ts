@@ -1,7 +1,9 @@
 import type { KnownUserSummary } from "../../../thread-store.ts";
 import {
+  createActionRow,
   createAddRow,
   createEmptyRow,
+  createNavRow,
   createRadioRow,
   createSection,
   createToggleRow,
@@ -11,7 +13,7 @@ import { formatRelativeTime } from "../state.ts";
 import { haptics } from "../tg.ts";
 import type { ScreenContext } from "./context-types.ts";
 
-type AccessAxis = "chat" | "user";
+type FocusTarget = "chat" | "user" | "chat-user";
 
 interface AxisState {
   expanded: boolean;
@@ -19,14 +21,35 @@ interface AxisState {
   manualError: string | undefined;
 }
 
+interface ChatUserScreenState extends AxisState {
+  chatId: number | null;
+}
+
 const MAX_ALLOWLIST_ITEMS = 500;
 
-const axisState: Record<AccessAxis, AxisState> = {
+const axisState: Record<"chat" | "user", AxisState> = {
   chat: { expanded: false, manualDraft: "", manualError: undefined },
   user: { expanded: false, manualDraft: "", manualError: undefined },
 };
 
-let pendingFocusAxis: AccessAxis | null = null;
+const chatUserState: ChatUserScreenState = {
+  chatId: null,
+  expanded: false,
+  manualDraft: "",
+  manualError: undefined,
+};
+
+let pendingFocusTarget: FocusTarget | null = null;
+
+export function resetAccessChatScreenState(): void {
+  chatUserState.chatId = null;
+  chatUserState.expanded = false;
+  chatUserState.manualDraft = "";
+  chatUserState.manualError = undefined;
+  if (pendingFocusTarget === "chat-user") {
+    pendingFocusTarget = null;
+  }
+}
 
 export function resetAccessScreenState(): void {
   axisState.chat.expanded = false;
@@ -35,7 +58,8 @@ export function resetAccessScreenState(): void {
   axisState.user.expanded = false;
   axisState.user.manualDraft = "";
   axisState.user.manualError = undefined;
-  pendingFocusAxis = null;
+  resetAccessChatScreenState();
+  pendingFocusTarget = null;
 }
 
 function toggleAllowlistId(
@@ -49,28 +73,34 @@ function toggleAllowlistId(
   return ids.filter((existing) => existing !== id);
 }
 
-interface KnownAllowlistItem {
-  id: number;
-  label: string;
-  subtitle: string;
+function withChatUserList(
+  current: Readonly<Record<string, readonly number[]>>,
+  chatId: number,
+  nextUsers: readonly number[],
+): Record<string, number[]> {
+  const next: Record<string, number[]> = {};
+  const targetKey = String(chatId);
+  for (const [key, users] of Object.entries(current)) {
+    if (key !== targetKey && users.length > 0) {
+      next[key] = [...users];
+    }
+  }
+  if (nextUsers.length > 0) {
+    next[targetKey] = [...nextUsers];
+  }
+  return next;
 }
 
-interface AccessAxisConfig {
-  axis: AccessAxis;
-  settingsKey: "allowedChatIds" | "allowedUserIds";
-  modeHeader: string;
-  allLabel: string;
-  allowlistHeader: string;
-  emptyText: string;
-  inactiveFooter: string;
-  activeFooter: string | undefined;
-  placeholder: string;
-  inputMode: "text" | "numeric";
-  inputAriaLabel: string;
-  duplicateToast: string;
-  maxLimitError: string;
-  knownItems: readonly KnownAllowlistItem[];
-  parseAndValidate: (raw: string) => { id: number } | { error: string };
+function buildKnownGroupTitles(
+  threads: ScreenContext["data"]["threads"],
+): Map<number, string | null> {
+  const knownChats = new Map<number, string | null>();
+  for (const thread of threads) {
+    if (!knownChats.has(thread.chatId) || thread.chatTitle) {
+      knownChats.set(thread.chatId, thread.chatTitle);
+    }
+  }
+  return knownChats;
 }
 
 function parseGroupId(raw: string): { id: number } | { error: string } {
@@ -95,34 +125,86 @@ function parseUserId(raw: string): { id: number } | { error: string } {
   return { id: parsed };
 }
 
-function appendAccessAxis(
+function createAddableGroupRow(options: {
+  label: string;
+  chatId: number;
+  onAdd: () => void;
+}): HTMLButtonElement {
+  const row = el("button", "tg-row tg-row--interactive");
+  row.type = "button";
+
+  const main = el("div", "tg-row-main");
+  main.appendChild(el("span", "tg-row-label", options.label));
+  main.appendChild(
+    el("span", "tg-row-subtitle tg-row-subtitle--mono", String(options.chatId)),
+  );
+  row.appendChild(main);
+
+  const trailing = el("div", "tg-row-trailing");
+  trailing.appendChild(
+    el("span", "tg-row-value tg-row-value--accent", "+ Add"),
+  );
+  row.appendChild(trailing);
+
+  row.addEventListener("click", () => {
+    haptics.selection();
+    options.onAdd();
+  });
+
+  return row;
+}
+
+interface UserAllowlistSectionOptions {
+  focusTarget: "user" | "chat-user";
+  state: AxisState;
+  modeHeader: string;
+  allowlistHeader: string;
+  inactiveFooter: string;
+  activeFooter: string;
+  duplicateToast: string;
+  errorMessage: string | undefined;
+  selectedIds: readonly number[];
+  knownUsers: readonly KnownUserSummary[];
+  globalUserIds?: ReadonlySet<number> | undefined;
+  onCommitIds: (nextIds: number[]) => void;
+}
+
+function appendUserAllowlistSection(
   container: HTMLElement,
   ctx: ScreenContext,
-  config: AccessAxisConfig,
+  options: UserAllowlistSectionOptions,
 ): void {
-  const state = axisState[config.axis];
-  const draftIds = ctx.data.draft[config.settingsKey];
-  const allowlistMode = draftIds.length > 0 || state.expanded;
+  const { state, selectedIds } = options;
+  const allowlistMode = selectedIds.length > 0 || state.expanded;
 
-  // Mode selection card (compact, no footer)
+  const knownUserMap = new Map<number, KnownUserSummary>();
+  for (const user of options.knownUsers) {
+    knownUserMap.set(user.userId, user);
+  }
+  for (const id of selectedIds) {
+    if (!knownUserMap.has(id)) {
+      knownUserMap.set(id, { userId: id, senderName: null, lastSeenAt: 0 });
+    }
+  }
+
   const allowlistSubtitle = !allowlistMode
     ? undefined
-    : draftIds.length > 0
-      ? `${draftIds.length} allowed`
+    : selectedIds.length > 0
+      ? `${selectedIds.length} allowed`
       : "Not active yet";
 
   container.appendChild(
     createSection({
-      header: config.modeHeader,
+      header: options.modeHeader,
       rows: [
         createRadioRow({
-          label: config.allLabel,
+          label: "All Users",
           selected: !allowlistMode,
           onSelect: () => {
             state.expanded = false;
             state.manualError = undefined;
-            if (draftIds.length > 0) {
-              ctx.updateDraft(config.settingsKey, [], { rerender: true });
+            if (selectedIds.length > 0) {
+              options.onCommitIds([]);
             } else if (allowlistMode) {
               ctx.rerender();
             }
@@ -136,8 +218,8 @@ function appendAccessAxis(
             if (!allowlistMode) {
               state.expanded = true;
               state.manualError = undefined;
-              if (config.knownItems.length === 0) {
-                pendingFocusAxis = config.axis;
+              if (knownUserMap.size === 0) {
+                pendingFocusTarget = options.focusTarget;
               }
               ctx.rerender();
             }
@@ -147,53 +229,59 @@ function appendAccessAxis(
     }),
   );
 
-  // Progressive disclosure: hide allowlist editor until Allowlist Only is active
   if (!allowlistMode) {
     return;
   }
 
   let clearBtn: HTMLButtonElement | undefined;
-  if (draftIds.length > 0) {
+  if (selectedIds.length > 0) {
     clearBtn = el("button", "tg-text-btn tg-text-btn--destructive", "Clear");
     clearBtn.type = "button";
     clearBtn.addEventListener("click", () => {
       haptics.impactLight();
       state.expanded = true;
       state.manualError = undefined;
-      ctx.updateDraft(config.settingsKey, [], { rerender: true });
+      options.onCommitIds([]);
     });
   }
 
   const rows: HTMLElement[] = [];
+  if (knownUserMap.size > 0) {
+    for (const [userId, user] of knownUserMap.entries()) {
+      const baseSubtitle =
+        user.lastSeenAt > 0
+          ? `${userId} · ${formatRelativeTime(user.lastSeenAt)}`
+          : String(userId);
+      const subtitle = options.globalUserIds?.has(userId)
+        ? `${baseSubtitle} · Global`
+        : baseSubtitle;
 
-  if (config.knownItems.length > 0) {
-    for (const item of config.knownItems) {
       rows.push(
         createToggleRow({
-          label: item.label,
-          subtitle: item.subtitle,
+          label: user.senderName ?? `User ${userId}`,
+          subtitle,
           monospaceSubtitle: true,
-          checked: draftIds.includes(item.id),
+          checked: selectedIds.includes(userId),
           onChange: (checked) => {
-            const next = toggleAllowlistId(draftIds, item.id, checked);
+            const next = toggleAllowlistId(selectedIds, userId, checked);
             if (next.length === 0) {
               state.expanded = true;
             }
-            ctx.updateDraft(config.settingsKey, next, { rerender: true });
+            options.onCommitIds(next);
           },
         }),
       );
     }
   } else {
-    rows.push(createEmptyRow(config.emptyText));
+    rows.push(createEmptyRow("No users seen yet. Add a user ID below."));
   }
 
   const { row: addWrap, input } = createAddRow({
     value: state.manualDraft,
-    placeholder: config.placeholder,
+    placeholder: "123456789",
     buttonLabel: "Add",
-    ariaLabel: config.inputAriaLabel,
-    inputMode: config.inputMode,
+    ariaLabel: "User ID",
+    inputMode: "numeric",
     error: Boolean(state.manualError),
     onInput: (value) => {
       state.manualDraft = value;
@@ -202,22 +290,22 @@ function appendAccessAxis(
       }
     },
     onSubmit: (value) => {
-      const result = config.parseAndValidate(value.trim());
+      const result = parseUserId(value.trim());
       if ("error" in result) {
         state.manualError = result.error;
         haptics.error();
         ctx.rerender();
         return;
       }
-      if (draftIds.includes(result.id)) {
+      if (selectedIds.includes(result.id)) {
         state.manualDraft = "";
         state.manualError = undefined;
         ctx.rerender();
-        ctx.showToast(config.duplicateToast);
+        ctx.showToast(options.duplicateToast);
         return;
       }
-      if (draftIds.length >= MAX_ALLOWLIST_ITEMS) {
-        state.manualError = config.maxLimitError;
+      if (selectedIds.length >= MAX_ALLOWLIST_ITEMS) {
+        state.manualError = `At most ${MAX_ALLOWLIST_ITEMS} allowed user IDs are supported.`;
         haptics.error();
         ctx.rerender();
         return;
@@ -225,27 +313,230 @@ function appendAccessAxis(
       state.manualDraft = "";
       state.manualError = undefined;
       haptics.selection();
-      ctx.updateDraft(config.settingsKey, [...draftIds, result.id], {
+      options.onCommitIds([...selectedIds, result.id]);
+    },
+  });
+  rows.push(addWrap);
+
+  if (pendingFocusTarget === options.focusTarget) {
+    pendingFocusTarget = null;
+    queueMicrotask(() => {
+      input.focus();
+    });
+  }
+
+  const errorFooter = state.manualError ?? options.errorMessage;
+  const footer =
+    selectedIds.length === 0 ? options.inactiveFooter : options.activeFooter;
+
+  container.appendChild(
+    createSection({
+      header: options.allowlistHeader,
+      headerAction: clearBtn,
+      rows,
+      errorFooter,
+      footer,
+    }),
+  );
+}
+
+function appendGroupAllowlistSection(
+  container: HTMLElement,
+  ctx: ScreenContext,
+): void {
+  const { draft, threads } = ctx.data;
+  const state = axisState.chat;
+  const allowedChatIds = draft.allowedChatIds;
+  const allowlistMode = allowedChatIds.length > 0 || state.expanded;
+  const knownGroupTitles = buildKnownGroupTitles(threads);
+
+  const allowlistSubtitle = !allowlistMode
+    ? undefined
+    : allowedChatIds.length > 0
+      ? `${allowedChatIds.length} allowed`
+      : "Not active yet";
+
+  container.appendChild(
+    createSection({
+      header: "Group Access",
+      rows: [
+        createRadioRow({
+          label: "All Groups",
+          selected: !allowlistMode,
+          onSelect: () => {
+            state.expanded = false;
+            state.manualError = undefined;
+            if (
+              allowedChatIds.length > 0 ||
+              Object.keys(draft.allowedChatUsers).length > 0
+            ) {
+              ctx.updateDraftBatch(
+                { allowedChatIds: [], allowedChatUsers: {} },
+                { rerender: true },
+              );
+            } else if (allowlistMode) {
+              ctx.rerender();
+            }
+          },
+        }),
+        createRadioRow({
+          label: "Allowlist Only",
+          subtitle: allowlistSubtitle,
+          selected: allowlistMode,
+          onSelect: () => {
+            if (!allowlistMode) {
+              state.expanded = true;
+              state.manualError = undefined;
+              if (knownGroupTitles.size === 0 && allowedChatIds.length === 0) {
+                pendingFocusTarget = "chat";
+              }
+              ctx.rerender();
+            }
+          },
+        }),
+      ],
+    }),
+  );
+
+  if (!allowlistMode) {
+    return;
+  }
+
+  let clearBtn: HTMLButtonElement | undefined;
+  if (allowedChatIds.length > 0) {
+    clearBtn = el("button", "tg-text-btn tg-text-btn--destructive", "Clear");
+    clearBtn.type = "button";
+    clearBtn.addEventListener("click", () => {
+      haptics.impactLight();
+      state.expanded = true;
+      state.manualError = undefined;
+      ctx.updateDraftBatch(
+        { allowedChatIds: [], allowedChatUsers: {} },
+        { rerender: true },
+      );
+    });
+  }
+
+  const rows: HTMLElement[] = [];
+
+  for (const chatId of allowedChatIds) {
+    const title = knownGroupTitles.get(chatId) ?? null;
+    const perChatUsers = draft.allowedChatUsers[String(chatId)] ?? [];
+    const userSummary =
+      perChatUsers.length === 0
+        ? "All users"
+        : perChatUsers.length === 1
+          ? "1 user"
+          : `${perChatUsers.length} users`;
+
+    rows.push(
+      createNavRow({
+        label: title ?? `Group ${chatId}`,
+        subtitle: String(chatId),
+        monospaceSubtitle: true,
+        value: userSummary,
+        valueTone: perChatUsers.length > 0 ? "accent" : "default",
+        onClick: () => ctx.navigate({ name: "access-chat", chatId }),
+      }),
+    );
+  }
+
+  const allowedSet = new Set(allowedChatIds);
+  for (const [chatId, title] of knownGroupTitles.entries()) {
+    if (allowedSet.has(chatId)) {
+      continue;
+    }
+    rows.push(
+      createAddableGroupRow({
+        label: title ?? `Group ${chatId}`,
+        chatId,
+        onAdd: () => {
+          if (allowedChatIds.length >= MAX_ALLOWLIST_ITEMS) {
+            state.manualError = `At most ${MAX_ALLOWLIST_ITEMS} allowed chat IDs are supported.`;
+            haptics.error();
+            ctx.rerender();
+            return;
+          }
+          state.manualError = undefined;
+          ctx.updateDraft("allowedChatIds", [...allowedChatIds, chatId], {
+            rerender: true,
+          });
+        },
+      }),
+    );
+  }
+
+  if (rows.length === 0) {
+    rows.push(createEmptyRow("No groups seen yet. Add a group ID below."));
+  }
+
+  const { row: addWrap, input } = createAddRow({
+    value: state.manualDraft,
+    placeholder: "-1001234567890",
+    buttonLabel: "Add",
+    ariaLabel: "Group ID",
+    inputMode: "text",
+    error: Boolean(state.manualError),
+    onInput: (value) => {
+      state.manualDraft = value;
+      if (state.manualError) {
+        state.manualError = undefined;
+      }
+    },
+    onSubmit: (value) => {
+      const result = parseGroupId(value.trim());
+      if ("error" in result) {
+        state.manualError = result.error;
+        haptics.error();
+        ctx.rerender();
+        return;
+      }
+      if (allowedChatIds.includes(result.id)) {
+        state.manualDraft = "";
+        state.manualError = undefined;
+        ctx.rerender();
+        ctx.showToast("Group already in allowlist");
+        return;
+      }
+      if (allowedChatIds.length >= MAX_ALLOWLIST_ITEMS) {
+        state.manualError = `At most ${MAX_ALLOWLIST_ITEMS} allowed chat IDs are supported.`;
+        haptics.error();
+        ctx.rerender();
+        return;
+      }
+      state.manualDraft = "";
+      state.manualError = undefined;
+      haptics.selection();
+      ctx.updateDraft("allowedChatIds", [...allowedChatIds, result.id], {
         rerender: true,
       });
     },
   });
   rows.push(addWrap);
 
-  if (pendingFocusAxis === config.axis) {
-    pendingFocusAxis = null;
+  if (pendingFocusTarget === "chat") {
+    pendingFocusTarget = null;
     queueMicrotask(() => {
       input.focus();
     });
   }
 
-  const errorFooter = state.manualError ?? ctx.errors[config.settingsKey];
+  const errorFooter =
+    state.manualError ??
+    ctx.errors.allowedChatIds ??
+    ctx.errors.allowedChatUsers;
+  const groupInactiveFooter =
+    draft.allowedUserIds.length > 0
+      ? "Add at least 1 group to activate — empty leaves only Global Users active."
+      : "Add at least 1 group to activate — empty allows all.";
   const footer =
-    draftIds.length === 0 ? config.inactiveFooter : config.activeFooter;
+    allowedChatIds.length === 0
+      ? groupInactiveFooter
+      : "Tap a group to restrict which users can trigger replies inside it.";
 
   container.appendChild(
     createSection({
-      header: config.allowlistHeader,
+      header: "Allowed Groups",
       headerAction: clearBtn,
       rows,
       errorFooter,
@@ -256,91 +547,169 @@ function appendAccessAxis(
 
 export function renderAccessScreen(ctx: ScreenContext): HTMLElement {
   const container = el("div", "screen-inner");
-  const { draft, threads, knownUsers } = ctx.data;
+  const { draft, knownUsers } = ctx.data;
 
   container.appendChild(el("div", "tg-subscreen-heading", "Access Control"));
 
-  // Deduplicate known groups from threads merged with manually added IDs
-  const knownChats = new Map<number, string | null>();
-  for (const thread of threads) {
-    if (!knownChats.has(thread.chatId) || thread.chatTitle) {
-      knownChats.set(thread.chatId, thread.chatTitle);
-    }
-  }
-  for (const id of draft.allowedChatIds) {
-    if (!knownChats.has(id)) {
-      knownChats.set(id, null);
-    }
-  }
+  appendGroupAllowlistSection(container, ctx);
 
-  const chatItems: KnownAllowlistItem[] = [];
-  for (const [chatId, title] of knownChats.entries()) {
-    chatItems.push({
-      id: chatId,
-      label: title ?? `Group ${chatId}`,
-      subtitle: String(chatId),
-    });
-  }
+  const userInactiveFooter =
+    draft.allowedChatIds.length > 0
+      ? "Add at least 1 user to activate — empty leaves only Allowed Groups active."
+      : "Add at least 1 user to activate — empty allows all.";
 
-  appendAccessAxis(container, ctx, {
-    axis: "chat",
-    settingsKey: "allowedChatIds",
-    modeHeader: "Group Access",
-    allLabel: "All Groups",
-    allowlistHeader: "Allowed Groups",
-    emptyText: "No groups seen yet. Add a group ID below.",
-    inactiveFooter: "Add at least 1 group to activate — empty allows all.",
-    activeFooter: undefined,
-    placeholder: "-1001234567890",
-    inputMode: "text",
-    inputAriaLabel: "Group ID",
-    duplicateToast: "Group already in allowlist",
-    maxLimitError: `At most ${MAX_ALLOWLIST_ITEMS} allowed chat IDs are supported.`,
-    knownItems: chatItems,
-    parseAndValidate: parseGroupId,
-  });
-
-  // Deduplicate known users from stored chat events merged with manually added IDs
-  const knownUserMap = new Map<number, KnownUserSummary>();
-  for (const user of knownUsers) {
-    knownUserMap.set(user.userId, user);
-  }
-  for (const id of draft.allowedUserIds) {
-    if (!knownUserMap.has(id)) {
-      knownUserMap.set(id, { userId: id, senderName: null, lastSeenAt: 0 });
-    }
-  }
-
-  const userItems: KnownAllowlistItem[] = [];
-  for (const [userId, user] of knownUserMap.entries()) {
-    userItems.push({
-      id: userId,
-      label: user.senderName ?? `User ${userId}`,
-      subtitle:
-        user.lastSeenAt > 0
-          ? `${userId} · ${formatRelativeTime(user.lastSeenAt)}`
-          : String(userId),
-    });
-  }
-
-  appendAccessAxis(container, ctx, {
-    axis: "user",
-    settingsKey: "allowedUserIds",
-    modeHeader: "User Access",
-    allLabel: "All Users",
+  appendUserAllowlistSection(container, ctx, {
+    focusTarget: "user",
+    state: axisState.user,
+    modeHeader: "Global User Access",
     allowlistHeader: "Allowed Users",
-    emptyText: "No users seen yet. Add a user ID below.",
-    inactiveFooter: "Add at least 1 user to activate — empty allows all.",
+    inactiveFooter: userInactiveFooter,
     activeFooter:
-      "All group messages still enter context; only listed users can trigger replies. Anonymous admins and channel posts can't match.",
-    placeholder: "123456789",
-    inputMode: "numeric",
-    inputAriaLabel: "User ID",
+      "Listed users can trigger replies in any group, even outside Allowed Groups. All group messages still enter context; anonymous admins and channel posts can't match.",
     duplicateToast: "User already in allowlist",
-    maxLimitError: `At most ${MAX_ALLOWLIST_ITEMS} allowed user IDs are supported.`,
-    knownItems: userItems,
-    parseAndValidate: parseUserId,
+    errorMessage: ctx.errors.allowedUserIds,
+    selectedIds: draft.allowedUserIds,
+    knownUsers,
+    onCommitIds: (nextIds) => {
+      ctx.updateDraft("allowedUserIds", nextIds, { rerender: true });
+    },
   });
+
+  return container;
+}
+
+export function renderAccessChatScreen(
+  ctx: ScreenContext,
+  chatId: number,
+): HTMLElement {
+  if (chatUserState.chatId !== chatId) {
+    chatUserState.chatId = chatId;
+    chatUserState.expanded = false;
+    chatUserState.manualDraft = "";
+    chatUserState.manualError = undefined;
+  }
+
+  const container = el("div", "screen-inner");
+  const { draft, threads, knownUsers } = ctx.data;
+  const knownGroupTitles = buildKnownGroupTitles(threads);
+  const title = knownGroupTitles.get(chatId) ?? `Group ${chatId}`;
+
+  const headingWrap = el("div", "tg-subscreen-heading-wrap");
+  headingWrap.appendChild(el("div", "tg-subscreen-heading", title));
+  headingWrap.appendChild(el("div", "tg-subscreen-subtitle", String(chatId)));
+  container.appendChild(headingWrap);
+
+  if (!draft.allowedChatIds.includes(chatId)) {
+    const empty = el("div", "tg-empty-inline");
+    empty.appendChild(el("h3", "tg-state-title", "Group Not in Allowlist"));
+    empty.appendChild(
+      el(
+        "p",
+        "tg-state-desc",
+        "Add this group to Allowed Groups to configure per-group user restrictions.",
+      ),
+    );
+    container.appendChild(empty);
+
+    container.appendChild(
+      createSection({
+        rows: [
+          createActionRow({
+            label: "Add Group to Allowlist",
+            tone: "accent",
+            onClick: () => {
+              if (draft.allowedChatIds.length >= MAX_ALLOWLIST_ITEMS) {
+                haptics.error();
+                ctx.showToast(
+                  `At most ${MAX_ALLOWLIST_ITEMS} allowed chat IDs are supported.`,
+                );
+                return;
+              }
+              haptics.selection();
+              ctx.updateDraft(
+                "allowedChatIds",
+                [...draft.allowedChatIds, chatId],
+                { rerender: true },
+              );
+            },
+          }),
+          createActionRow({
+            label: "Back to Access Control",
+            tone: "accent",
+            onClick: () => {
+              haptics.impactLight();
+              ctx.navigate({ name: "access" });
+            },
+          }),
+        ],
+      }),
+    );
+    return container;
+  }
+
+  const chatKey = String(chatId);
+  const chatUserIds = draft.allowedChatUsers[chatKey] ?? [];
+  const globalUserIds = new Set(draft.allowedUserIds);
+  const chatUserActiveFooter =
+    draft.allowedUserIds.length > 0
+      ? "Only listed users (and global allowed users) can trigger replies in this group. All group messages still enter context; anonymous admins and channel posts can't match."
+      : "Only listed users can trigger replies in this group. All group messages still enter context; anonymous admins and channel posts can't match.";
+
+  appendUserAllowlistSection(container, ctx, {
+    focusTarget: "chat-user",
+    state: chatUserState,
+    modeHeader: "Group User Access",
+    allowlistHeader: "Allowed Users in Group",
+    inactiveFooter:
+      "Add at least 1 user to activate — empty allows all users in this group.",
+    activeFooter: chatUserActiveFooter,
+    duplicateToast: "User already in group allowlist",
+    errorMessage: ctx.errors.allowedChatUsers,
+    selectedIds: chatUserIds,
+    knownUsers,
+    globalUserIds,
+    onCommitIds: (nextIds) => {
+      ctx.updateDraft(
+        "allowedChatUsers",
+        withChatUserList(draft.allowedChatUsers, chatId, nextIds),
+        { rerender: true },
+      );
+    },
+  });
+
+  container.appendChild(
+    createSection({
+      rows: [
+        createActionRow({
+          label: "Remove Group from Allowlist",
+          tone: "destructive",
+          onClick: () => {
+            haptics.impactLight();
+            const nextChatIds = draft.allowedChatIds.filter(
+              (existing) => existing !== chatId,
+            );
+            const nextChatUsers = withChatUserList(
+              draft.allowedChatUsers,
+              chatId,
+              [],
+            );
+            if (nextChatIds.length === 0) {
+              axisState.chat.expanded = true;
+            }
+            resetAccessChatScreenState();
+            ctx.updateDraftBatch(
+              {
+                allowedChatIds: nextChatIds,
+                allowedChatUsers: nextChatUsers,
+              },
+              { save: "immediate" },
+            );
+            ctx.navigate({ name: "access" });
+          },
+        }),
+      ],
+    }),
+  );
 
   return container;
 }

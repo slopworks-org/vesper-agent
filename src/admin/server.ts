@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import type { Server } from "bun";
 import pkg from "../../package.json";
-import { isChatAllowed } from "../access-control.ts";
+import { isChatIngestAllowed } from "../access-control.ts";
 import { type Agent, getCoreSystemInstructions } from "../agent.ts";
 import { type ThreadLockRunner, toKarmaPolicy } from "../bot.ts";
 import { compactThreadIfNeeded } from "../compaction.ts";
@@ -504,10 +504,10 @@ export async function createAdminServer(
   });
 
   const buildThreadSummaries = (): AdminThreadSummary[] => {
-    const allowedChatIds = options.settingsStore.get().allowedChatIds;
+    const live = options.settingsStore.get();
     return options.store.listThreads().map((thread) => ({
       ...thread,
-      isAllowed: isChatAllowed(allowedChatIds, thread.chatId),
+      isAllowed: isChatIngestAllowed(live, thread.chatId),
     }));
   };
 
@@ -516,8 +516,8 @@ export async function createAdminServer(
     if (!detail) return null;
     return {
       ...detail,
-      isAllowed: isChatAllowed(
-        options.settingsStore.get().allowedChatIds,
+      isAllowed: isChatIngestAllowed(
+        options.settingsStore.get(),
         detail.chatId,
       ),
     };

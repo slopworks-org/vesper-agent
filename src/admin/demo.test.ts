@@ -78,15 +78,20 @@ describe("startDemoAdminServer", () => {
     expect(
       state.threads.some((t) => t.threadKey === DEMO_PRIMARY_THREAD_KEY),
     ).toBe(true);
-    expect(state.threads.some((t) => !t.isAllowed)).toBe(true);
+    // Global allowedUserIds is non-empty, so all chats remain ingest-allowed under OR semantics
+    expect(state.threads.every((t) => t.isAllowed)).toBe(true);
     expect(state.knownUsers.length).toBe(5);
     expect(state.settings.allowedUserIds.length).toBeGreaterThan(0);
+    expect(state.settings.allowedChatUsers).toEqual({
+      "-1002145980205": [201_100_002],
+    });
     expect(
       state.knownUsers.some(
         (u) => !state.settings.allowedUserIds.includes(u.userId),
       ),
     ).toBe(true);
     expect(state.overriddenKeys).toContain("allowedUserIds");
+    expect(state.overriddenKeys).toContain("allowedChatUsers");
     expect(state.overriddenKeys.length).toBeGreaterThan(0);
     expect(state.karmaSummary).toEqual({
       trackedCount: 4,
@@ -263,6 +268,7 @@ describe("startDemoAdminServer", () => {
     expect(state.knownUsers).toEqual([]);
     expect(state.settings.allowedChatIds).toEqual([]);
     expect(state.settings.allowedUserIds).toEqual([]);
+    expect(state.settings.allowedChatUsers).toEqual({});
     expect(state.overriddenKeys).toEqual([]);
     expect(state.karmaSummary).toEqual({
       trackedCount: 0,

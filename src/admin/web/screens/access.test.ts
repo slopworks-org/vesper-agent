@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { renderAccessScreen, resetAccessScreenState } from "./access.ts";
+import {
+  renderAccessChatScreen,
+  renderAccessScreen,
+  resetAccessChatScreenState,
+  resetAccessScreenState,
+} from "./access.ts";
 import type { ScreenContext } from "./context-types.ts";
 import {
   createMockScreenContext,
+  findActionButton,
   findByClass,
+  findNavRowsByLabel,
   findRadioButton,
   findSectionByHeader,
   findToggleInput,
@@ -41,16 +48,24 @@ function makeThread(
 function createHarness(options?: {
   allowedChatIds?: number[];
   allowedUserIds?: number[];
+  allowedChatUsers?: Record<string, number[]>;
   threads?: ScreenContext["data"]["threads"];
   knownUsers?: ScreenContext["data"]["knownUsers"];
   errors?: Record<string, string>;
+  chatId?: number;
 }) {
   let rerenders = 0;
   let currentRoot: MockElement | undefined;
-  const { ctx, toasts, updates } = createMockScreenContext({
+  const renderFn = (ctx: ScreenContext): MockElement =>
+    (options?.chatId !== undefined
+      ? renderAccessChatScreen(ctx, options.chatId)
+      : renderAccessScreen(ctx)) as unknown as MockElement;
+
+  const { ctx, navigations, toasts, updates } = createMockScreenContext({
     settings: {
       allowedChatIds: options?.allowedChatIds ?? [],
       allowedUserIds: options?.allowedUserIds ?? [],
+      allowedChatUsers: options?.allowedChatUsers ?? {},
     },
     data: {
       threads: options?.threads ?? [],
@@ -59,12 +74,12 @@ function createHarness(options?: {
     errors: options?.errors,
     onRerender: () => {
       rerenders += 1;
-      currentRoot = renderAccessScreen(ctx) as unknown as MockElement;
+      currentRoot = renderFn(ctx);
     },
   });
 
   const render = (): MockElement => {
-    currentRoot = renderAccessScreen(ctx) as unknown as MockElement;
+    currentRoot = renderFn(ctx);
     return currentRoot;
   };
   render();
@@ -75,6 +90,7 @@ function createHarness(options?: {
       return currentRoot!;
     },
     rerenderCount: () => rerenders,
+    navigations,
     toasts,
     updateDraftCalls: updates,
     render,
@@ -98,13 +114,12 @@ describe("renderAccessScreen", () => {
     expect(groups.length).toBe(2);
 
     const groupMode = findSectionByHeader(h.root, "Group Access")!;
-    const userMode = findSectionByHeader(h.root, "User Access")!;
+    const userMode = findSectionByHeader(h.root, "Global User Access")!;
     expect(groupMode).toBeDefined();
     expect(userMode).toBeDefined();
     expect(findSectionByHeader(h.root, "Allowed Groups")).toBeUndefined();
     expect(findSectionByHeader(h.root, "Allowed Users")).toBeUndefined();
 
-    // No footers or subtitles on mode cards when unrestricted
     expect(findByClass(groupMode, "tg-section-footer")).toEqual([]);
     expect(findByClass(userMode, "tg-section-footer")).toEqual([]);
     expect(findByClass(groupMode, "tg-row-subtitle")).toEqual([]);
@@ -157,8 +172,7 @@ describe("renderAccessScreen", () => {
     expect(mockDoc.activeElement).toBe(groupInput);
     expect(groupInput.focusCount).toBe(1);
 
-    // Same for User Access
-    const userMode = findSectionByHeader(h.root, "User Access")!;
+    const userMode = findSectionByHeader(h.root, "Global User Access")!;
     findRadioButton(userMode, "Allowlist Only").click();
 
     expect(h.ctx.data.draft.allowedUserIds).toEqual([]);
@@ -176,9 +190,11 @@ describe("renderAccessScreen", () => {
     expect(mockDoc.activeElement).toBe(userInput);
   });
 
-  test("expands populated groups/users without auto-selecting all, toggles items, and keeps panel open when last item toggled off", () => {
+  test("adds known groups in 1 tap, shows per-group user summaries on nav rows, and navigates to access-chat", () => {
     const now = Date.now();
     const h = createHarness({
+      allowedChatIds: [-1001],
+      allowedChatUsers: { "-1001": [201, 202] },
       threads: [
         makeThread({
           threadKey: "-1001",
@@ -205,57 +221,40 @@ describe("renderAccessScreen", () => {
       ],
     });
 
-    // Click Allowlist Only on Group Access
-    findRadioButton(
-      findSectionByHeader(h.root, "Group Access")!,
-      "Allowlist Only",
-    ).click();
-    expect(h.ctx.data.draft.allowedChatIds).toEqual([]);
-
     const allowedGroups = findSectionByHeader(h.root, "Allowed Groups")!;
-    // Deduplicated to 2 groups; neither is checked; no Clear button yet
-    expect(findByClass(allowedGroups, "tg-switch-input").length).toBe(2);
-    expect(findByClass(allowedGroups, "tg-text-btn")).toEqual([]);
-    const engSwitch = findToggleInput(allowedGroups, "Core Engineering");
-    expect(engSwitch.checked).toBe(false);
-    expect(findToggleInput(allowedGroups, "Group -1002").checked).toBe(false);
+    const engRow = findNavRowsByLabel(allowedGroups, "Core Engineering")[0]!;
+    expect(engRow.querySelector(".tg-row-subtitle")?.textContent).toBe("-1001");
+    expect(engRow.querySelector(".tg-row-value")?.textContent).toBe("2 users");
+    expect(engRow.querySelector(".tg-chevron")).not.toBeNull();
 
-    // Toggle Core Engineering ON
-    engSwitch.checked = true;
-    engSwitch.dispatch("change");
-    expect(h.ctx.data.draft.allowedChatIds).toEqual([-1001]);
-    expect(
-      findByClass(
-        findSectionByHeader(h.root, "Group Access")!,
-        "tg-row-subtitle",
-      )[0]?.textContent,
-    ).toBe("1 allowed");
-    const activeGroups = findSectionByHeader(h.root, "Allowed Groups")!;
-    expect(findByClass(activeGroups, "tg-text-btn")[0]?.textContent).toBe(
-      "Clear",
+    // Clicking allowed group opens access-chat sub-screen
+    engRow.click();
+    expect(h.navigations).toEqual([{ name: "access-chat", chatId: -1001 }]);
+
+    // Unlisted known group renders with + Add action
+    const addRow = findNavRowsByLabel(allowedGroups, "Group -1002")[0]!;
+    expect(addRow.querySelector(".tg-row-value")?.textContent).toBe("+ Add");
+    expect(addRow.querySelector(".tg-chevron")).toBeNull();
+
+    // 1 tap adds it and converts it to a nav row with "All users"
+    addRow.click();
+    expect(h.ctx.data.draft.allowedChatIds).toEqual([-1001, -1002]);
+    const refreshedGroups = findSectionByHeader(h.root, "Allowed Groups")!;
+    const addedRow = findNavRowsByLabel(refreshedGroups, "Group -1002")[0]!;
+    expect(addedRow.querySelector(".tg-row-value")?.textContent).toBe(
+      "All users",
     );
-    expect(findByClass(activeGroups, "tg-section-footer")).toEqual([]);
+    expect(addedRow.querySelector(".tg-chevron")).not.toBeNull();
 
-    // Toggle Core Engineering OFF -> panel stays open with Not active yet
-    const engSwitchActive = findToggleInput(activeGroups, "Core Engineering");
-    engSwitchActive.checked = false;
-    engSwitchActive.dispatch("change");
-    expect(h.ctx.data.draft.allowedChatIds).toEqual([]);
-    expect(findSectionByHeader(h.root, "Allowed Groups")).toBeDefined();
-    expect(
-      findByClass(
-        findSectionByHeader(h.root, "Group Access")!,
-        "tg-row-subtitle",
-      )[0]?.textContent,
-    ).toBe("Not active yet");
-
-    // User Access: expand, verify subtitle + active footer
+    // Global User Access toggle & OR semantics footer
     findRadioButton(
-      findSectionByHeader(h.root, "User Access")!,
+      findSectionByHeader(h.root, "Global User Access")!,
       "Allowlist Only",
     ).click();
-    expect(h.ctx.data.draft.allowedUserIds).toEqual([]);
     const allowedUsers = findSectionByHeader(h.root, "Allowed Users")!;
+    expect(findByClass(allowedUsers, "tg-section-footer")[0]?.textContent).toBe(
+      "Add at least 1 user to activate — empty leaves only Allowed Groups active.",
+    );
     const mayaSwitch = findToggleInput(allowedUsers, "Maya");
     expect(mayaSwitch.checked).toBe(false);
     expect(findToggleInput(allowedUsers, "User 202").checked).toBe(false);
@@ -269,7 +268,24 @@ describe("renderAccessScreen", () => {
         "tg-section-footer",
       )[0]?.textContent,
     ).toBe(
-      "All group messages still enter context; only listed users can trigger replies. Anonymous admins and channel posts can't match.",
+      "Listed users can trigger replies in any group, even outside Allowed Groups. All group messages still enter context; anonymous admins and channel posts can't match.",
+    );
+  });
+
+  test("shows context-aware inactive group footer when global users are active", () => {
+    const h = createHarness({
+      allowedChatIds: [],
+      allowedUserIds: [201],
+    });
+    findRadioButton(
+      findSectionByHeader(h.root, "Group Access")!,
+      "Allowlist Only",
+    ).click();
+    const allowedGroups = findSectionByHeader(h.root, "Allowed Groups")!;
+    expect(
+      findByClass(allowedGroups, "tg-section-footer")[0]?.textContent,
+    ).toBe(
+      "Add at least 1 group to activate — empty leaves only Global Users active.",
     );
   });
 
@@ -357,7 +373,7 @@ describe("renderAccessScreen", () => {
     findByClass(usersCard, "tg-primary-btn-sm")[0]!.click();
     expect(h.toasts).toContain("User already in allowlist");
 
-    // 500-item limit: duplicate still shows toast, new 501st ID shows limit error
+    // 500-item limit
     const maxUsers = Array.from({ length: 500 }, (_, i) => i + 1);
     const maxHarness = createHarness({ allowedUserIds: maxUsers });
     let maxCard = findSectionByHeader(maxHarness.root, "Allowed Users")!;
@@ -385,16 +401,18 @@ describe("renderAccessScreen", () => {
     ).toBe("At most 500 allowed user IDs are supported.");
   });
 
-  test("Clear keeps panel open while All Groups / All Users clears and collapses", () => {
+  test("Clear and All Groups clear both allowedChatIds and allowedChatUsers atomically", () => {
     const h = createHarness({
       allowedChatIds: [-1001, -1002],
       allowedUserIds: [101],
+      allowedChatUsers: { "-1001": [201] },
     });
 
-    // Clear on Allowed Groups keeps panel open
+    // Clear on Allowed Groups keeps panel open and clears both fields
     const groupsCard = findSectionByHeader(h.root, "Allowed Groups")!;
     findByClass(groupsCard, "tg-text-btn")[0]!.click();
     expect(h.ctx.data.draft.allowedChatIds).toEqual([]);
+    expect(h.ctx.data.draft.allowedChatUsers).toEqual({});
     expect(findSectionByHeader(h.root, "Allowed Groups")).toBeDefined();
     expect(
       findByClass(
@@ -410,9 +428,22 @@ describe("renderAccessScreen", () => {
     ).click();
     expect(findSectionByHeader(h.root, "Allowed Groups")).toBeUndefined();
 
-    // Clicking All Users directly clears draft and collapses panel
+    // Clicking All Groups directly when populated clears both allowedChatIds and allowedChatUsers
+    const h2 = createHarness({
+      allowedChatIds: [-1001],
+      allowedChatUsers: { "-1001": [201] },
+    });
     findRadioButton(
-      findSectionByHeader(h.root, "User Access")!,
+      findSectionByHeader(h2.root, "Group Access")!,
+      "All Groups",
+    ).click();
+    expect(h2.ctx.data.draft.allowedChatIds).toEqual([]);
+    expect(h2.ctx.data.draft.allowedChatUsers).toEqual({});
+    expect(findSectionByHeader(h2.root, "Allowed Groups")).toBeUndefined();
+
+    // Clicking All Users clears global user allowlist and collapses panel
+    findRadioButton(
+      findSectionByHeader(h.root, "Global User Access")!,
       "All Users",
     ).click();
     expect(h.ctx.data.draft.allowedUserIds).toEqual([]);
@@ -440,10 +471,8 @@ describe("renderAccessScreen", () => {
     resetAccessScreenState();
     const freshRoot = h.render();
 
-    // Collapsed again because draft is empty and expanded state was reset
     expect(findSectionByHeader(freshRoot, "Allowed Groups")).toBeUndefined();
 
-    // Re-expanding shows clean empty draft and no error
     findRadioButton(
       findSectionByHeader(freshRoot, "Group Access")!,
       "Allowlist Only",
@@ -455,5 +484,180 @@ describe("renderAccessScreen", () => {
       false,
     );
     expect(findByClass(reopenedCard, "tg-section-footer--error")).toEqual([]);
+  });
+});
+
+describe("renderAccessChatScreen", () => {
+  test("renders fallback when chatId is not in allowedChatIds and lets user add or return", () => {
+    const h = createHarness({
+      chatId: -1009,
+      allowedChatIds: [-1001],
+      threads: [
+        makeThread({
+          threadKey: "-1009",
+          chatId: -1009,
+          chatTitle: "Unlisted Group",
+        }),
+      ],
+    });
+
+    expect(h.root.querySelector(".tg-subscreen-heading")?.textContent).toBe(
+      "Unlisted Group",
+    );
+    expect(h.root.querySelector(".tg-subscreen-subtitle")?.textContent).toBe(
+      "-1009",
+    );
+    expect(h.root.querySelector(".tg-state-title")?.textContent).toBe(
+      "Group Not in Allowlist",
+    );
+
+    findActionButton(h.root, "Back to Access Control").click();
+    expect(h.navigations).toEqual([{ name: "access" }]);
+
+    findActionButton(h.root, "Add Group to Allowlist").click();
+    expect(h.ctx.data.draft.allowedChatIds).toEqual([-1001, -1009]);
+    expect(findSectionByHeader(h.root, "Group User Access")).toBeDefined();
+  });
+
+  test("manages per-group users with Global hint, manual add, clear, and removes empty keys", () => {
+    const now = Date.now();
+    const h = createHarness({
+      chatId: -1001,
+      allowedChatIds: [-1001, -1002],
+      allowedUserIds: [201],
+      allowedChatUsers: { "-1002": [202] },
+      threads: [
+        makeThread({
+          threadKey: "-1001",
+          chatId: -1001,
+          chatTitle: "Core Engineering",
+          updatedAt: now,
+        }),
+      ],
+      knownUsers: [
+        { userId: 201, senderName: "Maya", lastSeenAt: now - 60_000 },
+        { userId: 202, senderName: "Liam", lastSeenAt: 0 },
+      ],
+    });
+
+    expect(h.root.querySelector(".tg-subscreen-heading")?.textContent).toBe(
+      "Core Engineering",
+    );
+    expect(h.root.querySelector(".tg-subscreen-subtitle")?.textContent).toBe(
+      "-1001",
+    );
+
+    // Initially All Users (progressive disclosure hides editor)
+    expect(
+      findSectionByHeader(h.root, "Allowed Users in Group"),
+    ).toBeUndefined();
+
+    // Expand Allowlist Only
+    findRadioButton(
+      findSectionByHeader(h.root, "Group User Access")!,
+      "Allowlist Only",
+    ).click();
+    const usersSection = findSectionByHeader(h.root, "Allowed Users in Group")!;
+    expect(usersSection).toBeDefined();
+
+    // Maya has "· Global" hint because she is in allowedUserIds; Liam does not
+    const rows = findByClass(usersSection, "tg-row--interactive");
+    const mayaRow = rows.find(
+      (r) => r.querySelector(".tg-row-label")?.textContent === "Maya",
+    )!;
+    const liamRow = rows.find(
+      (r) => r.querySelector(".tg-row-label")?.textContent === "Liam",
+    )!;
+    expect(mayaRow.querySelector(".tg-row-subtitle")?.textContent).toContain(
+      "· Global",
+    );
+    expect(liamRow.querySelector(".tg-row-subtitle")?.textContent).toBe("202");
+
+    // Toggle Liam ON -> preserves -1002 entry and sets -1001
+    const liamSwitch = findToggleInput(usersSection, "Liam");
+    liamSwitch.checked = true;
+    liamSwitch.dispatch("change");
+    expect(h.ctx.data.draft.allowedChatUsers).toEqual({
+      "-1002": [202],
+      "-1001": [202],
+    });
+    expect(
+      findByClass(
+        findSectionByHeader(h.root, "Allowed Users in Group")!,
+        "tg-section-footer",
+      )[0]?.textContent,
+    ).toBe(
+      "Only listed users (and global allowed users) can trigger replies in this group. All group messages still enter context; anonymous admins and channel posts can't match.",
+    );
+
+    // Manual add user 999
+    let activeSection = findSectionByHeader(h.root, "Allowed Users in Group")!;
+    let input = findByClass(activeSection, "tg-inline-input")[0]!;
+    input.value = "999";
+    input.dispatch("input");
+    findByClass(activeSection, "tg-primary-btn-sm")[0]!.click();
+    expect(h.ctx.data.draft.allowedChatUsers).toEqual({
+      "-1002": [202],
+      "-1001": [202, 999],
+    });
+
+    // Duplicate manual add -> toast
+    activeSection = findSectionByHeader(h.root, "Allowed Users in Group")!;
+    input = findByClass(activeSection, "tg-inline-input")[0]!;
+    input.value = "999";
+    input.dispatch("input");
+    findByClass(activeSection, "tg-primary-btn-sm")[0]!.click();
+    expect(h.toasts).toContain("User already in group allowlist");
+
+    // Clear removes -1001 key cleanly without leaving empty array or touching -1002
+    activeSection = findSectionByHeader(h.root, "Allowed Users in Group")!;
+    findByClass(activeSection, "tg-text-btn")[0]!.click();
+    expect(h.ctx.data.draft.allowedChatUsers).toEqual({ "-1002": [202] });
+    expect(findSectionByHeader(h.root, "Allowed Users in Group")).toBeDefined();
+
+    // All Users collapses editor
+    findRadioButton(
+      findSectionByHeader(h.root, "Group User Access")!,
+      "All Users",
+    ).click();
+    expect(
+      findSectionByHeader(h.root, "Allowed Users in Group"),
+    ).toBeUndefined();
+
+    resetAccessChatScreenState();
+  });
+
+  test("Remove Group from Allowlist removes chatId and its per-group users atomically and navigates back", () => {
+    const h = createHarness({
+      chatId: -1001,
+      allowedChatIds: [-1001, -1002],
+      allowedChatUsers: { "-1001": [201], "-1002": [202] },
+    });
+
+    findActionButton(h.root, "Remove Group from Allowlist").click();
+    expect(h.ctx.data.draft.allowedChatIds).toEqual([-1002]);
+    expect(h.ctx.data.draft.allowedChatUsers).toEqual({ "-1002": [202] });
+    expect(h.updateDraftCalls).toEqual([
+      { key: "allowedChatIds", value: [-1002], save: "immediate" },
+      {
+        key: "allowedChatUsers",
+        value: { "-1002": [202] },
+        save: "immediate",
+      },
+    ]);
+    expect(h.navigations).toEqual([{ name: "access" }]);
+  });
+
+  test("omits global users parenthetical in access-chat active footer when allowedUserIds is empty", () => {
+    const h = createHarness({
+      chatId: -1001,
+      allowedChatIds: [-1001],
+      allowedUserIds: [],
+      allowedChatUsers: { "-1001": [202] },
+    });
+    const usersSection = findSectionByHeader(h.root, "Allowed Users in Group")!;
+    expect(findByClass(usersSection, "tg-section-footer")[0]?.textContent).toBe(
+      "Only listed users can trigger replies in this group. All group messages still enter context; anonymous admins and channel posts can't match.",
+    );
   });
 });

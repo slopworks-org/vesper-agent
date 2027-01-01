@@ -323,6 +323,7 @@ function seedDemoData(
       "Keep replies crisp, direct, and grounded in what the group actually discussed. Use concise bullet points when summarizing action items.",
     allowedChatIds: [-1002145980112, -1002145980205],
     allowedUserIds: [201_100_001, 201_100_002, 201_100_003],
+    allowedChatUsers: { "-1002145980205": [201_100_002] },
     proactiveMode: "live",
   });
 

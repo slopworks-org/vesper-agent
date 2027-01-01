@@ -16,6 +16,7 @@ import {
 import {
   buildRuntimeSettingsDefaults,
   cloneRuntimeSettings,
+  cloneSettingValue,
   DEFAULT_PASSIVE_AUDIO_LOOKBACK_COUNT,
   DEFAULT_RUNTIME_SETTINGS,
   normalizeDomainList,
@@ -256,10 +257,7 @@ export class RuntimeSettingsStore {
         });
       }
       const typedKey = key as RuntimeSettingKey;
-      const defaultVal = this.defaults[typedKey];
-      patch[typedKey] = Array.isArray(defaultVal)
-        ? [...defaultVal]
-        : defaultVal;
+      patch[typedKey] = cloneSettingValue(this.defaults[typedKey]);
     }
 
     return this.update(patch);

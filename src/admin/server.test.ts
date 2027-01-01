@@ -38,6 +38,7 @@ import type {
   AdminSettingsResponse,
   AdminStateResponse,
   AdminThreadDetailResponse,
+  AdminThreadsResponse,
 } from "./types.ts";
 
 const BOT_TOKEN = "123456:SECRET_TEST_TOKEN_DO_NOT_LEAK";
@@ -413,6 +414,7 @@ describe("createAdminServer", () => {
     expect(stateRes.body.status.bot.username).toBe("vesper_test_bot");
     expect(stateRes.body.overriddenKeys).toEqual([]);
     expect(stateRes.body.settings.allowedUserIds).toEqual([]);
+    expect(stateRes.body.settings.allowedChatUsers).toEqual({});
     expect(stateRes.body.knownUsers).toEqual([
       { userId: 424_242, senderName: "Alice", lastSeenAt: 1_750_000_000_000 },
     ]);
@@ -420,10 +422,12 @@ describe("createAdminServer", () => {
     const badPatch = await patchSettings<AdminErrorResponse>({
       maxContextChars: 100,
       allowedUserIds: [-1001],
+      allowedChatUsers: { "1001": [1] },
     });
     expect(badPatch.status).toBe(400);
     expect(badPatch.body.fieldErrors?.maxContextChars).toBeDefined();
     expect(badPatch.body.fieldErrors?.allowedUserIds).toBeDefined();
+    expect(badPatch.body.fieldErrors?.allowedChatUsers).toBeDefined();
 
     expect(
       (
@@ -448,6 +452,7 @@ describe("createAdminServer", () => {
       repliesEnabled: false,
       allowedChatIds: [-100555],
       allowedUserIds: [424_242, 987_654],
+      allowedChatUsers: { "-100555": [424_242], "-100666": [] },
     });
     expect(patched.status).toBe(200);
     expect(patched.body.settings).toMatchObject({
@@ -455,16 +460,24 @@ describe("createAdminServer", () => {
       repliesEnabled: false,
       allowedChatIds: [-100555],
       allowedUserIds: [424_242, 987_654],
+      allowedChatUsers: { "-100555": [424_242] },
     });
     expect(settingsStore.get().model).toBe("anthropic/claude-sonnet-4");
     expect(settingsStore.get().allowedUserIds).toEqual([424_242, 987_654]);
+    expect(settingsStore.get().allowedChatUsers).toEqual({
+      "-100555": [424_242],
+    });
 
     const partialReset = await apiJson<AdminSettingsResponse>(
       "/api/settings/reset",
-      { method: "POST", body: { keys: ["allowedUserIds"] } },
+      {
+        method: "POST",
+        body: { keys: ["allowedUserIds", "allowedChatUsers"] },
+      },
     );
     expect(partialReset.status).toBe(200);
     expect(partialReset.body.settings.allowedUserIds).toEqual([]);
+    expect(partialReset.body.settings.allowedChatUsers).toEqual({});
     expect(partialReset.body.settings.allowedChatIds).toEqual([-100555]);
 
     const fullReset = await apiJson<AdminSettingsResponse>(
@@ -475,6 +488,7 @@ describe("createAdminServer", () => {
     expect(fullReset.body.overriddenKeys).toEqual([]);
     expect(settingsStore.get().repliesEnabled).toBe(true);
     expect(settingsStore.get().allowedUserIds).toEqual([]);
+    expect(settingsStore.get().allowedChatUsers).toEqual({});
   });
 
   test("inspects threads, compacts on demand, clears thread memory with epoch rotation, and reapplies group settings", async () => {
@@ -534,6 +548,55 @@ describe("createAdminServer", () => {
     expect(reapply.status).toBe(200);
     expect(reapply.body.updated).toBe(true);
     expect(getReapplyCalls()).toBe(1);
+  });
+
+  test("computes thread isAllowed using two-level OR ingestion semantics", async () => {
+    const { store, settingsStore, apiJson } = await startTestAdminServer();
+    store.appendEvent({
+      threadKey: "-10042",
+      kind: "message",
+      role: "user",
+      content: "Alice: Hi",
+      telegramMessageId: 1,
+      senderName: "Alice",
+      chatTitle: "Listed Group",
+    });
+    store.appendEvent({
+      threadKey: "-10099",
+      kind: "message",
+      role: "user",
+      content: "Bob: Hi",
+      telegramMessageId: 2,
+      senderName: "Bob",
+      chatTitle: "Other Group",
+    });
+
+    // Only allowedChatIds set: unlisted group is blocked
+    settingsStore.update({ allowedChatIds: [-10042], allowedUserIds: [] });
+    const groupOnlyThreads =
+      await apiJson<AdminThreadsResponse>("/api/threads");
+    expect(
+      Object.fromEntries(
+        groupOnlyThreads.body.threads.map((t) => [t.threadKey, t.isAllowed]),
+      ),
+    ).toEqual({ "-10042": true, "-10099": false });
+    const blockedDetail = await apiJson<AdminThreadDetailResponse>(
+      "/api/threads/-10099",
+    );
+    expect(blockedDetail.body.thread.isAllowed).toBe(false);
+
+    // Adding global allowedUserIds makes all groups ingest-allowed (OR model)
+    settingsStore.update({ allowedUserIds: [101] });
+    const orThreads = await apiJson<AdminThreadsResponse>("/api/threads");
+    expect(
+      Object.fromEntries(
+        orThreads.body.threads.map((t) => [t.threadKey, t.isAllowed]),
+      ),
+    ).toEqual({ "-10042": true, "-10099": true });
+    const unblockedDetail = await apiJson<AdminThreadDetailResponse>(
+      "/api/threads/-10099",
+    );
+    expect(unblockedDetail.body.thread.isAllowed).toBe(true);
   });
 
   test("supports reverse-proxy subpaths with canonical trailing-slash redirect", async () => {

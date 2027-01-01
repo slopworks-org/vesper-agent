@@ -126,6 +126,7 @@ export function createNavRow(options: {
   icon?: { name: IconName; tone: IconTone } | undefined;
   label: string;
   subtitle?: string | undefined;
+  monospaceSubtitle?: boolean | undefined;
   value?: string | undefined;
   valueTone?: ValueTone | undefined;
   onClick: () => void;
@@ -143,7 +144,13 @@ export function createNavRow(options: {
   const main = el("div", "tg-row-main");
   main.appendChild(el("span", "tg-row-label", options.label));
   if (options.subtitle) {
-    main.appendChild(el("span", "tg-row-subtitle", options.subtitle));
+    main.appendChild(
+      el(
+        "span",
+        `tg-row-subtitle${options.monospaceSubtitle ? " tg-row-subtitle--mono" : ""}`,
+        options.subtitle,
+      ),
+    );
   }
   row.appendChild(main);
 
