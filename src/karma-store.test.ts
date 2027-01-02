@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   DEFAULT_KARMA_POLICY,
   DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS,
@@ -1099,10 +1102,10 @@ describe("KarmaStore", () => {
          WHERE id IN (
            SELECT id FROM karma_evaluation_logs
            WHERE outcome = 'gate_skipped'
-           ORDER BY created_at DESC, id DESC
-           LIMIT -1 OFFSET ?
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?
          )`,
-        DEFAULT_MAX_GATE_SKIPPED_EVAL_LOGS,
+        1,
       );
       expect(pruneGateSkippedPlan).toContain(
         "COVERING INDEX idx_karma_eval_logs_outcome_created",
@@ -1114,10 +1117,10 @@ describe("KarmaStore", () => {
          WHERE id IN (
            SELECT id FROM karma_evaluation_logs
            WHERE outcome != 'gate_skipped'
-           ORDER BY created_at DESC, id DESC
-           LIMIT -1 OFFSET ?
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?
          )`,
-        DEFAULT_MAX_OTHER_EVAL_LOGS,
+        1,
       );
       expect(pruneOtherPlan).toContain(
         "idx_karma_eval_logs_non_skipped_created",
@@ -1248,5 +1251,99 @@ describe("KarmaStore", () => {
         remoteToxicCount: 2,
       });
     });
+  });
+
+  test("invalidates cached bucket counts on rollback and cross-connection data_version change", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vesper-karma-cache-"));
+    const dbPath = join(dir, "karma.sqlite");
+    const db1 = new Database(dbPath);
+    const db2 = new Database(dbPath);
+    try {
+      const store = new KarmaStore(db1, () => BASE_NOW, {
+        maxGateSkippedEvalLogs: 2,
+        maxOtherEvalLogs: 2,
+      });
+
+      // Seed 2 rows so bucket is at cap
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "a1",
+        },
+        BASE_NOW + 1,
+      );
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "a2",
+        },
+        BASE_NOW + 2,
+      );
+
+      // Force a failure on recordEvaluationLog (invalid userId won't enter tx; use CHECK violation via SQL trigger)
+      db1.run(`
+        CREATE TRIGGER fail_once_eval_log BEFORE INSERT ON karma_evaluation_logs
+        WHEN NEW.message_excerpt = 'boom'
+        BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;
+      `);
+      expect(() =>
+        store.recordEvaluationLog(
+          {
+            threadKey: "-100:1",
+            userId: 1,
+            mode: "hybrid",
+            outcome: "gate_skipped",
+            messageExcerpt: "boom",
+          },
+          BASE_NOW + 3,
+        ),
+      ).toThrow("simulated failure");
+
+      // Next valid insert still enforces cap = 2 cleanly after cache invalidation
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "a3",
+        },
+        BASE_NOW + 4,
+      );
+      expect(
+        store.listEvaluationLogs({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["a3", "a2"]);
+
+      // Cross-connection insert bumps PRAGMA data_version -> store re-seeds count and prunes excess
+      db2.run(
+        `INSERT INTO karma_evaluation_logs (created_at, thread_key, user_id, mode, outcome, message_excerpt)
+         VALUES (?, '-100:1', 1, 'hybrid', 'gate_skipped', 'ext1'),
+                (?, '-100:1', 1, 'hybrid', 'gate_skipped', 'ext2')`,
+        [BASE_NOW + 5, BASE_NOW + 6],
+      );
+      store.recordEvaluationLog(
+        {
+          threadKey: "-100:1",
+          userId: 1,
+          mode: "hybrid",
+          outcome: "gate_skipped",
+          messageExcerpt: "a4",
+        },
+        BASE_NOW + 7,
+      );
+      expect(
+        store.listEvaluationLogs({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["a4", "ext2"]);
+    } finally {
+      db2.close();
+      db1.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

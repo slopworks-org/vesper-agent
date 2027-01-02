@@ -1,5 +1,36 @@
 import type { Database } from "bun:sqlite";
 
+export function configureSqliteConnection(db: Database): void {
+  db.run(
+    "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+  );
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function assertSyncTransactionResult<T>(result: T): T {
+  if (isThenable(result)) {
+    throw new Error(
+      "Async or thenable callbacks are not allowed inside a SQLite transaction.",
+    );
+  }
+  return result;
+}
+
+export function runWriteTransaction<T>(db: Database, fn: () => T): T {
+  return db.transaction(() => assertSyncTransactionResult(fn())).immediate();
+}
+
+export function runReadTransaction<T>(db: Database, fn: () => T): T {
+  return db.transaction(() => assertSyncTransactionResult(fn()))();
+}
+
 export function ensureColumns(
   db: Database,
   table: string,

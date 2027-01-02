@@ -1,5 +1,8 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ProactiveTriggerStore,
   type ProactiveTriggerStoreOptions,
@@ -705,11 +708,12 @@ describe("ProactiveTriggerStore", () => {
         `DELETE FROM proactive_trigger_logs
          WHERE id IN (
            SELECT id FROM proactive_trigger_logs
+           INDEXED BY idx_proactive_trigger_logs_silent_created
            WHERE action = 'silent' AND outcome != 'error'
-           ORDER BY created_at DESC, id DESC
-           LIMIT -1 OFFSET ?
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?
          )`,
-        100_000,
+        1,
       );
       expect(pruneSilentPlan).toContain(
         "idx_proactive_trigger_logs_silent_created",
@@ -721,10 +725,10 @@ describe("ProactiveTriggerStore", () => {
          WHERE id IN (
            SELECT id FROM proactive_trigger_logs
            WHERE action != 'silent' OR outcome = 'error'
-           ORDER BY created_at DESC, id DESC
-           LIMIT -1 OFFSET ?
+           ORDER BY created_at ASC, id ASC
+           LIMIT ?
          )`,
-        50_000,
+        1,
       );
       expect(pruneNonSilentPlan).toContain(
         "idx_proactive_trigger_logs_triggered_created",
@@ -773,6 +777,79 @@ describe("ProactiveTriggerStore", () => {
       );
     } finally {
       db.close();
+    }
+  });
+
+  test("enforces cap after clear() and invalidates cached counts on rollback and cross-connection data_version change", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vesper-proactive-cache-"));
+    const dbPath = join(dir, "proactive.sqlite");
+    const db1 = new Database(dbPath);
+    const db2 = new Database(dbPath);
+    let now = 1_700_000_000_000;
+    try {
+      const store = new ProactiveTriggerStore(db1, {
+        maxSilentEntries: 2,
+        maxNonSilentEntries: 2,
+        nowMs: () => (now += 10),
+      });
+
+      const rec = (excerpt: string) =>
+        store.record({
+          threadKey: "-1001",
+          chatId: -1001,
+          messageExcerpt: excerpt,
+          action: "silent",
+          outcome: "silent",
+          probabilities: probs(),
+        });
+
+      rec("s1");
+      rec("s2");
+      rec("s3");
+      expect(
+        store.listRecent({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["s3", "s2"]);
+
+      // Post-clear() cap enforcement
+      expect(store.clear()).toBe(2);
+      rec("c1");
+      rec("c2");
+      rec("c3");
+      expect(
+        store.listRecent({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["c3", "c2"]);
+
+      // Rollback invalidates cache without corrupting subsequent pruning
+      db1.run(`
+        CREATE TRIGGER fail_once_proactive BEFORE INSERT ON proactive_trigger_logs
+        WHEN NEW.message_excerpt = 'boom'
+        BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;
+      `);
+      expect(() => rec("boom")).toThrow("simulated failure");
+      rec("c4");
+      expect(
+        store.listRecent({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["c4", "c3"]);
+
+      // Cross-connection insert bumps PRAGMA data_version -> store re-seeds and prunes all excess
+      db2.run(
+        `INSERT INTO proactive_trigger_logs (
+           thread_key, chat_id, message_excerpt, action, outcome,
+           prob_react, prob_world, prob_memory, prob_social, created_at
+         ) VALUES
+           ('-1001', -1001, 'ext1', 'silent', 'silent', 0, 0, 0, 0, ?),
+           ('-1001', -1001, 'ext2', 'silent', 'silent', 0, 0, 0, 0, ?)`,
+        [now + 100, now + 200],
+      );
+      now += 300;
+      rec("c5");
+      expect(
+        store.listRecent({ limit: 10 }).map((r) => r.messageExcerpt),
+      ).toEqual(["c5", "ext2"]);
+    } finally {
+      db2.close();
+      db1.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

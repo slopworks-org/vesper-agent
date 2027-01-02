@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { isPlainRecord, normalizeOptionalText } from "./sqlite-helpers.ts";
+import {
+  isPlainRecord,
+  normalizeOptionalText,
+  runWriteTransaction,
+} from "./sqlite-helpers.ts";
 
 export type McpToolAccessMode = "all" | "allowlist" | "blocklist";
 type McpServerStatus = "unknown" | "ok" | "error";
@@ -342,8 +346,8 @@ export class McpServerStore {
         url TEXT NOT NULL,
         auth_header_name TEXT,
         auth_header_value TEXT,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        timeout_ms INTEGER NOT NULL DEFAULT 15000,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
+        timeout_ms INTEGER NOT NULL DEFAULT 15000 CHECK(timeout_ms BETWEEN 1000 AND 60000),
         tool_access_mode TEXT NOT NULL DEFAULT 'all' CHECK(tool_access_mode IN ('all', 'allowlist', 'blocklist')),
         tool_list_json TEXT NOT NULL DEFAULT '[]',
         cached_tools_json TEXT NOT NULL DEFAULT '[]',
@@ -419,7 +423,7 @@ export class McpServerStore {
     const v = validateServerFields(input);
     const now = this.getNowMs();
 
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       let id = generateServerId(v.name);
       while (this.stmts.selectById.get(id) !== null) {
         id = generateServerId(v.name);
@@ -439,12 +443,12 @@ export class McpServerStore {
       );
       if (!created) throw new Error("Failed to read created MCP server.");
       return mapServerRow(created);
-    })();
+    });
   }
 
   update(id: string, patch: UpdateMcpServerInput): StoredMcpServer | null {
     const now = this.getNowMs();
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       const existing = this.stmts.selectById.get(id);
       if (!existing) return null;
 
@@ -483,7 +487,7 @@ export class McpServerStore {
         id,
       );
       return updated ? mapServerRow(updated) : null;
-    })();
+    });
   }
 
   delete(id: string): boolean {

@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
   clampInt,
   normalizeOptionalText,
+  runWriteTransaction,
   truncateCodePoints,
 } from "./sqlite-helpers.ts";
 
@@ -513,6 +514,11 @@ export class KarmaStore {
   private readonly getNowMs: () => number;
   private readonly maxGateSkippedEvalLogs: number;
   private readonly maxOtherEvalLogs: number;
+  // In-memory bucket counts assume a single KarmaStore instance owns this Database handle.
+  // Cross-connection writes are detected via PRAGMA data_version and force a COUNT(*) re-seed.
+  private gateSkippedEvalLogCount: number | null = null;
+  private otherEvalLogCount: number | null = null;
+  private lastDataVersion: number | null = null;
   private readonly stmts: ReturnType<KarmaStore["prepareStatements"]>;
 
   constructor(
@@ -539,30 +545,32 @@ export class KarmaStore {
       CREATE TABLE IF NOT EXISTS user_karma (
         user_id INTEGER PRIMARY KEY,
         sender_name TEXT,
-        score REAL NOT NULL DEFAULT 100,
+        score REAL NOT NULL DEFAULT 100 CHECK(score >= 0 AND score <= 100),
         score_updated_at INTEGER NOT NULL,
         last_offense_at INTEGER,
-        strike_count INTEGER NOT NULL DEFAULT 0,
+        strike_count INTEGER NOT NULL DEFAULT 0 CHECK(strike_count >= 0),
         last_strike_at INTEGER,
         blocked_until INTEGER,
-        permanently_blocked INTEGER NOT NULL DEFAULT 0,
-        warning_sent INTEGER NOT NULL DEFAULT 0,
+        permanently_blocked INTEGER NOT NULL DEFAULT 0 CHECK(permanently_blocked IN (0, 1)),
+        warning_sent INTEGER NOT NULL DEFAULT 0 CHECK(warning_sent IN (0, 1)),
         last_cooldown_reply_at INTEGER,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        CHECK(NOT (permanently_blocked = 1 AND blocked_until IS NOT NULL))
       );
       CREATE TABLE IF NOT EXISTS karma_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
         thread_key TEXT,
-        kind TEXT NOT NULL,
-        severity TEXT,
-        category TEXT,
+        kind TEXT NOT NULL CHECK(kind IN ('offense', 'cliff', 'admin_adjust', 'admin_reset', 'admin_unblock')),
+        severity TEXT CHECK(severity IS NULL OR severity IN ('mild', 'moderate', 'severe')),
+        category TEXT CHECK(category IS NULL OR category IN ('insult', 'harassment', 'provocation')),
         confidence REAL,
         delta REAL NOT NULL,
-        score_after REAL NOT NULL,
+        score_after REAL NOT NULL CHECK(score_after >= 0 AND score_after <= 100),
         multiplier REAL,
         excerpt TEXT,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES user_karma(user_id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_karma_events_user_created
         ON karma_events(user_id, created_at DESC, id DESC);
@@ -574,17 +582,17 @@ export class KarmaStore {
         user_id INTEGER NOT NULL,
         sender_name TEXT,
         message_excerpt TEXT,
-        mode TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('remote', 'hybrid', 'local')),
         sidecar_variant TEXT,
         sidecar_confidence REAL,
-        sidecar_severity TEXT,
-        sidecar_category TEXT,
-        sidecar_latency_ms INTEGER,
-        outcome TEXT NOT NULL,
-        remote_toxic INTEGER,
+        sidecar_severity TEXT CHECK(sidecar_severity IS NULL OR sidecar_severity IN ('mild', 'moderate', 'severe')),
+        sidecar_category TEXT CHECK(sidecar_category IS NULL OR sidecar_category IN ('insult', 'harassment', 'provocation')),
+        sidecar_latency_ms INTEGER CHECK(sidecar_latency_ms IS NULL OR sidecar_latency_ms >= 0),
+        outcome TEXT NOT NULL CHECK(outcome IN ('gate_skipped', 'escalated', 'local_only', 'remote_only', 'sidecar_fallback')),
+        remote_toxic INTEGER CHECK(remote_toxic IS NULL OR remote_toxic IN (0, 1)),
         remote_confidence REAL,
-        remote_severity TEXT,
-        remote_category TEXT
+        remote_severity TEXT CHECK(remote_severity IS NULL OR remote_severity IN ('mild', 'moderate', 'severe')),
+        remote_category TEXT CHECK(remote_category IS NULL OR remote_category IN ('insult', 'harassment', 'provocation'))
       );
       CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_created
         ON karma_evaluation_logs(created_at DESC, id DESC);
@@ -661,13 +669,24 @@ export class KarmaStore {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
       `),
+      selectDataVersion: db.prepare<{ data_version: number }, []>(
+        "PRAGMA data_version",
+      ),
+      countGateSkippedEvalLogs: db.prepare<{ count: number }, []>(`
+        SELECT COUNT(*) AS count FROM karma_evaluation_logs
+        WHERE outcome = 'gate_skipped'
+      `),
+      countOtherEvalLogs: db.prepare<{ count: number }, []>(`
+        SELECT COUNT(*) AS count FROM karma_evaluation_logs
+        WHERE outcome != 'gate_skipped'
+      `),
       pruneGateSkippedEvalLogs: db.prepare<never, [number]>(`
         DELETE FROM karma_evaluation_logs
         WHERE id IN (
           SELECT id FROM karma_evaluation_logs
           WHERE outcome = 'gate_skipped'
-          ORDER BY created_at DESC, id DESC
-          LIMIT -1 OFFSET ?
+          ORDER BY created_at ASC, id ASC
+          LIMIT ?
         )
       `),
       pruneOtherEvalLogs: db.prepare<never, [number]>(`
@@ -675,8 +694,8 @@ export class KarmaStore {
         WHERE id IN (
           SELECT id FROM karma_evaluation_logs
           WHERE outcome != 'gate_skipped'
-          ORDER BY created_at DESC, id DESC
-          LIMIT -1 OFFSET ?
+          ORDER BY created_at ASC, id ASC
+          LIMIT ?
         )
       `),
       listEvalLogsAll: db.prepare<KarmaEvaluationLogRow, [number]>(`
@@ -875,7 +894,7 @@ export class KarmaStore {
   } {
     assertValidUserId(input.userId);
 
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       const existing = this.stmts.selectUser.get(input.userId);
       const effective = existing
         ? computeEffectiveState(existing, policy, nowMs)
@@ -901,21 +920,8 @@ export class KarmaStore {
         null;
       const threadKey = input.threadKey ?? null;
 
-      this.recordEvent({
-        userId: input.userId,
-        threadKey,
-        kind: "offense",
-        severity: input.severity,
-        category: input.category,
-        confidence: input.confidence,
-        delta: roundScore(nextScore - effective.score),
-        scoreAfter: nextScore,
-        multiplier,
-        excerpt: truncateExcerpt(input.excerpt),
-        createdAt: nowMs,
-      });
-
       let savedRow: UserKarmaRow;
+      let cliffExcerpt: string | null = null;
       if (nextScore <= 0) {
         const nextStrikes = effective.strikeCount + 1;
         const blockedUntil =
@@ -924,22 +930,13 @@ export class KarmaStore {
             : nextStrikes === 2
               ? nowMs + policy.secondBlockDays * DAY_MS
               : null;
-        const cliffExcerpt =
+        cliffExcerpt =
           nextStrikes === 1
             ? `Strike 1: ${policy.firstBlockDays}d block`
             : nextStrikes === 2
               ? `Strike 2: ${policy.secondBlockDays}d block`
               : `Strike ${nextStrikes}: permanent block`;
 
-        this.recordEvent({
-          userId: input.userId,
-          threadKey,
-          kind: "cliff",
-          delta: 0,
-          scoreAfter: 0,
-          excerpt: cliffExcerpt,
-          createdAt: nowMs,
-        });
         savedRow = this.upsertUser(input.userId, nowMs, {
           sender_name: senderName,
           score: 0,
@@ -966,13 +963,39 @@ export class KarmaStore {
         });
       }
 
+      this.recordEvent({
+        userId: input.userId,
+        threadKey,
+        kind: "offense",
+        severity: input.severity,
+        category: input.category,
+        confidence: input.confidence,
+        delta: roundScore(nextScore - effective.score),
+        scoreAfter: nextScore,
+        multiplier,
+        excerpt: truncateExcerpt(input.excerpt),
+        createdAt: nowMs,
+      });
+
+      if (cliffExcerpt !== null) {
+        this.recordEvent({
+          userId: input.userId,
+          threadKey,
+          kind: "cliff",
+          delta: 0,
+          scoreAfter: 0,
+          excerpt: cliffExcerpt,
+          createdAt: nowMs,
+        });
+      }
+
       return {
         state: computeEffectiveState(savedRow, policy, nowMs),
         cliffTriggered: nextScore <= 0,
         penalty,
         multiplier,
       };
-    })();
+    });
   }
 
   getSummary(
@@ -1083,7 +1106,7 @@ export class KarmaStore {
       throw new Error("Invalid score: expected a finite number.");
     }
 
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       const existing = this.stmts.selectUser.get(input.userId);
       const effective = existing
         ? computeEffectiveState(existing, policy, nowMs)
@@ -1143,7 +1166,7 @@ export class KarmaStore {
       }
 
       return this.getUserDetail(input.userId, policy, { nowMs });
-    })();
+    });
   }
 
   resetUser(
@@ -1157,7 +1180,7 @@ export class KarmaStore {
   ): KarmaUserDetail {
     assertValidUserId(input.userId);
 
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       const existing = this.stmts.selectUser.get(input.userId);
       const effective = existing
         ? computeEffectiveState(existing, policy, nowMs)
@@ -1180,7 +1203,16 @@ export class KarmaStore {
       });
 
       return this.getUserDetail(input.userId, policy, { nowMs });
-    })();
+    });
+  }
+
+  private syncBucketCountsWithDataVersion(): void {
+    const version = this.stmts.selectDataVersion.get()?.data_version ?? null;
+    if (this.lastDataVersion !== null && version !== this.lastDataVersion) {
+      this.gateSkippedEvalLogCount = null;
+      this.otherEvalLogCount = null;
+    }
+    this.lastDataVersion = version;
   }
 
   recordEvaluationLog(
@@ -1193,38 +1225,77 @@ export class KarmaStore {
       throw new Error("Invalid threadKey: expected a non-empty string.");
     }
 
-    return this.db.transaction(() => {
-      const inserted = this.stmts.insertEvalLog.get(
-        nowMs,
-        threadKey,
-        normalizePositiveMessageId(input.telegramMessageId),
-        input.userId,
-        sanitizeLogText(input.senderName, MAX_EVAL_SENDER_NAME_CODE_POINTS),
-        sanitizeLogText(input.messageExcerpt, MAX_EVAL_EXCERPT_CODE_POINTS),
-        input.mode,
-        sanitizeLogText(input.sidecarVariant, MAX_EVAL_VARIANT_CODE_POINTS),
-        normalizeFiniteNumber(input.sidecarConfidence),
-        input.sidecarSeverity ?? null,
-        input.sidecarCategory ?? null,
-        normalizeLatencyMs(input.sidecarLatencyMs),
-        input.outcome,
-        input.remoteToxic === true ? 1 : input.remoteToxic === false ? 0 : null,
-        normalizeFiniteNumber(input.remoteConfidence),
-        input.remoteSeverity ?? null,
-        input.remoteCategory ?? null,
-      );
-      if (!inserted) {
-        throw new Error("Failed to insert karma evaluation log row.");
-      }
+    const isGateSkipped = input.outcome === "gate_skipped";
+    try {
+      return runWriteTransaction(this.db, () => {
+        this.syncBucketCountsWithDataVersion();
+        const inserted = this.stmts.insertEvalLog.get(
+          nowMs,
+          threadKey,
+          normalizePositiveMessageId(input.telegramMessageId),
+          input.userId,
+          sanitizeLogText(input.senderName, MAX_EVAL_SENDER_NAME_CODE_POINTS),
+          sanitizeLogText(input.messageExcerpt, MAX_EVAL_EXCERPT_CODE_POINTS),
+          input.mode,
+          sanitizeLogText(input.sidecarVariant, MAX_EVAL_VARIANT_CODE_POINTS),
+          normalizeFiniteNumber(input.sidecarConfidence),
+          input.sidecarSeverity ?? null,
+          input.sidecarCategory ?? null,
+          normalizeLatencyMs(input.sidecarLatencyMs),
+          input.outcome,
+          input.remoteToxic === true
+            ? 1
+            : input.remoteToxic === false
+              ? 0
+              : null,
+          normalizeFiniteNumber(input.remoteConfidence),
+          input.remoteSeverity ?? null,
+          input.remoteCategory ?? null,
+        );
+        if (!inserted) {
+          throw new Error("Failed to insert karma evaluation log row.");
+        }
 
-      if (input.outcome === "gate_skipped") {
-        this.stmts.pruneGateSkippedEvalLogs.run(this.maxGateSkippedEvalLogs);
+        if (isGateSkipped) {
+          if (this.gateSkippedEvalLogCount === null) {
+            this.gateSkippedEvalLogCount =
+              this.stmts.countGateSkippedEvalLogs.get()?.count ?? 0;
+          } else {
+            this.gateSkippedEvalLogCount += 1;
+          }
+          const excess =
+            this.gateSkippedEvalLogCount - this.maxGateSkippedEvalLogs;
+          if (excess > 0) {
+            const deleted =
+              this.stmts.pruneGateSkippedEvalLogs.run(excess).changes;
+            this.gateSkippedEvalLogCount =
+              deleted < excess ? null : this.gateSkippedEvalLogCount - deleted;
+          }
+        } else {
+          if (this.otherEvalLogCount === null) {
+            this.otherEvalLogCount =
+              this.stmts.countOtherEvalLogs.get()?.count ?? 0;
+          } else {
+            this.otherEvalLogCount += 1;
+          }
+          const excess = this.otherEvalLogCount - this.maxOtherEvalLogs;
+          if (excess > 0) {
+            const deleted = this.stmts.pruneOtherEvalLogs.run(excess).changes;
+            this.otherEvalLogCount =
+              deleted < excess ? null : this.otherEvalLogCount - deleted;
+          }
+        }
+
+        return mapEvaluationLogRow(inserted);
+      });
+    } catch (error) {
+      if (isGateSkipped) {
+        this.gateSkippedEvalLogCount = null;
       } else {
-        this.stmts.pruneOtherEvalLogs.run(this.maxOtherEvalLogs);
+        this.otherEvalLogCount = null;
       }
-
-      return mapEvaluationLogRow(inserted);
-    })();
+      throw error;
+    }
   }
 
   listEvaluationLogs(options?: {

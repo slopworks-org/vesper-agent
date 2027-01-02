@@ -8,9 +8,12 @@ import {
 } from "./prompt-sanitize.ts";
 import {
   clampInt,
+  configureSqliteConnection,
   ensureColumns,
   groupBy,
   normalizeOptionalText,
+  runReadTransaction,
+  runWriteTransaction,
 } from "./sqlite-helpers.ts";
 
 export const DEFAULT_DATABASE_PATH = "./data/vesper.sqlite";
@@ -350,6 +353,10 @@ interface EventRow {
   trigger_group: string | null;
 }
 
+interface ThreadEventRow extends EventRow {
+  thread_key: string;
+}
+
 interface AttachmentRow {
   id: number;
   event_seq: number;
@@ -366,6 +373,10 @@ interface AttachmentRow {
   file_size: number | null;
   has_spoiler: number;
   media_group_id: string | null;
+}
+
+interface ThreadAttachmentRow extends AttachmentRow {
+  thread_key: string;
 }
 
 interface VoiceRow {
@@ -399,6 +410,10 @@ interface CompactionRow {
   seq_to: number;
   content: string;
   created_epoch: number;
+}
+
+interface ThreadCompactionRow extends CompactionRow {
+  thread_key: string;
 }
 
 interface ResolvedStoreBudgets {
@@ -712,15 +727,13 @@ export class ChatThreadStore {
     }
 
     this.db = new Database(databasePath);
-    this.db.run(
-      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
-    );
+    configureSqliteConnection(this.db);
 
     this.db.run(`
       CREATE TABLE IF NOT EXISTS chat_threads (
         thread_key TEXT PRIMARY KEY,
-        epoch INTEGER NOT NULL DEFAULT 1,
-        start_seq INTEGER NOT NULL DEFAULT 1,
+        epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch >= 1),
+        start_seq INTEGER NOT NULL DEFAULT 1 CHECK(start_seq >= 1),
         updated_at INTEGER NOT NULL,
         chat_title TEXT
       );
@@ -735,8 +748,9 @@ export class ChatThreadStore {
         sender_id INTEGER,
         sender_name TEXT,
         created_at INTEGER NOT NULL,
-        is_trigger INTEGER NOT NULL DEFAULT 0,
-        trigger_group TEXT
+        is_trigger INTEGER NOT NULL DEFAULT 0 CHECK(is_trigger IN (0, 1)),
+        trigger_group TEXT,
+        FOREIGN KEY (thread_key) REFERENCES chat_threads(thread_key) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_chat_events_thread_seq
         ON chat_events (thread_key, seq);
@@ -749,7 +763,7 @@ export class ChatThreadStore {
       CREATE TABLE IF NOT EXISTS chat_event_attachments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         event_seq INTEGER NOT NULL,
-        sort_order INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0 CHECK(sort_order >= 0),
         kind TEXT NOT NULL CHECK(kind IN ('photo', 'document', 'document_thumbnail', 'sticker')),
         file_id TEXT NOT NULL,
         file_unique_id TEXT NOT NULL,
@@ -758,12 +772,13 @@ export class ChatThreadStore {
         width INTEGER,
         height INTEGER,
         file_size INTEGER,
-        has_spoiler INTEGER NOT NULL DEFAULT 0,
+        has_spoiler INTEGER NOT NULL DEFAULT 0 CHECK(has_spoiler IN (0, 1)),
         media_group_id TEXT,
         superseded_by_seq INTEGER,
         prefix_preserved_epoch INTEGER,
         origin_telegram_message_id INTEGER,
-        source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'))
+        source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply')),
+        FOREIGN KEY (event_seq) REFERENCES chat_events(seq) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_chat_event_attachments_event_seq
         ON chat_event_attachments (event_seq, sort_order);
@@ -773,7 +788,7 @@ export class ChatThreadStore {
         thread_key TEXT NOT NULL,
         file_id TEXT NOT NULL,
         file_unique_id TEXT NOT NULL,
-        duration INTEGER NOT NULL,
+        duration INTEGER NOT NULL CHECK(duration >= 0),
         file_size INTEGER,
         mime_type TEXT,
         origin_telegram_message_id INTEGER,
@@ -783,12 +798,13 @@ export class ChatThreadStore {
         transcript_text TEXT,
         transcript_status TEXT NOT NULL DEFAULT 'pending' CHECK(transcript_status IN ('pending', 'done', 'skipped', 'failed_permanent', 'failed_transient')),
         transcript_error TEXT,
-        transcript_attempts INTEGER NOT NULL DEFAULT 0,
+        transcript_attempts INTEGER NOT NULL DEFAULT 0 CHECK(transcript_attempts >= 0),
         prefix_rendered_line TEXT,
         prefix_rendered_epoch INTEGER,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        FOREIGN KEY (event_seq) REFERENCES chat_events(seq) ON DELETE CASCADE
+        FOREIGN KEY (event_seq) REFERENCES chat_events(seq) ON DELETE CASCADE,
+        FOREIGN KEY (thread_key) REFERENCES chat_threads(thread_key) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_chat_event_voices_event_seq
         ON chat_event_voices (event_seq, id);
@@ -803,10 +819,14 @@ export class ChatThreadStore {
         seq_from INTEGER NOT NULL,
         seq_to INTEGER NOT NULL,
         content TEXT NOT NULL,
-        created_epoch INTEGER NOT NULL,
+        created_epoch INTEGER NOT NULL CHECK(created_epoch >= 1),
         superseded_epoch INTEGER,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        CHECK(seq_to >= seq_from),
+        FOREIGN KEY (thread_key) REFERENCES chat_threads(thread_key) ON DELETE CASCADE
       );
+      CREATE INDEX IF NOT EXISTS idx_chat_compactions_thread
+        ON chat_compactions (thread_key);
       CREATE INDEX IF NOT EXISTS idx_chat_compactions_active
         ON chat_compactions (thread_key, tier, seq_from)
         WHERE superseded_epoch IS NULL;
@@ -850,11 +870,14 @@ export class ChatThreadStore {
 
     return {
       insertEvent: db.prepare<never, InsertEventParams>(`
-        INSERT OR IGNORE INTO chat_events (
+        INSERT INTO chat_events (
           thread_key, kind, role, content, telegram_message_id,
           reply_to_message_id, sender_id, sender_name, created_at,
           is_trigger, trigger_group
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(thread_key, telegram_message_id)
+          WHERE kind = 'message' AND telegram_message_id IS NOT NULL
+          DO NOTHING
       `),
       insertAttachment: db.prepare<never, InsertAttachmentParams>(`
         INSERT INTO chat_event_attachments (
@@ -872,13 +895,12 @@ export class ChatThreadStore {
           created_at, updated_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)
       `),
-      upsertThread: db.prepare<never, [string, number, string | null]>(`
-        INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at, chat_title)
-        VALUES (?, 1, 1, ?, ?)
-        ON CONFLICT(thread_key) DO UPDATE SET
-          updated_at = excluded.updated_at,
-          chat_title = COALESCE(excluded.chat_title, chat_threads.chat_title)
-      `),
+      insertThreadIfMissing: db.prepare<never, [string, number, string | null]>(
+        "INSERT OR IGNORE INTO chat_threads (thread_key, epoch, start_seq, updated_at, chat_title) VALUES (?, 1, 1, ?, ?)",
+      ),
+      updateThreadMeta: db.prepare<never, [number, string | null, string]>(
+        "UPDATE chat_threads SET updated_at = ?, chat_title = COALESCE(?, chat_title) WHERE thread_key = ?",
+      ),
       selectEventThreadKey: db.prepare<{ thread_key: string }, [number]>(
         "SELECT thread_key FROM chat_events WHERE seq = ? LIMIT 1",
       ),
@@ -903,8 +925,8 @@ export class ChatThreadStore {
       >(
         "SELECT created_at FROM chat_events WHERE thread_key = ? AND role = 'assistant' ORDER BY seq DESC LIMIT 1",
       ),
-      selectAllThreads: db.prepare<ThreadListRow, []>(
-        "SELECT thread_key, epoch, start_seq, updated_at, chat_title FROM chat_threads ORDER BY updated_at DESC, thread_key ASC",
+      selectThreadsLimit: db.prepare<ThreadListRow, [number]>(
+        "SELECT thread_key, epoch, start_seq, updated_at, chat_title FROM chat_threads ORDER BY updated_at DESC, thread_key ASC LIMIT ?",
       ),
       selectThreadMeta: db.prepare<ThreadListRow, [string]>(
         "SELECT thread_key, epoch, start_seq, updated_at, chat_title FROM chat_threads WHERE thread_key = ?",
@@ -1149,10 +1171,10 @@ export class ChatThreadStore {
     fallback: T,
     fn: (thread: ThreadRow) => T,
   ): T {
-    return this.db.transaction(() => {
+    return runReadTransaction(this.db, () => {
       const thread = this.stmts.selectThread.get(threadKey);
       return thread ? fn(thread) : fallback;
-    })();
+    });
   }
 
   private loadThreadContext(
@@ -1204,11 +1226,19 @@ export class ChatThreadStore {
     };
   }
 
-  private buildThreadSummary(
+  private assembleThreadSummary(
     thread: ThreadListRow,
     budgets: ResolvedStoreBudgets,
+    totalEvents: number,
+    ctx: {
+      archive: StoredCompaction | null;
+      episodes: StoredCompaction[];
+      rows: readonly EventRow[];
+      attachmentCount: number;
+      attachmentsByEventSeq: ReadonlyMap<number, readonly StoredAttachment[]>;
+      voicesByEventSeq: ReadonlyMap<number, readonly StoredVoice[]>;
+    },
   ) {
-    const ctx = this.loadThreadContext(thread.thread_key, thread.start_seq);
     const renderedMessages = buildSnapshotMessages(
       ctx.archive,
       ctx.episodes,
@@ -1219,8 +1249,6 @@ export class ChatThreadStore {
     const activeChars =
       renderedMessages.reduce((sum, msg) => sum + msg.content.length, 0) +
       ctx.attachmentCount * budgets.effectiveImageWeight;
-    const totalEvents =
-      this.stmts.selectTotalEventCount.get(thread.thread_key)?.count ?? 0;
     const { chatId, topicId, isGuest, guestScope } = parseThreadKey(
       thread.thread_key,
     );
@@ -1256,13 +1284,115 @@ export class ChatThreadStore {
     };
   }
 
-  listThreads(): ThreadSummary[] {
+  listThreads(limit = 200): ThreadSummary[] {
     const budgets = this.getCurrentBudgets();
-    return this.db.transaction(() =>
-      this.stmts.selectAllThreads
-        .all()
-        .map((thread) => this.buildThreadSummary(thread, budgets).summary),
-    )();
+    const safeLimit = clampInt(limit, 1, 1000, 200);
+    return runReadTransaction(this.db, () => {
+      const threads = this.stmts.selectThreadsLimit.all(safeLimit);
+      if (threads.length === 0) return [];
+
+      const threadKeys = threads.map((t) => t.thread_key);
+      const placeholders = threadKeys.map(() => "?").join(", ");
+
+      const totalCountByThread = new Map<string, number>();
+      for (const row of this.db
+        .query<{ thread_key: string; count: number }, string[]>(
+          `SELECT thread_key, COUNT(*) AS count
+           FROM chat_events
+           WHERE thread_key IN (${placeholders})
+           GROUP BY thread_key`,
+        )
+        .all(...threadKeys)) {
+        totalCountByThread.set(row.thread_key, row.count);
+      }
+
+      const compactionsByThread = groupBy(
+        this.db
+          .query<ThreadCompactionRow, string[]>(
+            `SELECT id, thread_key, tier, seq_from, seq_to, content, created_epoch
+             FROM chat_compactions
+             WHERE thread_key IN (${placeholders}) AND superseded_epoch IS NULL
+             ORDER BY tier DESC, seq_from ASC, id ASC`,
+          )
+          .all(...threadKeys),
+        (row) => row.thread_key,
+      );
+
+      const eventsByThread = groupBy(
+        this.db
+          .query<ThreadEventRow, string[]>(
+            `SELECT e.thread_key, e.seq, e.role, e.content, e.is_trigger, e.trigger_group
+             FROM chat_events e
+             INNER JOIN chat_threads t ON t.thread_key = e.thread_key
+             WHERE e.thread_key IN (${placeholders}) AND e.seq >= t.start_seq
+             ORDER BY e.seq ASC`,
+          )
+          .all(...threadKeys),
+        (row) => row.thread_key,
+      );
+
+      const attachmentsByThread = groupBy(
+        this.db
+          .query<ThreadAttachmentRow, string[]>(
+            `SELECT
+               e.thread_key, a.id, a.event_seq, e.telegram_message_id,
+               a.origin_telegram_message_id, a.source_role, a.kind, a.file_id,
+               a.file_unique_id, a.mime_type, a.file_name, a.width, a.height,
+               a.file_size, a.has_spoiler, a.media_group_id
+             FROM chat_event_attachments a
+             INNER JOIN chat_events e ON e.seq = a.event_seq
+             INNER JOIN chat_threads t ON t.thread_key = e.thread_key
+             WHERE e.thread_key IN (${placeholders}) AND e.seq >= t.start_seq
+               AND a.superseded_by_seq IS NULL
+             ORDER BY a.event_seq ASC, a.sort_order ASC, a.id ASC`,
+          )
+          .all(...threadKeys),
+        (row) => row.thread_key,
+      );
+
+      const voicesByThread = groupBy(
+        this.db
+          .query<VoiceRow, string[]>(
+            `${VOICE_SELECT}
+             INNER JOIN chat_threads t ON t.thread_key = v.thread_key
+             WHERE v.thread_key IN (${placeholders}) AND e.seq >= t.start_seq
+               AND v.superseded_by_seq IS NULL
+             ORDER BY v.event_seq ASC, v.id ASC`,
+          )
+          .all(...threadKeys),
+        (row) => row.thread_key,
+      );
+
+      return threads.map((thread) => {
+        const compactions = (
+          compactionsByThread.get(thread.thread_key) ?? []
+        ).map(mapCompactionRow);
+        const { archive, episodes } = partitionCompactions(compactions);
+        const rows = eventsByThread.get(thread.thread_key) ?? [];
+        const attachmentRows = attachmentsByThread.get(thread.thread_key) ?? [];
+        const attachmentsByEventSeq = groupBy(
+          attachmentRows.map(mapAttachmentRow),
+          (a) => a.eventSeq,
+        );
+        const voicesByEventSeq = groupBy(
+          (voicesByThread.get(thread.thread_key) ?? []).map(mapVoiceRow),
+          (v) => v.eventSeq,
+        );
+        return this.assembleThreadSummary(
+          thread,
+          budgets,
+          totalCountByThread.get(thread.thread_key) ?? 0,
+          {
+            archive,
+            episodes,
+            rows,
+            attachmentCount: attachmentRows.length,
+            attachmentsByEventSeq,
+            voicesByEventSeq,
+          },
+        ).summary;
+      });
+    });
   }
 
   listKnownUsers(limit = 200): KnownUserSummary[] {
@@ -1285,12 +1415,15 @@ export class ChatThreadStore {
   getThreadDetail(threadKey: string, recentLimit = 30): ThreadDetail | null {
     const budgets = this.getCurrentBudgets();
     const safeLimit = clampInt(recentLimit, 1, Number.MAX_SAFE_INTEGER, 30);
-    return this.db.transaction(() => {
+    return runReadTransaction(this.db, () => {
       const thread = this.stmts.selectThreadMeta.get(threadKey);
       if (!thread) return null;
 
+      const ctx = this.loadThreadContext(thread.thread_key, thread.start_seq);
+      const totalEvents =
+        this.stmts.selectTotalEventCount.get(thread.thread_key)?.count ?? 0;
       const { summary, activeArchive, activeEpisodes, voicesByEventSeq } =
-        this.buildThreadSummary(thread, budgets);
+        this.assembleThreadSummary(thread, budgets, totalEvents, ctx);
       const recentRows = this.stmts.selectRecentEvents
         .all(threadKey, thread.start_seq, safeLimit)
         .toReversed();
@@ -1312,35 +1445,40 @@ export class ChatThreadStore {
           createdAt: row.created_at,
         })),
       };
-    })();
+    });
   }
 
   clearThread(threadKey: string): ClearThreadResult {
-    return this.withThread<ClearThreadResult>(
-      threadKey,
-      { cleared: false, epoch: 1 },
-      (thread) => {
-        this.stmts.deleteThreadVoices.run(threadKey);
-        this.stmts.deleteThreadAttachments.run(threadKey);
-        this.stmts.deleteThreadEvents.run(threadKey);
-        this.stmts.deleteThreadCompactions.run(threadKey);
+    return runWriteTransaction(this.db, (): ClearThreadResult => {
+      const thread = this.stmts.selectThread.get(threadKey);
+      if (!thread) return { cleared: false, epoch: 1 };
 
-        const maxSeq = this.stmts.selectMaxSeq.get()?.max_seq ?? 0;
-        const nextEpoch = thread.epoch + 1;
-        this.stmts.updateThreadCompaction.run(
-          nextEpoch,
-          Math.max(thread.start_seq, maxSeq + 1),
-          Date.now(),
-          threadKey,
-        );
-        return { cleared: true, epoch: nextEpoch };
-      },
-    );
+      this.stmts.deleteThreadVoices.run(threadKey);
+      this.stmts.deleteThreadAttachments.run(threadKey);
+      this.stmts.deleteThreadEvents.run(threadKey);
+      this.stmts.deleteThreadCompactions.run(threadKey);
+
+      const maxSeq = this.stmts.selectMaxSeq.get()?.max_seq ?? 0;
+      const nextEpoch = thread.epoch + 1;
+      this.stmts.updateThreadCompaction.run(
+        nextEpoch,
+        Math.max(thread.start_seq, maxSeq + 1),
+        Date.now(),
+        threadKey,
+      );
+      return { cleared: true, epoch: nextEpoch };
+    });
   }
 
   appendEvent(input: AppendChatEventInput): AppendChatEventResult {
     const createdAt = input.createdAt ?? Date.now();
-    return this.db.transaction(() => {
+    const chatTitle = normalizeOptionalText(input.chatTitle);
+    return runWriteTransaction(this.db, () => {
+      this.stmts.insertThreadIfMissing.run(
+        input.threadKey,
+        createdAt,
+        chatTitle,
+      );
       const result = this.stmts.insertEvent.run(
         input.threadKey,
         input.kind,
@@ -1364,11 +1502,7 @@ export class ChatThreadStore {
         this.insertVoices(seq, input.threadKey, input.voices, createdAt);
       }
 
-      this.stmts.upsertThread.run(
-        input.threadKey,
-        createdAt,
-        normalizeOptionalText(input.chatTitle),
-      );
+      this.stmts.updateThreadMeta.run(createdAt, chatTitle, input.threadKey);
 
       if (input.telegramMessageId !== undefined) {
         if (input.supersedePriorMessageAttachments) {
@@ -1390,7 +1524,7 @@ export class ChatThreadStore {
       }
 
       return { inserted: true, seq };
-    })();
+    });
   }
 
   attachToEvent(
@@ -1398,7 +1532,7 @@ export class ChatThreadStore {
     attachments: readonly AppendChatAttachmentInput[],
   ): void {
     if (attachments.length === 0) return;
-    this.db.transaction(() => {
+    runWriteTransaction(this.db, () => {
       if (!this.stmts.selectEventThreadKey.get(eventSeq)) {
         throw new Error(`Cannot attach to missing event seq ${eventSeq}.`);
       }
@@ -1406,7 +1540,7 @@ export class ChatThreadStore {
         (this.stmts.selectMaxAttachmentSortOrder.get(eventSeq)
           ?.max_sort_order ?? -1) + 1;
       this.insertAttachments(eventSeq, attachments, startSortOrder);
-    })();
+    });
   }
 
   attachVoicesToEvent(
@@ -1415,7 +1549,7 @@ export class ChatThreadStore {
   ): void {
     if (voices.length === 0) return;
     const now = Date.now();
-    this.db.transaction(() => {
+    runWriteTransaction(this.db, () => {
       const eventRow = this.stmts.selectEventThreadKey.get(eventSeq);
       if (!eventRow) {
         throw new Error(
@@ -1423,7 +1557,7 @@ export class ChatThreadStore {
         );
       }
       this.insertVoices(eventSeq, eventRow.thread_key, voices, now);
-    })();
+    });
   }
 
   private insertVoices(
@@ -1609,12 +1743,12 @@ export class ChatThreadStore {
 
     if (update.preserveRenderedPrefixForEpoch !== undefined) {
       const preserveEpoch = update.preserveRenderedPrefixForEpoch;
-      return this.db.transaction(() => {
+      return runWriteTransaction(this.db, () => {
         const current = this.stmts.selectVoiceById.get(voiceId);
         return current
           ? runUpdate(preserveEpoch, formatVoiceLine(mapVoiceRow(current)))
           : false;
-      })();
+      });
     }
 
     return runUpdate(null, null);
@@ -1661,14 +1795,14 @@ export class ChatThreadStore {
     telegramMessageId: number,
     supersededBySeq: number,
   ): number {
-    return this.db.transaction(() =>
+    return runWriteTransaction(this.db, () =>
       this.supersedeMediaInTx(
         this.stmts.supersedeMessageAttachments,
         threadKey,
         telegramMessageId,
         supersededBySeq,
       ),
-    )();
+    );
   }
 
   hasActiveEventWithAttachments(
@@ -1730,7 +1864,7 @@ export class ChatThreadStore {
     const uniqueSeqs = Array.from(new Set(eventSeqs));
     if (uniqueSeqs.length === 0) return null;
 
-    return this.db.transaction(() => {
+    return runReadTransaction(this.db, () => {
       const placeholders = uniqueSeqs.map(() => "?").join(", ");
       const rows = this.db
         .query<EventRow, number[]>(
@@ -1786,7 +1920,7 @@ export class ChatThreadStore {
         promptEpoch,
       );
       return { role: "user" as const, content, parts };
-    })();
+    });
   }
 
   planCompaction(
@@ -1926,7 +2060,7 @@ export class ChatThreadStore {
   }
 
   commitCompaction(commit: CompactionCommit): CompactionCommitResult {
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       const thread = this.stmts.selectThread.get(commit.threadKey);
       if (
         !thread ||
@@ -1959,7 +2093,7 @@ export class ChatThreadStore {
         );
       }
       return { committed: true, epoch: nextEpoch };
-    })();
+    });
   }
 
   ping(): boolean {

@@ -1,6 +1,7 @@
 import type { Database, Statement } from "bun:sqlite";
 import { DEFAULT_MODEL } from "../agent.ts";
 import { DEFAULT_TRANSCRIPTION_MODEL } from "../audio-transcriber.ts";
+import { runWriteTransaction } from "../sqlite-helpers.ts";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_IMAGES_PER_REQUEST,
@@ -115,7 +116,7 @@ export class RuntimeSettingsStore {
     this.db.run(`
       CREATE TABLE IF NOT EXISTS bot_settings (
         key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
+        value_json TEXT NOT NULL CHECK(json_valid(value_json)),
         updated_at INTEGER NOT NULL
       );
     `);
@@ -222,7 +223,7 @@ export class RuntimeSettingsStore {
     }
 
     const now = Date.now();
-    this.db.transaction(() => {
+    runWriteTransaction(this.db, () => {
       for (const key of SETTING_KEYS) {
         const nextVal = next[key];
         const defaultVal = this.defaults[key];
@@ -232,7 +233,7 @@ export class RuntimeSettingsStore {
           this.upsertStmt.run(key, JSON.stringify(nextVal), now);
         }
       }
-    })();
+    });
 
     this.current = next;
     this.recomputeOverriddenKeys();
@@ -241,9 +242,9 @@ export class RuntimeSettingsStore {
 
   reset(keys?: readonly string[]): RuntimeSettingsSnapshot {
     if (keys === undefined || keys.length === 0) {
-      this.db.transaction(() => {
+      runWriteTransaction(this.db, () => {
         this.deleteAllStmt.run();
-      })();
+      });
       this.current = cloneRuntimeSettings(this.defaults);
       this.overriddenKeys.clear();
       return this.getSnapshot();

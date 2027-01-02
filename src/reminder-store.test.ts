@@ -168,4 +168,64 @@ describe("ReminderStore", () => {
       });
     });
   });
+
+  test("fences sending transitions with claimToken and refuses un-fenced cancel on terminal rows", () => {
+    withStore((store, tick, add) => {
+      const chat = { threadKey: "-1:0", chatId: -1 };
+      const r1 = add("Lease fenced", 10_000, chat);
+
+      tick(15_000);
+      const [firstClaim] = store.claimDue(tick(), 10);
+      expect(firstClaim?.claimToken).toBeString();
+      expect(firstClaim?.claimToken?.length).toBeGreaterThan(0);
+
+      // Simulate stale lease recovery + second worker re-claiming
+      tick(60_000);
+      expect(store.recoverStaleSending(tick() - 30_000)).toBe(1);
+      expect(store.getById(r1.id)).toMatchObject({
+        status: "pending",
+        claimToken: null,
+      });
+
+      const [secondClaim] = store.claimDue(tick(), 10);
+      expect(secondClaim?.claimToken).toBeString();
+      expect(secondClaim?.claimToken).not.toBe(firstClaim?.claimToken);
+
+      // Stale worker cannot requeue, fail, cancel, or mark sent with the old token
+      expect(store.requeueSending(r1.id, firstClaim?.claimToken)).toBe(false);
+      expect(
+        store.markFailed(r1.id, "stale error", firstClaim?.claimToken),
+      ).toBe(false);
+      expect(
+        store.markCancelled(r1.id, "stale cancel", firstClaim?.claimToken),
+      ).toBe(false);
+      expect(store.markSent(r1.id, tick(), firstClaim?.claimToken)).toBe(false);
+      expect(store.getById(r1.id)).toMatchObject({
+        status: "sending",
+        claimToken: secondClaim?.claimToken,
+      });
+
+      // Explicit null claimToken must NOT bypass lease fencing
+      expect(store.requeueSending(r1.id, null)).toBe(false);
+      expect(store.markSent(r1.id, tick(), null)).toBe(false);
+      expect(store.markFailed(r1.id, "null token error", null)).toBe(false);
+      expect(store.markCancelled(r1.id, "null token cancel", null)).toBe(false);
+      expect(store.getById(r1.id)).toMatchObject({
+        status: "sending",
+        claimToken: secondClaim?.claimToken,
+      });
+
+      // Valid token succeeds and clears claimToken
+      expect(store.markSent(r1.id, tick(), secondClaim?.claimToken)).toBe(true);
+      expect(store.getById(r1.id)).toMatchObject({
+        status: "sent",
+        deliveredAt: tick(),
+        claimToken: null,
+      });
+
+      // Un-fenced markCancelled never overwrites already terminal rows
+      expect(store.markCancelled(r1.id, "too late")).toBe(false);
+      expect(store.getById(r1.id)?.status).toBe("sent");
+    });
+  });
 });
