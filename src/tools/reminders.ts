@@ -25,11 +25,11 @@ const MAX_REMINDER_DELAY_MS = 90 * 24 * 60 * 60 * 1_000; // 90 days (129,600 min
 const STRICT_ISO_TIMESTAMP_REGEX =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
 
-export function createReminderTools(options: ReminderToolsOptions): Tool[] {
-  const getNowMs = options.nowMs ?? (() => Date.now());
-  const { store, context, maxPendingPerChat, onSideEffect } = options;
-
-  const getCurrentTimeTool = tool({
+export function createGetCurrentTimeTool(
+  nowMs?: (() => number) | undefined,
+): Tool {
+  const getNowMs = nowMs ?? (() => Date.now());
+  return tool({
     name: "get_current_time",
     description:
       "Get the current UTC timestamp (ISO-8601 and Unix milliseconds) to compute exact reminder times or check the current date/time.",
@@ -42,6 +42,13 @@ export function createReminderTools(options: ReminderToolsOptions): Tool[] {
       });
     },
   });
+}
+
+export function createReminderTools(options: ReminderToolsOptions): Tool[] {
+  const getNowMs = options.nowMs ?? (() => Date.now());
+  const { store, context, maxPendingPerChat, onSideEffect } = options;
+
+  const getCurrentTimeTool = createGetCurrentTimeTool(getNowMs);
 
   const scheduleReminderTool = tool({
     name: "schedule_reminder",

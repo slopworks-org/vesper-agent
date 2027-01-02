@@ -22,6 +22,7 @@ import {
   createThreadLockRunner,
   ensureGroupBotSettings,
   ensureOwnerAdminMenu,
+  syncGuestModeBotSetting,
 } from "./bot.ts";
 import { loadConfig } from "./config.ts";
 import { runDbBackupCli } from "./db-backup.ts";
@@ -60,13 +61,18 @@ function toToolsRuntimePolicy(settings: RuntimeSettings): ToolsRuntimePolicy {
   };
 }
 
-function toAdminBotInfo(botInfo?: BotFullInfo): AdminBotInfo {
+function toAdminBotInfo(
+  botInfo?: BotFullInfo,
+  guestSettingsWarning: string | null = null,
+): AdminBotInfo {
   return {
     id: botInfo?.id ?? null,
     username: botInfo?.username ?? null,
     firstName: botInfo?.first_name ?? null,
     canJoinGroups: botInfo?.can_join_groups ?? null,
     canReadAllGroupMessages: botInfo?.can_read_all_group_messages ?? null,
+    supportsGuestQueries: botInfo?.supports_guest_queries ?? null,
+    guestSettingsWarning,
   };
 }
 
@@ -244,6 +250,7 @@ async function main(): Promise<void> {
   });
 
   let latestBotInfo: BotFullInfo | undefined;
+  let latestGuestSettingsWarning: string | null = null;
   let httpServer: AdminServerHandle | HealthServerHandle | undefined;
 
   let shuttingDown = false;
@@ -289,13 +296,32 @@ async function main(): Promise<void> {
   const checkHealth = (): boolean => !shuttingDown && store.ping();
 
   try {
-    const settings = await ensureGroupBotSettings(bot);
+    const initialSettingsSnapshot = settingsStore.getSnapshot();
+    const settings = await ensureGroupBotSettings(bot, {
+      desiredGuestQueries: initialSettingsSnapshot.settings.guestModeEnabled,
+      allowDisableGuestQueries:
+        initialSettingsSnapshot.overriddenKeys.includes("guestModeEnabled"),
+      logger,
+    });
     latestBotInfo = settings.botInfo;
-    if (settings.updated) {
+    latestGuestSettingsWarning = settings.guestSettingsWarning;
+    if (settings.groupUpdated) {
       logger.info("group_settings_updated", {
         canJoinGroups: true,
         canReadAllGroupMessages: true,
         note: "Existing groups joined before Privacy Mode was disabled require removing and re-adding the bot or granting it admin rights.",
+      });
+    }
+    if (settings.guestUpdated) {
+      logger.info("guest_settings_updated", {
+        supportsGuestQueries: settings.botInfo.supports_guest_queries,
+      });
+    }
+    if (settings.guestSettingsWarning) {
+      logger.warn("guest_settings_warning", {
+        warning: settings.guestSettingsWarning,
+        desiredGuestQueries: initialSettingsSnapshot.settings.guestModeEnabled,
+        liveGuestQueries: settings.botInfo.supports_guest_queries,
       });
     }
 
@@ -322,13 +348,33 @@ async function main(): Promise<void> {
         withThreadLock,
         checkHealth,
         logger,
-        getBotInfo: () => toAdminBotInfo(latestBotInfo),
+        getBotInfo: () =>
+          toAdminBotInfo(latestBotInfo, latestGuestSettingsWarning),
         reapplyGroupSettings: async () => {
-          const result = await ensureGroupBotSettings(bot);
+          const result = await ensureGroupBotSettings(bot, {
+            desiredGuestQueries: settingsStore.get().guestModeEnabled,
+            allowDisableGuestQueries: true,
+            logger,
+          });
           latestBotInfo = result.botInfo;
+          latestGuestSettingsWarning = result.guestSettingsWarning;
           return {
             updated: result.updated,
-            bot: toAdminBotInfo(result.botInfo),
+            bot: toAdminBotInfo(result.botInfo, result.guestSettingsWarning),
+          };
+        },
+        syncGuestModeSetting: async (enabled: boolean) => {
+          const result = await syncGuestModeBotSetting(bot, enabled, {
+            logger,
+            fallbackBotInfo: latestBotInfo,
+          });
+          if (result.botInfo !== undefined) {
+            latestBotInfo = result.botInfo;
+          }
+          latestGuestSettingsWarning = result.guestSettingsWarning;
+          return {
+            updated: result.updated,
+            bot: toAdminBotInfo(latestBotInfo, latestGuestSettingsWarning),
           };
         },
       });
@@ -362,6 +408,12 @@ async function main(): Promise<void> {
       drop_pending_updates: false,
       onStart: (botInfo) => {
         latestBotInfo = botInfo;
+        if (
+          Boolean(botInfo.supports_guest_queries) ===
+          settingsStore.get().guestModeEnabled
+        ) {
+          latestGuestSettingsWarning = null;
+        }
         const label = botInfo.username
           ? `@${botInfo.username}`
           : botInfo.first_name;

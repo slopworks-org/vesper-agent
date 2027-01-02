@@ -29,6 +29,8 @@ function makeThread(
 ): ScreenContext["data"]["threads"][number] {
   return {
     topicId: null,
+    isGuest: false,
+    guestScope: null,
     chatTitle: null,
     epoch: 1,
     startSeq: 1,
@@ -762,5 +764,39 @@ describe("renderAccessChatScreen", () => {
         "tg-section-footer--error",
       )[0]?.textContent,
     ).toBe("Invalid per-group rule.");
+  });
+
+  test("skips guest threads when building known groups in Group Access", () => {
+    const h = createHarness({
+      allowedChatIds: [-1001],
+      threads: [
+        makeThread({
+          threadKey: "-1001",
+          chatId: -1001,
+          chatTitle: "Core Engineering",
+        }),
+        makeThread({
+          threadKey: "guest:dm:101:202",
+          chatId: 0,
+          isGuest: true,
+          guestScope: "dm",
+          chatTitle: "Alice & Bob",
+        }),
+        makeThread({
+          threadKey: "guest:group:-100555",
+          chatId: -100555,
+          isGuest: true,
+          guestScope: "group",
+          chatTitle: "External Guest Group",
+        }),
+      ],
+    });
+
+    const allowedGroups = findSectionByHeader(h.root, "Allowed Groups")!;
+    expect(findNavRowsByLabel(allowedGroups, "Core Engineering")).toHaveLength(
+      1,
+    );
+    expect(allowedGroups.textContent).not.toContain("Alice & Bob");
+    expect(allowedGroups.textContent).not.toContain("External Guest Group");
   });
 });

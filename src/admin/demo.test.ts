@@ -74,10 +74,27 @@ describe("startDemoAdminServer", () => {
     const { status: stateStatus, body: state } =
       await getJson<AdminStateResponse>("/api/state");
     expect(stateStatus).toBe(200);
-    expect(state.threads.length).toBe(4);
+    expect(state.threads.length).toBe(6);
     expect(
       state.threads.some((t) => t.threadKey === DEMO_PRIMARY_THREAD_KEY),
     ).toBe(true);
+    expect(state.status.bot.supportsGuestQueries).toBe(true);
+    expect(state.settings.guestModeEnabled).toBe(true);
+    const guestDmThread = state.threads.find(
+      (t) => t.isGuest && t.guestScope === "dm",
+    );
+    const guestGroupThread = state.threads.find(
+      (t) => t.isGuest && t.guestScope === "group",
+    );
+    expect(guestDmThread).toMatchObject({
+      chatTitle: "Maya & Liam",
+      isAllowed: true,
+      activeEpisodeCount: 1,
+    });
+    expect(guestGroupThread).toMatchObject({
+      chatTitle: "External Partners",
+      isAllowed: true,
+    });
     // Unlisted chat (-1002145980399) is always blocked when allowedChatIds is non-empty
     expect(state.threads.some((t) => !t.isAllowed)).toBe(true);
     expect(state.knownUsers.length).toBe(5);

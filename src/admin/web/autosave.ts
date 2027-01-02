@@ -41,7 +41,12 @@ export interface AutosaveControllerOptions {
   getServerErrors: () => Record<string, string>;
   setServerErrors: (errors: Record<string, string>) => void;
   onStateChange: (snapshot: AutosaveSnapshot) => void;
-  onSaved?: ((info: { overriddenKeysChanged: boolean }) => void) | undefined;
+  onSaved?:
+    | ((info: {
+        overriddenKeysChanged: boolean;
+        botUpdated?: boolean | undefined;
+      }) => void)
+    | undefined;
   debounceMs?: number | undefined;
 }
 
@@ -86,6 +91,7 @@ export function createAutosaveController(
   let inFlightPromise: Promise<void> | null = null;
   let immediatePending = false;
   let pendingOverriddenKeysChanged = false;
+  let pendingBotUpdated = false;
 
   const getValidModelIds = (data: AppData): ReadonlySet<string> | null => {
     if (options.getValidModelIds) {
@@ -229,6 +235,10 @@ export function createAutosaveController(
         if (!stringArraysEqual(prevOverriddenKeys, updated.overriddenKeys)) {
           pendingOverriddenKeysChanged = true;
         }
+        if (updated.bot !== undefined) {
+          currentData.status.bot = updated.bot;
+          pendingBotUpdated = true;
+        }
 
         currentData.saved = cloneRuntimeSettings(updated.settings);
         currentData.defaults = cloneRuntimeSettings(updated.defaults);
@@ -267,10 +277,16 @@ export function createAutosaveController(
 
         if (!hasRemainingDiff) {
           const overriddenKeysChanged = pendingOverriddenKeysChanged;
+          const botUpdated = pendingBotUpdated;
           pendingOverriddenKeysChanged = false;
+          pendingBotUpdated = false;
           status = { kind: "saved" };
           emitState();
-          options.onSaved?.({ overriddenKeysChanged });
+          options.onSaved?.(
+            botUpdated
+              ? { overriddenKeysChanged, botUpdated: true }
+              : { overriddenKeysChanged },
+          );
           return;
         }
 
@@ -517,6 +533,7 @@ export function createAutosaveController(
     clearDebounceTimer();
     immediatePending = false;
     pendingOverriddenKeysChanged = false;
+    pendingBotUpdated = false;
     keyVersions = {};
 
     const pending = inFlightPromise;

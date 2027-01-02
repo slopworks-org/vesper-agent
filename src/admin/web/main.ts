@@ -569,11 +569,12 @@ const autosave = createAutosaveController({
     renderSaveStatusPill(snapshot.status, prevKind);
     setClosingConfirmation(data ? snapshot.needsClosingConfirmation : false);
   },
-  onSaved: ({ overriddenKeysChanged }) => {
+  onSaved: ({ overriddenKeysChanged, botUpdated }) => {
+    const route = currentRoute().name;
     if (
-      currentRoute().name === "home" &&
-      overriddenKeysChanged &&
-      !isTextEntryFocused()
+      !isTextEntryFocused() &&
+      ((route === "home" && (overriddenKeysChanged || botUpdated)) ||
+        (route === "diagnostics" && botUpdated))
     ) {
       rerenderPreservingState();
     }
@@ -979,6 +980,9 @@ const SCREEN_ACTIONS: Omit<
       data.draft = cloneRuntimeSettings(updated.settings);
       data.defaults = cloneRuntimeSettings(updated.defaults);
       data.overriddenKeys = updated.overriddenKeys;
+      if (updated.bot !== undefined) {
+        data.status.bot = updated.bot;
+      }
       serverErrors = {};
       resetAllScreenStates();
       syncToolsSummary(data);
@@ -1004,12 +1008,21 @@ const SCREEN_ACTIONS: Omit<
         const result = await adminApi.reapplyGroupSettings();
         if (data !== d) return;
         d.status.bot = result.bot;
-        haptics.success();
-        showToast(
-          result.updated
-            ? "Group settings updated"
-            : "Group settings already active",
-        );
+        if (result.bot.guestSettingsWarning) {
+          haptics.error();
+          showToast(
+            result.updated
+              ? "Group settings updated; Guest Mode warning"
+              : "Guest Mode sync warning",
+          );
+        } else {
+          haptics.success();
+          showToast(
+            result.updated
+              ? "Telegram settings updated"
+              : "Telegram settings already active",
+          );
+        }
       },
       fallbackError: "Failed to re-apply Telegram group settings.",
       failValue: undefined,

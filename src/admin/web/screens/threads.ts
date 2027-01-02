@@ -41,14 +41,34 @@ export function renderThreadsScreen(ctx: ScreenContext): HTMLElement {
 
     const main = el("div", "tg-row-main");
     const titleLine = el("span", "tg-row-label");
+    const fallbackTitle = thread.isGuest
+      ? thread.guestScope === "dm"
+        ? "Guest DM"
+        : `Guest Group ${thread.chatId}`
+      : `Chat ${thread.chatId}`;
     titleLine.appendChild(
-      document.createTextNode(thread.chatTitle ?? `Chat ${thread.chatId}`),
+      document.createTextNode(thread.chatTitle ?? fallbackTitle),
     );
+    if (thread.isGuest) {
+      titleLine.appendChild(
+        el(
+          "span",
+          "tg-pill",
+          thread.guestScope === "dm" ? "Guest DM" : "Guest Group",
+        ),
+      );
+    }
     if (thread.topicId !== null) {
       titleLine.appendChild(el("span", "tg-pill", `#${thread.topicId}`));
     }
     if (!thread.isAllowed) {
-      titleLine.appendChild(el("span", "tg-pill tg-pill--warn", "Blocked"));
+      titleLine.appendChild(
+        el(
+          "span",
+          "tg-pill tg-pill--warn",
+          thread.isGuest ? "Disabled" : "Blocked",
+        ),
+      );
     }
     main.appendChild(titleLine);
 
@@ -157,9 +177,23 @@ export function renderThreadDetailScreen(
           .catch(() => {});
       },
     }),
+    ...(detail.isGuest
+      ? [
+          createInfoRow({
+            label: "Thread Type",
+            value: detail.guestScope === "dm" ? "Guest DM" : "Guest Group",
+          }),
+        ]
+      : []),
     createInfoRow({
       label: "Access Status",
-      value: detail.isAllowed ? "Allowed" : "Blocked by Allowlist",
+      value: detail.isGuest
+        ? detail.isAllowed
+          ? "Guest Mode Active"
+          : "Guest Mode Disabled"
+        : detail.isAllowed
+          ? "Allowed"
+          : "Blocked by Allowlist",
       tone: detail.isAllowed ? "ok" : "warn",
     }),
     createInfoRow({

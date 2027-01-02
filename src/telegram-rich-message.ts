@@ -725,6 +725,37 @@ export function splitPlainTextMessage(
   return chunks;
 }
 
+export function truncatePlainTextMessage(
+  text: string,
+  maxLength: number = MAX_PLAIN_MESSAGE_CHARS,
+): string {
+  const cleaned = sanitizeRawText(text);
+  if (!cleaned.trim()) return "";
+  const limit = Math.max(1, Math.floor(maxLength));
+  if (cleaned.length <= limit) return cleaned;
+  if (limit === 1) return "\u2026";
+
+  const first = splitPlainTextMessage(cleaned, limit - 1)[0]?.trimEnd() ?? "";
+  if (first.length > 0 && first.length <= limit - 1) {
+    return `${first}\u2026`;
+  }
+  const cut = cleaned.slice(0, clampCodePoint(cleaned, limit - 1)).trimEnd();
+  return cut.length > 0 ? `${cut}\u2026` : "\u2026";
+}
+
+export function prepareSingleRichMessage(markdown: string): string | null {
+  const chunks = prepareRichMessageChunks(markdown);
+  if (chunks.length === 0) return null;
+  if (chunks.length === 1) return chunks[0]!;
+
+  const first = chunks[0]!.trimEnd();
+  const suffix = "\n\n\u2026";
+  if (first.length + suffix.length <= MAX_RICH_MESSAGE_CHARS) {
+    return `${first}${suffix}`;
+  }
+  return truncatePlainTextMessage(first, MAX_RICH_MESSAGE_CHARS);
+}
+
 // Public API: extractRichMessageText & extractRichTextsText
 
 function extractRichText(node: RichText | undefined): string {

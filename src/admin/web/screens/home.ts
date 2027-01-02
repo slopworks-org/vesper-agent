@@ -219,6 +219,7 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
 
   // Section 3: Access & System
   const privacyWarning = status.bot.canReadAllGroupMessages === false;
+  const guestWarning = Boolean(status.bot.guestSettingsWarning);
   const chatCount = draft.allowedChatIds.length;
   const userCount = draft.allowedUserIds.length;
   const allowedLabel =
@@ -273,8 +274,12 @@ export function renderHomeScreen(ctx: ScreenContext): HTMLElement {
         createNavRow({
           icon: { name: "pulse", tone: "gray" },
           label: "Group & Diagnostics",
-          value: privacyWarning ? "Privacy Mode" : "OK",
-          valueTone: privacyWarning ? "warn" : "ok",
+          value: privacyWarning
+            ? "Privacy Mode"
+            : guestWarning
+              ? "Guest Warning"
+              : "OK",
+          valueTone: privacyWarning || guestWarning ? "warn" : "ok",
           onClick: () => ctx.navigate({ name: "diagnostics" }),
         }),
       ],

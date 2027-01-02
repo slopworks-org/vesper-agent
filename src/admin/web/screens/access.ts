@@ -118,6 +118,9 @@ function buildKnownGroupTitles(
 ): Map<number, string | null> {
   const knownChats = new Map<number, string | null>();
   for (const thread of threads) {
+    if (thread.isGuest) {
+      continue;
+    }
     if (!knownChats.has(thread.chatId) || thread.chatTitle) {
       knownChats.set(thread.chatId, thread.chatTitle);
     }

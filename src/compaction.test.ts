@@ -994,4 +994,44 @@ describe("compactThreadIfNeeded", () => {
       },
     );
   });
+
+  test("compacts isolated guest threads and passes the guest threadKey to the summarizer", async () => {
+    const guestThreadKey = "guest:dm:101:202";
+    const seenRequests: Array<{ mode: string; threadKey: string }> = [];
+    const summarizer = mkSummarizer((req) => {
+      seenRequests.push({ mode: req.mode, threadKey: req.threadKey });
+      return "- Alice asked about WAL checkpoints; assistant recommended keeping defaults.";
+    });
+
+    await withStore(
+      {
+        maxContextChars: 600,
+        retainContextChars: 180,
+        maxSummaryChars: 200,
+      },
+      async (store) => {
+        addMsg(store, `Alice: ${"A".repeat(250)}`, 1, guestThreadKey);
+        addMsg(store, `Bob: ${"B".repeat(250)}`, 2, guestThreadKey);
+        addMsg(store, `Alice: ${"C".repeat(120)}`, 3, guestThreadKey);
+
+        const result = await compactThreadIfNeeded(
+          store,
+          summarizer,
+          guestThreadKey,
+        );
+        expect(result).toEqual({
+          compacted: true,
+          reason: "compacted",
+          epoch: 2,
+        });
+        expect(seenRequests).toEqual([
+          { mode: "episode", threadKey: guestThreadKey },
+        ]);
+        const detail = store.getThreadDetail(guestThreadKey);
+        expect(detail?.isGuest).toBe(true);
+        expect(detail?.guestScope).toBe("dm");
+        expect(detail?.activeEpisodeCount).toBe(1);
+      },
+    );
+  });
 });
