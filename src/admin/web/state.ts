@@ -137,6 +137,8 @@ const DEFAULT_ADMIN_STATUS: AdminStatus = {
     firstName: "Vesper",
     canJoinGroups: true,
     canReadAllGroupMessages: true,
+    supportsGuestQueries: false,
+    guestSettingsWarning: null,
   },
   stats: {
     threadCount: 0,

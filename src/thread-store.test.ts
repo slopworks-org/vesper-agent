@@ -11,7 +11,10 @@ import {
   type ChatThreadStoreOptions,
   DEFAULT_MAX_RECENT_SUMMARIES,
   formatVoiceDuration,
+  getGuestThreadKey,
   getThreadKey,
+  isGuestThreadKey,
+  parseThreadKey,
   renderEventContentWithVoices,
   VOICE_CAPTION_SKIP_REASON,
 } from "./thread-store.ts";
@@ -2170,6 +2173,165 @@ describe("ChatThreadStore", () => {
         hasPrimaryVoice: true,
         primaryVoiceFileUniqueId: null,
         primaryVoiceTranscript: null,
+      });
+    });
+  });
+
+  test("guest thread key helpers build canonical symmetric DM keys, group/forum keys, and parse cleanly without NaN", () => {
+    expect(isGuestThreadKey("guest:dm:101:202")).toBe(true);
+    expect(isGuestThreadKey("guest:group:-1001")).toBe(true);
+    expect(isGuestThreadKey("-1001")).toBe(false);
+    expect(isGuestThreadKey("-1001:42")).toBe(false);
+
+    // Private DM keys are canonical and symmetric regardless of caller vs counterparty
+    expect(
+      getGuestThreadKey({
+        chat: { id: 202, type: "private" },
+        from: { id: 101 },
+      }),
+    ).toBe("guest:dm:101:202");
+    expect(
+      getGuestThreadKey({
+        chat: { id: 101, type: "private" },
+        from: { id: 202 },
+      }),
+    ).toBe("guest:dm:101:202");
+    // Missing or invalid private IDs return null
+    expect(
+      getGuestThreadKey({ chat: { id: 202, type: "private" } }),
+    ).toBeNull();
+    expect(
+      getGuestThreadKey({
+        chat: { id: -202, type: "private" },
+        from: { id: 101 },
+      }),
+    ).toBeNull();
+
+    // Non-member groups and forum topics
+    expect(getGuestThreadKey({ chat: { id: -100555, type: "group" } })).toBe(
+      "guest:group:-100555",
+    );
+    expect(
+      getGuestThreadKey({
+        chat: { id: -100555, type: "supergroup" },
+        message_thread_id: 77,
+      }),
+    ).toBe("guest:group:-100555:77");
+    expect(
+      getGuestThreadKey({ chat: { id: -100999, type: "channel" } }),
+    ).toBeNull();
+
+    // parseThreadKey parses regular and guest keys without NaN
+    expect(parseThreadKey("guest:dm:101:202")).toEqual({
+      chatId: 0,
+      topicId: null,
+      isGuest: true,
+      guestScope: "dm",
+      participantIds: [101, 202],
+    });
+    expect(parseThreadKey("guest:group:-100555")).toEqual({
+      chatId: -100555,
+      topicId: null,
+      isGuest: true,
+      guestScope: "group",
+      participantIds: null,
+    });
+    expect(parseThreadKey("guest:group:-100555:77")).toEqual({
+      chatId: -100555,
+      topicId: 77,
+      isGuest: true,
+      guestScope: "group",
+      participantIds: null,
+    });
+    expect(parseThreadKey("guest:unknown")).toEqual({
+      chatId: 0,
+      topicId: null,
+      isGuest: true,
+      guestScope: null,
+      participantIds: null,
+    });
+    expect(parseThreadKey("-1001")).toEqual({
+      chatId: -1001,
+      topicId: null,
+      isGuest: false,
+      guestScope: null,
+      participantIds: null,
+    });
+    expect(parseThreadKey("-1001:42")).toEqual({
+      chatId: -1001,
+      topicId: 42,
+      isGuest: false,
+      guestScope: null,
+      participantIds: null,
+    });
+  });
+
+  test("persists isolated guest threads with metadata and excludes guest users from listKnownUsers", () => {
+    withStore((store) => {
+      appendUser(store, "-1001", "Alice: group hi", {
+        telegramMessageId: 1,
+        senderId: 101,
+        senderName: "Alice",
+        chatTitle: "Main Group",
+        createdAt: 1_000,
+      });
+      appendUser(store, "guest:dm:101:202", "Bob: @bot guest dm", {
+        telegramMessageId: 10,
+        senderId: 202,
+        senderName: "Bob",
+        chatTitle: "Alice & Bob",
+        createdAt: 2_000,
+        isTrigger: true,
+      });
+      appendUser(store, "guest:dm:101:202", "Alice: @bot follow-up", {
+        telegramMessageId: 11,
+        senderId: 101,
+        senderName: "Alice Guest Alias",
+        chatTitle: "Alice & Bob",
+        createdAt: 3_000,
+        isTrigger: true,
+      });
+      appendUser(store, "guest:group:-100888:5", "Cara: @bot guest forum", {
+        telegramMessageId: 20,
+        senderId: 303,
+        senderName: "Cara",
+        chatTitle: "External Forum",
+        createdAt: 4_000,
+        isTrigger: true,
+      });
+
+      // listKnownUsers excludes guest-only users and does not overwrite regular names with guest names
+      expect(store.listKnownUsers()).toEqual([
+        { userId: 101, senderName: "Alice", lastSeenAt: 1_000 },
+      ]);
+
+      // listThreads exposes isGuest and guestScope without NaN chatId
+      const threads = store.listThreads();
+      expect(threads).toHaveLength(3);
+      const guestDm = threads.find((t) => t.threadKey === "guest:dm:101:202");
+      const guestGroup = threads.find(
+        (t) => t.threadKey === "guest:group:-100888:5",
+      );
+      const regular = threads.find((t) => t.threadKey === "-1001");
+      expect(guestDm).toMatchObject({
+        chatId: 0,
+        topicId: null,
+        isGuest: true,
+        guestScope: "dm",
+        chatTitle: "Alice & Bob",
+      });
+      expect(guestGroup).toMatchObject({
+        chatId: -100888,
+        topicId: 5,
+        isGuest: true,
+        guestScope: "group",
+        chatTitle: "External Forum",
+      });
+      expect(regular).toMatchObject({
+        chatId: -1001,
+        topicId: null,
+        isGuest: false,
+        guestScope: null,
       });
     });
   });

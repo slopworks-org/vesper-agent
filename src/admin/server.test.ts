@@ -160,6 +160,9 @@ async function startTestAdminServer(options?: {
   withProactiveStore?: boolean;
   proactiveTriggerClient?: ProactiveTriggerClient;
   testMcpServer?: (serverId: string) => Promise<StoredMcpServer | null>;
+  syncGuestModeSetting?: (
+    enabled: boolean,
+  ) => Promise<{ updated: boolean; bot: AdminStateResponse["status"]["bot"] }>;
 }) {
   let settingsStore: RuntimeSettingsStore | undefined;
   const store = new ChatThreadStore(":memory:", {
@@ -200,12 +203,14 @@ async function startTestAdminServer(options?: {
   };
 
   let reapplyCalls = 0;
-  const botInfo = {
+  const botInfo: AdminStateResponse["status"]["bot"] = {
     id: 42,
     username: "vesper_test_bot",
     firstName: "Vesper",
     canJoinGroups: true,
     canReadAllGroupMessages: true,
+    supportsGuestQueries: false,
+    guestSettingsWarning: null,
   };
   const handle = await createAdminServer({
     host: "127.0.0.1",
@@ -258,6 +263,7 @@ async function startTestAdminServer(options?: {
       reapplyCalls += 1;
       return { updated: true, bot: botInfo };
     },
+    syncGuestModeSetting: options?.syncGuestModeSetting,
     nowSec: () => NOW_SEC,
     nowMs: options?.nowMs,
     loadOpenRouterModels:
@@ -1607,5 +1613,151 @@ describe("createAdminServer", () => {
     });
     expect(clear.status).toBe(200);
     expect(clear.body).toEqual({ cleared: 0, summary: emptySummary });
+  });
+
+  test("supports guest threads (list, detail, compact, clear, guestModeEnabled isAllowed) and syncs guestModeEnabled without HTTP 500", async () => {
+    const syncCalls: boolean[] = [];
+    let throwOnSync = false;
+    let liveGuestQueries = false;
+
+    const { store, settingsStore, apiJson, patchSettings } =
+      await startTestAdminServer({
+        maxContextChars: 4_000,
+        syncGuestModeSetting: async (enabled) => {
+          syncCalls.push(enabled);
+          if (throwOnSync) {
+            throw new Error("BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED");
+          }
+          liveGuestQueries = enabled;
+          return {
+            updated: true,
+            bot: {
+              id: 42,
+              username: "vesper_test_bot",
+              firstName: "Vesper",
+              canJoinGroups: true,
+              canReadAllGroupMessages: true,
+              supportsGuestQueries: liveGuestQueries,
+              guestSettingsWarning: null,
+            },
+          };
+        },
+      });
+
+    // Configure restrictive group allowlist; guest threads must NOT be checked against allowedChatIds
+    settingsStore.update({ allowedChatIds: [-1001] });
+
+    const guestDmKey = "guest:dm:101:202";
+    const guestGroupKey = "guest:group:-100999:7";
+    store.appendEvent({
+      threadKey: guestDmKey,
+      kind: "message",
+      role: "user",
+      content: `Alice: ${"x".repeat(2_500)}`,
+      telegramMessageId: 1,
+      senderId: 101,
+      senderName: "Alice",
+      chatTitle: "Alice & Bob",
+      isTrigger: true,
+    });
+    store.appendEvent({
+      threadKey: guestDmKey,
+      kind: "message",
+      role: "user",
+      content: `Bob: ${"y".repeat(2_500)}`,
+      telegramMessageId: 2,
+      senderId: 202,
+      senderName: "Bob",
+      chatTitle: "Alice & Bob",
+      isTrigger: true,
+    });
+    store.appendEvent({
+      threadKey: guestGroupKey,
+      kind: "message",
+      role: "user",
+      content: "Cara: @bot guest topic",
+      telegramMessageId: 3,
+      senderId: 303,
+      senderName: "Cara",
+      chatTitle: "External Group",
+      isTrigger: true,
+    });
+
+    // Initially guestModeEnabled is false -> guest threads have isAllowed: false
+    const listDisabled = await apiJson<AdminThreadsResponse>("/api/threads");
+    expect(listDisabled.status).toBe(200);
+    expect(
+      listDisabled.body.threads.find((t) => t.threadKey === guestDmKey),
+    ).toMatchObject({
+      isGuest: true,
+      guestScope: "dm",
+      chatId: 0,
+      isAllowed: false,
+    });
+    expect(
+      listDisabled.body.threads.find((t) => t.threadKey === guestGroupKey),
+    ).toMatchObject({
+      isGuest: true,
+      guestScope: "group",
+      chatId: -100999,
+      topicId: 7,
+      isAllowed: false,
+    });
+
+    // PATCH guestModeEnabled -> true syncs Telegram and marks guest threads allowed even with allowedChatIds=[-1001]
+    const enableRes = await patchSettings({ guestModeEnabled: true });
+    expect(enableRes.status).toBe(200);
+    expect(enableRes.body.settings.guestModeEnabled).toBe(true);
+    expect(enableRes.body.bot?.supportsGuestQueries).toBe(true);
+    expect(syncCalls).toEqual([true]);
+
+    const detailRes = await apiJson<AdminThreadDetailResponse>(
+      `/api/threads/${encodeURIComponent(guestDmKey)}`,
+    );
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.thread).toMatchObject({
+      threadKey: guestDmKey,
+      isGuest: true,
+      guestScope: "dm",
+      isAllowed: true,
+    });
+
+    // Compact guest DM thread works cleanly
+    const compactRes = await apiJson<AdminCompactThreadResponse>(
+      `/api/threads/${encodeURIComponent(guestDmKey)}/compact`,
+      { method: "POST" },
+    );
+    expect(compactRes.status).toBe(200);
+    expect(compactRes.body.result.compacted).toBe(true);
+
+    // Clear guest group thread works cleanly
+    const clearRes = await apiJson<AdminClearThreadResponse>(
+      `/api/threads/${encodeURIComponent(guestGroupKey)}/clear`,
+      { method: "POST" },
+    );
+    expect(clearRes.status).toBe(200);
+    expect(clearRes.body.cleared).toBe(true);
+
+    // Invalid guest thread key is rejected with 400
+    const badGuestKey = await apiJson<AdminErrorResponse>(
+      `/api/threads/${encodeURIComponent("guest:invalid:1")}`,
+    );
+    expect(badGuestKey.status).toBe(400);
+
+    // Sync failure during reset does NOT return HTTP 500
+    throwOnSync = true;
+    const resetRes = await apiJson<AdminSettingsResponse>(
+      "/api/settings/reset",
+      {
+        method: "POST",
+        body: { keys: ["guestModeEnabled"] },
+      },
+    );
+    expect(resetRes.status).toBe(200);
+    expect(resetRes.body.settings.guestModeEnabled).toBe(false);
+    expect(resetRes.body.bot?.guestSettingsWarning).toContain(
+      "BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED",
+    );
+    expect(syncCalls).toEqual([true, false]);
   });
 });

@@ -1093,4 +1093,27 @@ describe("admin web state helpers", () => {
     expect(formatBytes(2 * 1024 * 1024)).toBe("2.0 MB");
     expect(formatUptime(90_061)).toBe("1d 1h 1m");
   });
+
+  test("manages guestModeEnabled boolean setting with default false, validation, and reset", () => {
+    withStore((store) => {
+      expect(store.get().guestModeEnabled).toBe(false);
+      expect(store.getSnapshot().overriddenKeys).not.toContain(
+        "guestModeEnabled",
+      );
+
+      expectValidationError(
+        store,
+        { guestModeEnabled: "true" },
+        "guestModeEnabled",
+      );
+
+      const enabled = store.update({ guestModeEnabled: true });
+      expect(enabled.settings.guestModeEnabled).toBe(true);
+      expect(enabled.overriddenKeys).toContain("guestModeEnabled");
+
+      const reset = store.reset(["guestModeEnabled"]);
+      expect(reset.settings.guestModeEnabled).toBe(false);
+      expect(reset.overriddenKeys).not.toContain("guestModeEnabled");
+    });
+  });
 });

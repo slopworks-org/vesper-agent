@@ -23,6 +23,7 @@ import {
   EMPTY_RESPONSE_MESSAGE,
   ensureGroupBotSettings,
   ERROR_MESSAGE,
+  syncGuestModeBotSetting,
 } from "./bot.ts";
 import {
   createKarmaEvaluator,
@@ -10654,5 +10655,711 @@ describe("eager local ASR", () => {
         );
       },
     );
+  });
+});
+
+const FORBIDDEN_GUEST_API_METHODS = new Set([
+  "sendChatAction",
+  "sendMessage",
+  "sendRichMessage",
+  "setMessageReaction",
+  "getChat",
+  "deleteMessage",
+]);
+
+function guestUpdate(
+  updateId: number,
+  message: Record<string, unknown>,
+): Update {
+  return {
+    update_id: updateId,
+    guest_message: {
+      message_id: updateId * 10,
+      date: 1_750_000_000 + updateId,
+      guest_query_id: `gq_${updateId}`,
+      ...message,
+    } as NonNullable<Update["guest_message"]>,
+  };
+}
+
+function createGuestSettingsBot(
+  initial: BotFullInfo,
+  opts?: { failGuestEnable?: boolean },
+) {
+  let current = { ...initial };
+  return setupTestBot("unused", {
+    summarize: "unused",
+    onApiCall(method, payload) {
+      if (method === "getMe") return { ok: true, result: { ...current } };
+      if (method === "setMySettings") {
+        const p = payload as Record<string, unknown>;
+        if (
+          opts?.failGuestEnable &&
+          "supports_guest_queries" in p &&
+          p.supports_guest_queries === true
+        ) {
+          throw new GrammyError(
+            "Bad Request: BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED",
+            {
+              ok: false,
+              error_code: 400,
+              description:
+                "Bad Request: BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED",
+            },
+            "setMySettings",
+            p,
+          );
+        }
+        current = { ...current, ...p } as BotFullInfo;
+        return { ok: true, result: true };
+      }
+      return undefined;
+    },
+  });
+}
+
+describe("Telegram Guest Mode", () => {
+  test("handles private DM and non-member group/forum guest_messages with isolated memory, immediate placeholder, and zero member-only API calls", async () => {
+    let inlineCounter = 0;
+    const callOrder: string[] = [];
+    const llmStarted = createDeferred<void>();
+    const releaseLlm = createDeferred<void>();
+    let firstTurn = true;
+    const proactiveCalls: Array<readonly ProactiveWindowMessage[]> = [];
+
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({
+      guestModeEnabled: true,
+      allowedChatIds: [-1009999], // Must be ignored in Guest Mode
+      proactiveMode: "live",
+    });
+
+    const requests: AgentReplyRequest[] = [];
+    const agent: Agent = {
+      async reply(req) {
+        requests.push(req);
+        callOrder.push("agent_reply_start");
+        if (firstTurn) {
+          firstTurn = false;
+          llmStarted.resolve();
+          await releaseLlm.promise;
+        }
+        return `**Guest answer ${requests.length}**`;
+      },
+      async summarize() {
+        return "- Guest summary";
+      },
+    };
+
+    const bot = createBot(
+      "test-token",
+      agent,
+      store,
+      { botInfo: { ...BOT_INFO, supports_guest_queries: true } },
+      {
+        settingsStore,
+        proactiveStore: new ProactiveTriggerStore(store.getDatabase()),
+        proactiveTriggerClient: {
+          predict: async (window) => {
+            proactiveCalls.push(window);
+            return {
+              action: "react",
+              probabilities: {
+                react: 0.9,
+                reply_world: 0,
+                reply_memory: 0,
+                reply_social: 0,
+              },
+              skippedReason: null,
+              latencyMs: 5,
+              variant: "test",
+            };
+          },
+          checkHealth: async () => ({
+            configured: true,
+            available: true,
+            variant: "test",
+            latencyMs: 5,
+            error: null,
+          }),
+        },
+      },
+    );
+
+    const apiCalls: Array<{
+      method: string;
+      payload: Record<string, unknown>;
+    }> = [];
+    bot.api.config.use(async (_prev, method, payload) => {
+      const p = payload as Record<string, unknown>;
+      apiCalls.push({ method, payload: p });
+      callOrder.push(`api:${method}`);
+      if (method === "answerGuestQuery") {
+        inlineCounter += 1;
+        return {
+          ok: true,
+          result: { inline_message_id: `inline_${inlineCounter}` },
+        } as never;
+      }
+      if (method === "editMessageText") {
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: true } as never;
+    });
+
+    try {
+      // Turn 1: Alice (101) summons bot in 1-on-1 DM with Bob (202)
+      const turn1Promise = bot.handleUpdate(
+        guestUpdate(1, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot hello from DM",
+        }),
+      );
+
+      // Placeholder answerGuestQuery MUST fire BEFORE LLM generation starts
+      await llmStarted.promise;
+      expect(callOrder[0]).toBe("api:answerGuestQuery");
+      expect(callOrder[1]).toBe("agent_reply_start");
+      const answerPayload = apiCalls[0]!.payload as {
+        guest_query_id: string;
+        result: {
+          type: string;
+          id: string;
+          title: string;
+          input_message_content: { message_text: string };
+        };
+      };
+      expect(answerPayload.guest_query_id).toBe("gq_1");
+      expect(answerPayload.result.type).toBe("article");
+      expect(
+        new TextEncoder().encode(answerPayload.result.id).byteLength,
+      ).toBeLessThanOrEqual(64);
+      expect(answerPayload.result.input_message_content.message_text).toBe("…");
+
+      releaseLlm.resolve();
+      await turn1Promise;
+
+      // Turn 2: Bob (202) replies in the SAME 1-on-1 DM (chat.id is now Alice=101 -> symmetric canonical key!)
+      await bot.handleUpdate(
+        guestUpdate(2, {
+          chat: { id: 101, type: "private", first_name: "Alice" },
+          from: u(202, "Bob"),
+          text: "@vesper_agent_bot follow up from Bob",
+        }),
+      );
+
+      // Turn 3: Non-member forum supergroup topic
+      await bot.handleUpdate(
+        guestUpdate(3, {
+          chat: { id: -100888, type: "supergroup", title: "External Forum" },
+          from: u(303, "Cara"),
+          message_thread_id: 42,
+          text: "@vesper_agent_bot question in forum topic",
+        }),
+      );
+
+      await bot.stop();
+
+      // Zero member-only API calls
+      expect(
+        apiCalls.filter((c) => FORBIDDEN_GUEST_API_METHODS.has(c.method)),
+      ).toEqual([]);
+      // Zero proactive calls on guest threads
+      expect(proactiveCalls).toEqual([]);
+
+      // Rich editMessageText called with inline_message_id and rich_message
+      const edits = apiCalls.filter((c) => c.method === "editMessageText");
+      expect(edits).toEqual([
+        {
+          method: "editMessageText",
+          payload: {
+            inline_message_id: "inline_1",
+            rich_message: { markdown: "**Guest answer 1**" },
+          },
+        },
+        {
+          method: "editMessageText",
+          payload: {
+            inline_message_id: "inline_2",
+            rich_message: { markdown: "**Guest answer 2**" },
+          },
+        },
+        {
+          method: "editMessageText",
+          payload: {
+            inline_message_id: "inline_3",
+            rich_message: { markdown: "**Guest answer 3**" },
+          },
+        },
+      ]);
+
+      // Canonical symmetric DM thread shared between Alice & Bob with stable title
+      expect(requests[0]?.isGuest).toBe(true);
+      expect(requests[0]?.sessionId).toBe("tg:guest:dm:101:202");
+      expect(requests[0]?.toolContext?.isGuest).toBe(true);
+      expect(requests[1]?.sessionId).toBe("tg:guest:dm:101:202");
+      expect(requests[1]?.messages).toHaveLength(3); // Turn 1 user + Turn 1 assistant + Turn 2 user
+      expect(requests[2]?.sessionId).toBe("tg:guest:group:-100888:42");
+      expect(requests[2]?.toolContext).toMatchObject({
+        chatId: -100888,
+        topicId: 42,
+        isGuest: true,
+      });
+
+      const threads = store.listThreads();
+      expect(
+        threads.find((t) => t.threadKey === "guest:dm:101:202"),
+      ).toMatchObject({
+        chatTitle: "Alice & Bob",
+        isGuest: true,
+        guestScope: "dm",
+        totalEvents: 4,
+      });
+      expect(
+        threads.find((t) => t.threadKey === "guest:group:-100888:42"),
+      ).toMatchObject({
+        chatTitle: "External Forum",
+        isGuest: true,
+        guestScope: "group",
+        chatId: -100888,
+        topicId: 42,
+      });
+      expect(store.listKnownUsers()).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("supports rich_message, photo captions, voice transcription, generous reply excerpts, and guest_bot_caller_user attribution", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ guestModeEnabled: true });
+
+    const requests: AgentReplyRequest[] = [];
+    const agent: Agent = {
+      async reply(req) {
+        requests.push(req);
+        return "Got it!";
+      },
+      async summarize() {
+        return "- Summary";
+      },
+    };
+
+    const bot = createBot(
+      "test-token",
+      agent,
+      store,
+      { botInfo: { ...BOT_INFO, supports_guest_queries: true } },
+      {
+        settingsStore,
+        downloadImage: async (att) => ({
+          ok: true,
+          dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          mimeType: "image/jpeg",
+          byteLength: 100,
+        }),
+        downloadAudio: async () => mockAudioOk(),
+        audioTranscriber: mockTranscriber("spoken guest voice note"),
+      },
+    );
+
+    let seq = 0;
+    bot.api.config.use(async (_prev, method) => {
+      if (method === "answerGuestQuery") {
+        seq += 1;
+        return {
+          ok: true,
+          result: { inline_message_id: `in_${seq}` },
+        } as never;
+      }
+      return { ok: true, result: true } as never;
+    });
+
+    try {
+      // 1. Long reply excerpt (> 200 chars preserved up to 2,000 chars) + guest_bot_caller_user
+      const longCounterpartyText = `Counterparty context: ${"details ".repeat(80)}END_MARKER`;
+      await bot.handleUpdate(
+        guestUpdate(1, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot analyze this",
+          reply_to_message: {
+            message_id: 5,
+            date: 1_750_000_000,
+            chat: { id: 202, type: "private", first_name: "Bob" },
+            from: u(BOT_INFO.id, "Vesper"),
+            guest_bot_caller_user: u(202, "Bob"),
+            text: longCounterpartyText,
+          },
+        }),
+      );
+
+      // 2. Photo with caption
+      await bot.handleUpdate(
+        guestUpdate(2, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          photo: [
+            { file_id: "gp1", file_unique_id: "gu1", width: 400, height: 300 },
+          ],
+          caption: "@vesper_agent_bot describe photo",
+        }),
+      );
+
+      // 3. Voice note
+      await bot.handleUpdate(
+        guestUpdate(3, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          voice: {
+            file_id: "gv1",
+            file_unique_id: "gvu1",
+            duration: 6,
+            mime_type: "audio/ogg",
+            file_size: 2048,
+          },
+        }),
+      );
+
+      // 4. Incoming rich_message
+      await bot.handleUpdate(
+        guestUpdate(4, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          rich_message: {
+            blocks: [{ type: "paragraph", text: "Rich guest text" }],
+          },
+        }),
+      );
+
+      await bot.stop();
+
+      expect(requests).toHaveLength(4);
+      const turn1Text = String(requests[0]!.messages[0]!.content);
+      expect(turn1Text).toContain("triggered by Bob");
+      expect(turn1Text).toContain("END_MARKER");
+      expect(JSON.stringify(requests[1]!.messages)).toContain(
+        "data:image/jpeg;base64,gu1",
+      );
+      expect(JSON.stringify(requests[2]!.messages)).toContain(
+        "spoken guest voice note",
+      );
+      expect(JSON.stringify(requests[3]!.messages)).toContain(
+        "Rich guest text",
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  test("gates guest_messages on guestModeEnabled, repliesEnabled, global allowedUserIds (including counterparty replies), and karma", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    const karmaStore = new KarmaStore(store.getDatabase());
+
+    const requests: AgentReplyRequest[] = [];
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return "Allowed guest reply";
+        },
+        async summarize() {
+          return "- Summary";
+        },
+      },
+      store,
+      { botInfo: { ...BOT_INFO, supports_guest_queries: true } },
+      { settingsStore, karmaStore },
+    );
+
+    const apiCalls: string[] = [];
+    bot.api.config.use(async (_prev, method) => {
+      apiCalls.push(method);
+      if (method === "answerGuestQuery") {
+        return { ok: true, result: { inline_message_id: "in_gate" } } as never;
+      }
+      return { ok: true, result: true } as never;
+    });
+
+    try {
+      // 1. Default guestModeEnabled: false -> ignored
+      await bot.handleUpdate(
+        guestUpdate(1, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot blocked when off",
+        }),
+      );
+      expect(apiCalls).toEqual([]);
+
+      // 2. Enable guestModeEnabled, but pause repliesEnabled -> ignored
+      settingsStore.update({ guestModeEnabled: true, repliesEnabled: false });
+      await bot.handleUpdate(
+        guestUpdate(2, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot paused",
+        }),
+      );
+      expect(apiCalls).toEqual([]);
+
+      // 3. Restrict global allowedUserIds to [101], plus restrictive allowedChatIds
+      settingsStore.update({
+        repliesEnabled: true,
+        allowedChatIds: [-9999],
+        allowedUserIds: [101],
+      });
+      // Non-allowlisted counterparty Bob (202) replying to bot -> denied!
+      await bot.handleUpdate(
+        guestUpdate(3, {
+          chat: { id: 101, type: "private", first_name: "Alice" },
+          from: u(202, "Bob"),
+          text: "reply from non-allowlisted counterparty",
+        }),
+      );
+      expect(apiCalls).toEqual([]);
+
+      // Allowlisted Alice (101) -> allowed (even though allowedChatIds=[-9999])
+      await bot.handleUpdate(
+        guestUpdate(4, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot allowed user",
+        }),
+      );
+      expect(requests).toHaveLength(1);
+      expect(apiCalls).toEqual(["answerGuestQuery", "editMessageText"]);
+
+      // 4. Block Alice via karma -> denied
+      karmaStore.adjustUser(
+        { userId: 101, score: 0, senderName: "Alice" },
+        DEFAULT_KARMA_POLICY,
+      );
+      karmaStore.recordOffense(
+        {
+          userId: 101,
+          senderName: "Alice",
+          threadKey: "guest:dm:101:202",
+          severity: "severe",
+          category: "harassment",
+          confidence: 0.99,
+          excerpt: "bad",
+        },
+        DEFAULT_KARMA_POLICY,
+      );
+      apiCalls.length = 0;
+      await bot.handleUpdate(
+        guestUpdate(5, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot blocked by karma",
+        }),
+      );
+      expect(apiCalls).toEqual([]);
+      expect(requests).toHaveLength(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("falls back to plain-text editMessageText on rich 400 rejection, and replaces placeholder on LLM failure or empty reply", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ guestModeEnabled: true });
+
+    let mode: "rich400" | "error" | "empty" = "rich400";
+    const bot = createBot(
+      "test-token",
+      {
+        async reply() {
+          if (mode === "error") throw new Error("OpenRouter 500");
+          if (mode === "empty") return "   ";
+          return "A".repeat(MAX_PLAIN_MESSAGE_CHARS + 200);
+        },
+        async summarize() {
+          return "- Summary";
+        },
+      },
+      store,
+      { botInfo: { ...BOT_INFO, supports_guest_queries: true } },
+      { settingsStore },
+    );
+
+    const edits: Array<Record<string, unknown>> = [];
+    let seq = 0;
+    bot.api.config.use(async (_prev, method, payload) => {
+      const p = payload as Record<string, unknown>;
+      if (method === "answerGuestQuery") {
+        seq += 1;
+        return {
+          ok: true,
+          result: { inline_message_id: `in_fb_${seq}` },
+        } as never;
+      }
+      if (method === "editMessageText") {
+        edits.push(p);
+        if ("rich_message" in p) {
+          throw new GrammyError(
+            "Bad Request: invalid rich markdown",
+            {
+              ok: false,
+              error_code: 400,
+              description: "Bad Request: invalid rich markdown",
+            },
+            "editMessageText",
+            p,
+          );
+        }
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: true } as never;
+    });
+
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    const errSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 1. Rich 400 -> plain text capped at MAX_PLAIN_MESSAGE_CHARS
+      await bot.handleUpdate(
+        guestUpdate(1, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot long answer",
+        }),
+      );
+      expect(edits).toHaveLength(2);
+      expect(edits[0]).toHaveProperty("rich_message");
+      expect(edits[1]?.inline_message_id).toBe("in_fb_1");
+      expect(typeof edits[1]?.text).toBe("string");
+      expect((edits[1]!.text as string).length).toBeLessThanOrEqual(
+        MAX_PLAIN_MESSAGE_CHARS,
+      );
+
+      // 2. Generation failure -> edits placeholder to ERROR_MESSAGE
+      mode = "error";
+      await bot.handleUpdate(
+        guestUpdate(2, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot fail",
+        }),
+      );
+      expect(edits.at(-1)).toEqual({
+        inline_message_id: "in_fb_2",
+        text: ERROR_MESSAGE,
+      });
+
+      // 3. Empty reply -> edits placeholder to EMPTY_RESPONSE_MESSAGE
+      mode = "empty";
+      await bot.handleUpdate(
+        guestUpdate(3, {
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          text: "@vesper_agent_bot empty",
+        }),
+      );
+      expect(edits.at(-1)).toEqual({
+        inline_message_id: "in_fb_3",
+        text: EMPTY_RESPONSE_MESSAGE,
+      });
+    } finally {
+      warnSpy.mockRestore();
+      errSpy.mockRestore();
+      store.close();
+    }
+  });
+
+  test("syncs group and guest settings independently, avoids redundant setMySettings calls, and handles BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED gracefully", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // 1. NEVER calls setMySettings when supports_guest_queries already matches true
+      {
+        const { bot, store, calls } = createGuestSettingsBot(
+          { ...BOT_INFO, supports_guest_queries: true },
+          { failGuestEnable: true },
+        );
+        try {
+          const res = await ensureGroupBotSettings(bot, {
+            desiredGuestQueries: true,
+          });
+          expect(res.updated).toBe(false);
+          expect(res.guestSettingsWarning).toBeNull();
+          expect(calls).toEqual([{ method: "getMe", payload: {} }]);
+
+          const direct = await syncGuestModeBotSetting(bot, true);
+          expect(direct.updated).toBe(false);
+          expect(direct.guestSettingsWarning).toBeNull();
+        } finally {
+          store.close();
+        }
+      }
+
+      // 2. Fragment username error does NOT crash startup and does NOT block group settings
+      {
+        const { bot, store, calls } = createGuestSettingsBot(
+          {
+            ...BOT_INFO,
+            can_read_all_group_messages: false,
+            supports_guest_queries: false,
+          },
+          { failGuestEnable: true },
+        );
+        try {
+          const res = await ensureGroupBotSettings(bot, {
+            desiredGuestQueries: true,
+          });
+          expect(res.groupUpdated).toBe(true);
+          expect(res.guestUpdated).toBe(false);
+          expect(res.botInfo.can_read_all_group_messages).toBe(true);
+          expect(res.botInfo.supports_guest_queries).toBe(false);
+          expect(res.guestSettingsWarning).toContain(
+            "BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED",
+          );
+          expect(calls.map((c) => c.method)).toEqual([
+            "getMe",
+            "setMySettings",
+            "setMySettings",
+            "getMe",
+          ]);
+        } finally {
+          store.close();
+        }
+      }
+
+      // 3. Startup with default guestModeEnabled=false while Telegram has true does NOT turn it off
+      {
+        const { bot, store, calls } = createGuestSettingsBot({
+          ...BOT_INFO,
+          supports_guest_queries: true,
+        });
+        try {
+          const res = await ensureGroupBotSettings(bot, {
+            desiredGuestQueries: false,
+            allowDisableGuestQueries: false,
+          });
+          expect(res.updated).toBe(false);
+          expect(res.botInfo.supports_guest_queries).toBe(true);
+          expect(res.guestSettingsWarning).toContain("enabled in Telegram");
+          expect(calls).toEqual([{ method: "getMe", payload: {} }]);
+
+          // Explicit disable (allowDisableGuestQueries: true) turns it off
+          const disabled = await ensureGroupBotSettings(bot, {
+            desiredGuestQueries: false,
+            allowDisableGuestQueries: true,
+          });
+          expect(disabled.guestUpdated).toBe(true);
+          expect(disabled.botInfo.supports_guest_queries).toBe(false);
+          expect(disabled.guestSettingsWarning).toBeNull();
+        } finally {
+          store.close();
+        }
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

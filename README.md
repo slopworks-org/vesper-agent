@@ -1,6 +1,6 @@
 # vesper-agent
 
-Group-chat-only Telegram bot built with [grammY](https://grammy.dev/), [`@openrouter/agent`](https://github.com/OpenRouterTeam/typescript-agent), and [Bun](https://bun.sh/).
+Telegram group-chat bot (with optional Telegram Guest Mode for private and non-member chats) built with [grammY](https://grammy.dev/), [`@openrouter/agent`](https://github.com/OpenRouterTeam/typescript-agent), and [Bun](https://bun.sh/).
 
 ## Group-Chat Behavior & Privacy Mode
 
@@ -11,6 +11,16 @@ Group-chat-only Telegram bot built with [grammY](https://grammy.dev/), [`@openro
 - The bot replies only when mentioned (`@bot_username`, `text_mention`, or `/cmd@bot_username`) or directly replied to in the group/topic.
 - **Access Control:** Optional runtime group allowlist (`allowedChatIds`), global user allowlist (`allowedUserIds`), and per-group access rules (`chatAccessRules`). When `allowedChatIds` is non-empty, the bot only ingests and replies in listed groups (empty allows all groups). Inside each allowed group, per-group rules choose one of three modes: **All Users** (anyone in that group can trigger replies, overriding global `allowedUserIds`), **Global Users Only** (default — follows global `allowedUserIds`, or allows everyone when empty), or **Global + Selected Users** (allows verified users in global `allowedUserIds` or that group's selected list). All messages and edits in allowed groups still enter chat context; anonymous admins and channel posts never match user allowlists, and private `/admin` and `/start` access for `ADMIN_OWNER_ID` is never restricted.
 - **Automatic Group & Privacy Configuration:** On startup, the bot checks `getMe()` and declaratively calls Telegram's `setMySettings` to set `can_join_groups: true` and `can_read_all_group_messages: true` (disabling Privacy Mode). Per Telegram's rules, groups that already contained the bot before Privacy Mode was disabled still require removing and re-adding the bot (or granting it group admin rights) to receive unmentioned messages.
+
+## Telegram Guest Mode (Optional)
+
+When `guestModeEnabled` is turned on in the Admin Mini App (**Group & Diagnostics**), the bot can also answer Telegram `guest_message` updates when mentioned or replied to in 1-on-1 private DMs or groups it is not a member of:
+
+- **Telegram API & Fragment Username Requirement:** Enabling `supports_guest_queries` through Telegram's `setMySettings` API requires a collectible [Fragment](https://fragment.com/) username assigned to the bot (`BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED`). Sync failures are logged cleanly without blocking startup or group settings, and surfaced in Admin Diagnostics.
+- **Isolated Memory & Compaction:** Guest chats are stored in isolated SQLite threads (`guest:dm:<lowUserId>:<highUserId>` for private DMs and `guest:group:<chatId>[:<topicId>]` for non-member groups/forums) with the same semantic compaction pipeline (`tg:compact:guest:<mode>`). Guest participants do not leak into regular group user pickers, and proactive triggers never run on guest threads.
+- **Access Control:** Only the global `allowedUserIds` allowlist applies in Guest Mode (`allowedChatIds` and per-group `chatAccessRules` are ignored). When `allowedUserIds` is non-empty, only verified human senders in that list can trigger replies — including when another participant replies to a guest bot message.
+- **Single-Message Guest Delivery:** Each `guest_message` is acknowledged immediately with `answerGuestQuery` (placeholder `"…"`), then edited in place via `editMessageText` (`inline_message_id`) with Telegram Rich Message formatting and automatic plain-text fallback — using zero member-only Telegram APIs.
+- **Stateless Tools Only:** Guest turns keep stateless tools (`openrouter:web_search`, `openrouter:web_fetch`, `get_current_time`, and configured MCP tools) while disabling chat-scoped reminder tools (`schedule_reminder`, `list_reminders`, `cancel_reminder`).
 
 ## Prompt-Cache Architecture
 

@@ -166,3 +166,20 @@ export function isReplyAllowed(
     rule.userIds.includes(verifiedUserId)
   );
 }
+
+/**
+ * Evaluates whether a Telegram Guest Mode message is allowed to trigger a reply.
+ * Only the global `allowedUserIds` list applies (never `allowedChatIds` or per-chat
+ * `chatAccessRules`). Empty `allowedUserIds` allows everyone; non-empty strictly
+ * requires a verified human `from.id` present in `allowedUserIds`.
+ */
+export function isGuestReplyAllowed(
+  policy: Pick<AccessPolicy, "allowedUserIds"> | undefined,
+  target: Pick<AccessTarget, "from" | "sender_chat">,
+): boolean {
+  if (!policy) {
+    return true;
+  }
+  const verifiedUserId = resolveVerifiedSenderUserId(target);
+  return isUserAllowed(policy.allowedUserIds, verifiedUserId);
+}

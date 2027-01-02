@@ -12,6 +12,7 @@ import {
   createAgent,
   DEFAULT_MODEL,
   getCoreSystemInstructions,
+  getGuestCoreSystemInstructions,
   type ModelCallRequest,
   type ModelCallResult,
   type ModelClient,
@@ -1194,6 +1195,58 @@ describe("createAgent", () => {
         "input_image",
       );
     });
+  });
+
+  test("uses Guest Mode instructions and guest compaction prompt/cache keys without changing regular group prompts", async () => {
+    const { requests, client } = mockTextClient(() => "ok");
+    const agent = makeAgent(client);
+
+    await agent.reply(
+      replyReq("Alice: hi group", {
+        sessionId: "tg:-1001",
+        cacheKey: "tg:-1001:e1",
+        botUsername: "vesper_bot",
+      }),
+    );
+    await agent.reply(
+      replyReq("Alice: hi guest", {
+        sessionId: "tg:guest:dm:101:202",
+        cacheKey: "tg:guest:dm:101:202:e1",
+        botUsername: "vesper_bot",
+        isGuest: true,
+      }),
+    );
+    await agent.summarize(
+      summarizeReq("-1001", "Alice: group", { mode: "episode" }),
+    );
+    await agent.summarize(
+      summarizeReq("guest:dm:101:202", "Alice: guest", { mode: "episode" }),
+    );
+    await agent.summarize(
+      summarizeReq("guest:group:-100555", "Alice: guest", { mode: "archive" }),
+    );
+
+    expect(requests).toHaveLength(5);
+    // Regular group prompt matches getCoreSystemInstructions exactly
+    expect(requests[0]!.instructions).toBe(
+      getCoreSystemInstructions("vesper_bot"),
+    );
+    // Guest prompt uses Guest Mode instructions explicitly stating non-member visibility & single-message fit
+    expect(requests[1]!.instructions).toBe(
+      getGuestCoreSystemInstructions("vesper_bot"),
+    );
+    expect(requests[1]!.instructions).toContain("Guest Mode");
+    expect(requests[1]!.instructions).toContain("NOT a member");
+    expect(requests[1]!.instructions).toContain("single Telegram message");
+    expect(requests[1]!.instructions).not.toBe(requests[0]!.instructions);
+
+    // Regular compaction key & prompt remain unchanged; guest compaction gets distinct prompt & cache key
+    expect(requests[2]!.promptCacheKey).toBe("tg:compact:episode");
+    expect(requests[3]!.promptCacheKey).toBe("tg:compact:guest:episode");
+    expect(requests[3]!.instructions).toContain("Guest Mode");
+    expect(requests[3]!.instructions).toContain("never assume or invent");
+    expect(requests[4]!.promptCacheKey).toBe("tg:compact:guest:archive");
+    expect(requests[4]!.instructions).toContain("Guest Mode");
   });
 });
 

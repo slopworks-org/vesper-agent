@@ -321,6 +321,7 @@ function seedDemoData(
     model: "deepseek/deepseek-v4.1-flash",
     customInstructions:
       "Keep replies crisp, direct, and grounded in what the group actually discussed. Use concise bullet points when summarizing action items.",
+    guestModeEnabled: true,
     allowedChatIds: [-1002145980112, -1002145980205],
     allowedUserIds: [201_100_001, 201_100_002, 201_100_003],
     chatAccessRules: {
@@ -463,6 +464,74 @@ hiking|401|Sam|26h||Sam: Trailhead meetup is 7:30 AM Saturday, bring layers!
       ],
     });
   }
+
+  // 5–6. Guest Mode demo threads (isolated Guest DM with compacted episode + Guest Group)
+  const guestDmKey = "guest:dm:201100001:201100002";
+  const guestDmSeqs: number[] = [];
+  for (const [msgId, sender, ago, content] of parseTable(`
+601|Maya|3h|Maya: @vesper_agent_bot compare SQLite WAL vs rollback journal for our edge sync prototype.
+602||3h|WAL allows concurrent readers during writes and lower fsync overhead for frequent small commits; rollback journal is simpler when single-writer batch durability matters most.
+603|Liam|12m|Liam (reply to Maya: "Let's check if 5-minute checkpoints work on our 1GB VM"): @vesper_agent_bot any downside to 5-minute WAL checkpoints on a 1GB box?
+604||11m|A 5-minute interval is fine for moderate write rates, but watch WAL file growth under bursty writes — keeping \`wal_autocheckpoint\` at default 1000 pages prevents sudden memory/disk spikes.
+`)) {
+    const u = sender ? (sender as DemoUser) : undefined;
+    const res = store.appendEvent({
+      threadKey: guestDmKey,
+      kind: u ? "message" : "assistant",
+      role: u ? "user" : "assistant",
+      content: content!,
+      telegramMessageId: Number(msgId),
+      senderId: u ? users[u] : undefined,
+      senderName: u,
+      chatTitle: "Maya & Liam",
+      createdAt: now - parseDurationMs(ago!),
+      isTrigger: u !== undefined,
+    });
+    if (res.seq !== null) guestDmSeqs.push(res.seq);
+  }
+  if (guestDmSeqs.length >= 3) {
+    store.commitCompaction({
+      threadKey: guestDmKey,
+      expectedEpoch: 1,
+      expectedStartSeq: 1,
+      nextStartSeq: guestDmSeqs[2]!,
+      supersedeIds: [],
+      insertSummaries: [
+        {
+          tier: 1,
+          seqFrom: guestDmSeqs[0]!,
+          seqTo: guestDmSeqs[1]!,
+          content:
+            "• Maya asked for a comparison of SQLite WAL vs rollback journal for an edge sync prototype.\n• Assistant summarized concurrent-reader and fsync trade-offs.",
+        },
+      ],
+    });
+  }
+
+  const guestGroupKey = "guest:group:-1002145980555";
+  store.appendEvent({
+    threadKey: guestGroupKey,
+    kind: "message",
+    role: "user",
+    content:
+      'Maya (reply to Jordan: "Can we verify the RFC 9110 caching headers?"): @vesper_agent_bot summarize what `Cache-Control: no-cache` means in RFC 9110.',
+    telegramMessageId: 701,
+    senderId: users.Maya,
+    senderName: "Maya",
+    chatTitle: "External Partners",
+    createdAt: now - parseDurationMs("22m"),
+    isTrigger: true,
+  });
+  store.appendEvent({
+    threadKey: guestGroupKey,
+    kind: "assistant",
+    role: "assistant",
+    content:
+      "`Cache-Control: no-cache` allows storing the response, but requires revalidation with the origin server (e.g., via `ETag` / `If-None-Match`) before reusing it.",
+    telegramMessageId: 702,
+    chatTitle: "External Partners",
+    createdAt: now - parseDurationMs("21m"),
+  });
 
   // Realistic karma states across demo users
   const policy = DEFAULT_KARMA_POLICY;
@@ -688,6 +757,8 @@ export async function startDemoAdminServer(options?: {
     firstName: "Vesper Agent",
     canJoinGroups: true,
     canReadAllGroupMessages: true,
+    supportsGuestQueries: true,
+    guestSettingsWarning: null,
   };
 
   const demoAgent: Agent = {
@@ -753,6 +824,12 @@ export async function startDemoAdminServer(options?: {
     withThreadLock: createThreadLockRunner(),
     getBotInfo: () => botInfo,
     reapplyGroupSettings: async () => ({ updated: false, bot: botInfo }),
+    syncGuestModeSetting: async (enabled: boolean) => {
+      const updated = botInfo.supportsGuestQueries !== enabled;
+      botInfo.supportsGuestQueries = enabled;
+      botInfo.guestSettingsWarning = null;
+      return { updated, bot: { ...botInfo } };
+    },
     startedAt: Date.now() - (3 * 86_400 + 14 * 3_600 + 22 * 60) * 1000,
     loadOpenRouterModels:
       options?.loadOpenRouterModels ??

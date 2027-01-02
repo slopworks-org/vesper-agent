@@ -25,6 +25,8 @@ export interface AdminBotInfo {
   firstName: string | null;
   canJoinGroups: boolean | null;
   canReadAllGroupMessages: boolean | null;
+  supportsGuestQueries: boolean | null;
+  guestSettingsWarning?: string | null | undefined;
 }
 
 export interface AdminStatus {
@@ -180,6 +182,7 @@ export interface AdminSettingsResponse {
   settings: RuntimeSettings;
   defaults: RuntimeSettings;
   overriddenKeys: RuntimeSettingKey[];
+  bot?: AdminBotInfo | undefined;
 }
 
 export interface AdminThreadsResponse {

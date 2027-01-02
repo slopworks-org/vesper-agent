@@ -46,10 +46,22 @@ export interface StoreStats {
   activeCompactionCount: number;
 }
 
+type GuestThreadScope = "dm" | "group";
+
+interface ParsedThreadKey {
+  chatId: number;
+  topicId: number | null;
+  isGuest: boolean;
+  guestScope: GuestThreadScope | null;
+  participantIds: [number, number] | null;
+}
+
 export interface ThreadSummary {
   threadKey: string;
   chatId: number;
   topicId: number | null;
+  isGuest: boolean;
+  guestScope: GuestThreadScope | null;
   chatTitle: string | null;
   epoch: number;
   startSeq: number;
@@ -562,16 +574,108 @@ function resolveStoreBudgets(
   };
 }
 
-export function parseThreadKey(threadKey: string): {
-  chatId: number;
-  topicId: number | null;
-} {
+const GUEST_DM_THREAD_KEY_PATTERN = /^guest:dm:(\d+):(\d+)$/;
+const GUEST_GROUP_THREAD_KEY_PATTERN = /^guest:group:(-?\d+)(?::(\d+))?$/;
+
+export function isGuestThreadKey(threadKey: string): boolean {
+  return threadKey.startsWith("guest:");
+}
+
+export function getGuestThreadKey(message: {
+  chat: { id: number; type: string };
+  from?: { id?: number | undefined } | undefined;
+  message_thread_id?: number | undefined;
+}): string | null {
+  const { chat } = message;
+  if (chat.type === "private") {
+    const fromId = message.from?.id;
+    const chatId = chat.id;
+    if (
+      typeof fromId !== "number" ||
+      !Number.isSafeInteger(fromId) ||
+      fromId <= 0 ||
+      typeof chatId !== "number" ||
+      !Number.isSafeInteger(chatId) ||
+      chatId <= 0
+    ) {
+      return null;
+    }
+    const low = Math.min(fromId, chatId);
+    const high = Math.max(fromId, chatId);
+    return `guest:dm:${low}:${high}`;
+  }
+
+  if (chat.type === "group" || chat.type === "supergroup") {
+    if (typeof chat.id !== "number" || !Number.isSafeInteger(chat.id)) {
+      return null;
+    }
+    const topicId = message.message_thread_id;
+    if (topicId !== undefined) {
+      if (
+        typeof topicId !== "number" ||
+        !Number.isSafeInteger(topicId) ||
+        topicId < 0
+      ) {
+        return null;
+      }
+      return `guest:group:${chat.id}:${topicId}`;
+    }
+    return `guest:group:${chat.id}`;
+  }
+
+  return null;
+}
+
+export function parseThreadKey(threadKey: string): ParsedThreadKey {
+  const dmMatch = GUEST_DM_THREAD_KEY_PATTERN.exec(threadKey);
+  if (dmMatch) {
+    const a = Number(dmMatch[1]!);
+    const b = Number(dmMatch[2]!);
+    return {
+      chatId: 0,
+      topicId: null,
+      isGuest: true,
+      guestScope: "dm",
+      participantIds: [Math.min(a, b), Math.max(a, b)],
+    };
+  }
+
+  const groupMatch = GUEST_GROUP_THREAD_KEY_PATTERN.exec(threadKey);
+  if (groupMatch) {
+    return {
+      chatId: Number(groupMatch[1]!),
+      topicId: groupMatch[2] !== undefined ? Number(groupMatch[2]) : null,
+      isGuest: true,
+      guestScope: "group",
+      participantIds: null,
+    };
+  }
+
+  if (isGuestThreadKey(threadKey)) {
+    return {
+      chatId: 0,
+      topicId: null,
+      isGuest: true,
+      guestScope: null,
+      participantIds: null,
+    };
+  }
+
   const colonIndex = threadKey.indexOf(":");
   return colonIndex === -1
-    ? { chatId: Number(threadKey), topicId: null }
+    ? {
+        chatId: Number(threadKey),
+        topicId: null,
+        isGuest: false,
+        guestScope: null,
+        participantIds: null,
+      }
     : {
         chatId: Number(threadKey.slice(0, colonIndex)),
         topicId: Number(threadKey.slice(colonIndex + 1)),
+        isGuest: false,
+        guestScope: null,
+        participantIds: null,
       };
 }
 
@@ -1019,11 +1123,13 @@ export class ChatThreadStore {
           e1.sender_id AS user_id,
           (SELECT e2.sender_name FROM chat_events e2
            WHERE e2.role = 'user' AND e2.sender_id = e1.sender_id
+             AND e2.thread_key NOT LIKE 'guest:%'
              AND e2.sender_name IS NOT NULL AND TRIM(e2.sender_name) != ''
            ORDER BY e2.created_at DESC, e2.seq DESC LIMIT 1) AS sender_name,
           MAX(e1.created_at) AS last_seen_at
         FROM chat_events e1
         WHERE e1.role = 'user' AND e1.sender_id IS NOT NULL AND e1.sender_id > 0
+          AND e1.thread_key NOT LIKE 'guest:%'
           ${syntheticFilter}
         GROUP BY e1.sender_id
         ORDER BY last_seen_at DESC, user_id ASC LIMIT ?
@@ -1114,13 +1220,17 @@ export class ChatThreadStore {
       ctx.attachmentCount * budgets.effectiveImageWeight;
     const totalEvents =
       this.stmts.selectTotalEventCount.get(thread.thread_key)?.count ?? 0;
-    const { chatId, topicId } = parseThreadKey(thread.thread_key);
+    const { chatId, topicId, isGuest, guestScope } = parseThreadKey(
+      thread.thread_key,
+    );
 
     return {
       summary: {
         threadKey: thread.thread_key,
         chatId,
         topicId,
+        isGuest,
+        guestScope,
         chatTitle: thread.chat_title,
         epoch: thread.epoch,
         startSeq: thread.start_seq,

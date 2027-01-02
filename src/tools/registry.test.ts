@@ -231,4 +231,76 @@ describe("createToolRegistry", () => {
     expect(prompt).not.toContain("Reminders:");
     expect(prompt).not.toContain("External MCP tools:");
   });
+
+  test("disables chat-scoped reminder tools on guest turns while keeping web search, web fetch, get_current_time, and MCP tools", async () => {
+    const db = new Database(":memory:");
+    try {
+      const reminderStore = new ReminderStore(db);
+      const mcpStore = new McpServerStore(db);
+      const server = mcpStore.create({
+        name: "Alpha MCP",
+        url: "https://alpha.example.com/mcp",
+      });
+      mcpStore.recordDiscoveryResult(server.id, {
+        ok: true,
+        tools: [{ name: "lookup_docs", description: "Lookup docs" }],
+      });
+
+      const registry = createToolRegistry({
+        getPolicy: () => DEFAULT_POLICY,
+        reminderStore,
+        mcpStore,
+        fetchFn: mockRegistryFetch,
+        lookupFn: publicLookup,
+        nowMs: () => Date.UTC(2026, 5, 1, 12, 0, 0),
+      });
+
+      for (const guestCtx of [
+        { ...CONTEXT, threadKey: "guest:dm:101:202", chatId: 0 },
+        {
+          ...CONTEXT,
+          threadKey: "guest:group:-100555",
+          chatId: -100555,
+          isGuest: true,
+        },
+      ]) {
+        const resolved = await registry.resolveForReply(guestCtx);
+        expect(resolved.builtinCount).toBe(3); // web_search + web_fetch + get_current_time
+        expect(resolved.mcpToolCount).toBe(1);
+        expect(resolved.capabilities).toEqual({
+          webSearch: true,
+          urlFetch: true,
+          reminders: false,
+          mcp: true,
+        });
+
+        const serverTypes = resolved.tools
+          .filter((t) => isServerTool(t))
+          .map((t) => t.config.type);
+        expect(serverTypes).toEqual([
+          "openrouter:web_search",
+          "openrouter:web_fetch",
+        ]);
+
+        const clientNames = resolved.tools
+          .filter((t) => isClientTool(t))
+          .map((t) => t.function.name);
+        expect(clientNames).toEqual([
+          "get_current_time",
+          `mcp__${server.id}__lookup_docs`,
+        ]);
+        expect(clientNames).not.toContain("schedule_reminder");
+        expect(clientNames).not.toContain("list_reminders");
+        expect(clientNames).not.toContain("cancel_reminder");
+
+        const prompt = buildToolsSystemPromptSection(resolved);
+        expect(prompt).toContain("Web search:");
+        expect(prompt).toContain("URL fetch:");
+        expect(prompt).toContain("External MCP tools:");
+        expect(prompt).not.toContain("Reminders:");
+      }
+    } finally {
+      db.close();
+    }
+  });
 });

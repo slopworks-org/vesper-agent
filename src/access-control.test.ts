@@ -3,6 +3,7 @@ import {
   type AccessPolicy,
   type AccessTarget,
   isChatAllowed,
+  isGuestReplyAllowed,
   isReplyAllowed,
   isUserAllowed,
   resolveChatAccessRule,
@@ -311,5 +312,56 @@ describe("isReplyAllowed (mandatory group gate + 3 per-chat modes)", () => {
         from: { id: 1_087_968_824 },
       }),
     ).toBe(false);
+  });
+});
+
+describe("isGuestReplyAllowed", () => {
+  test("allows everyone when policy is undefined or global allowedUserIds is empty", () => {
+    expect(isGuestReplyAllowed(undefined, { from: { id: 101 } })).toBe(true);
+    expect(
+      isGuestReplyAllowed({ allowedUserIds: [] }, { from: { id: 101 } }),
+    ).toBe(true);
+    expect(
+      isGuestReplyAllowed(
+        { allowedUserIds: [] },
+        { from: { id: 1_087_968_824 }, sender_chat: { id: -1001 } },
+      ),
+    ).toBe(true);
+  });
+
+  test("enforces global allowedUserIds strictly and denies non-allowlisted counterparties and synthetic/channel senders", () => {
+    const policy = { allowedUserIds: [101] };
+    // Allowlisted caller
+    expect(isGuestReplyAllowed(policy, { from: { id: 101 } })).toBe(true);
+    // Non-allowlisted counterparty replying to bot in same DM
+    expect(isGuestReplyAllowed(policy, { from: { id: 202 } })).toBe(false);
+    // Missing from, synthetic IDs, and sender_chat posts are denied
+    expect(isGuestReplyAllowed(policy, {})).toBe(false);
+    expect(
+      isGuestReplyAllowed(policy, {
+        from: { id: 101 },
+        sender_chat: { id: -1001 },
+      }),
+    ).toBe(false);
+    for (const syntheticId of [777_000, 136_817_688, 1_087_968_824]) {
+      expect(isGuestReplyAllowed(policy, { from: { id: syntheticId } })).toBe(
+        false,
+      );
+    }
+  });
+
+  test("ignores allowedChatIds and per-chat chatAccessRules completely", () => {
+    const policy: AccessPolicy = {
+      allowedChatIds: [-9999],
+      allowedUserIds: [101],
+      chatAccessRules: {
+        "-1001": { mode: "all" },
+        "-9999": { mode: "allowlist", userIds: [202] },
+      },
+    };
+    // User 101 allowed even though chat is not in allowedChatIds
+    expect(isGuestReplyAllowed(policy, { from: { id: 101 } })).toBe(true);
+    // User 202 denied even though listed in per-chat rule
+    expect(isGuestReplyAllowed(policy, { from: { id: 202 } })).toBe(false);
   });
 });

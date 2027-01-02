@@ -118,6 +118,9 @@ export interface AdminServerOptions {
   getBotInfo: () => AdminBotInfo;
   reapplyGroupSettings?:
     (() => Promise<{ updated: boolean; bot: AdminBotInfo }>) | undefined;
+  syncGuestModeSetting?:
+    | ((enabled: boolean) => Promise<{ updated: boolean; bot: AdminBotInfo }>)
+    | undefined;
   startedAt?: number | undefined;
   nowSec?: (() => number) | undefined;
   nowMs?: (() => number) | undefined;
@@ -280,9 +283,16 @@ function decodeParam(raw: string): string | null {
   }
 }
 
+const REGULAR_THREAD_KEY_PATTERN = /^-?\d+(?::\d+)?$/;
+const GUEST_THREAD_KEY_PATTERN = /^guest:(?:dm:\d+:\d+|group:-?\d+(?::\d+)?)$/;
+
 function decodeThreadKeyParam(raw: string): string | null {
   const decoded = decodeParam(raw);
-  return decoded && /^-?\d+(?::\d+)?$/.test(decoded) ? decoded : null;
+  return decoded &&
+    (REGULAR_THREAD_KEY_PATTERN.test(decoded) ||
+      GUEST_THREAD_KEY_PATTERN.test(decoded))
+    ? decoded
+    : null;
 }
 
 function parsePositiveUserIdParam(raw: string): number | null {
@@ -504,23 +514,45 @@ export async function createAdminServer(
   });
 
   const buildThreadSummaries = (): AdminThreadSummary[] => {
-    const allowedChatIds = options.settingsStore.get().allowedChatIds;
+    const settings = options.settingsStore.get();
     return options.store.listThreads().map((thread) => ({
       ...thread,
-      isAllowed: isChatAllowed(allowedChatIds, thread.chatId),
+      isAllowed: thread.isGuest
+        ? settings.guestModeEnabled
+        : isChatAllowed(settings.allowedChatIds, thread.chatId),
     }));
   };
 
   const buildThreadDetail = (threadKey: string): AdminThreadDetail | null => {
     const detail = options.store.getThreadDetail(threadKey);
     if (!detail) return null;
+    const settings = options.settingsStore.get();
     return {
       ...detail,
-      isAllowed: isChatAllowed(
-        options.settingsStore.get().allowedChatIds,
-        detail.chatId,
-      ),
+      isAllowed: detail.isGuest
+        ? settings.guestModeEnabled
+        : isChatAllowed(settings.allowedChatIds, detail.chatId),
     };
+  };
+
+  const syncGuestModeIfChanged = async (
+    prevEnabled: boolean,
+    nextEnabled: boolean,
+  ): Promise<AdminBotInfo | undefined> => {
+    if (prevEnabled === nextEnabled || !options.syncGuestModeSetting) {
+      return undefined;
+    }
+    try {
+      const result = await options.syncGuestModeSetting(nextEnabled);
+      return result.bot;
+    } catch (error) {
+      options.logger?.warn("guest_settings_sync_failed", serializeError(error));
+      const detail = error instanceof Error ? error.message : String(error);
+      return {
+        ...options.getBotInfo(),
+        guestSettingsWarning: `Failed to ${nextEnabled ? "enable" : "disable"} Guest Mode in Telegram: ${detail}`,
+      };
+    }
   };
 
   const buildToolsSummary = (settings: RuntimeSettings): AdminToolsSummary => {
@@ -777,11 +809,17 @@ export async function createAdminServer(
         );
       }
 
+      const prevGuestModeEnabled = options.settingsStore.get().guestModeEnabled;
       const snapshot = options.settingsStore.update(body);
+      const syncedBot = await syncGuestModeIfChanged(
+        prevGuestModeEnabled,
+        snapshot.settings.guestModeEnabled,
+      );
       const payload: AdminSettingsResponse = {
         settings: snapshot.settings,
         defaults: snapshot.defaults,
         overriddenKeys: snapshot.overriddenKeys,
+        ...(syncedBot ? { bot: syncedBot } : {}),
       };
       return jsonResponse(payload);
     }
@@ -805,11 +843,17 @@ export async function createAdminServer(
         keys = rawKeys;
       }
 
+      const prevGuestModeEnabled = options.settingsStore.get().guestModeEnabled;
       const snapshot = options.settingsStore.reset(keys);
+      const syncedBot = await syncGuestModeIfChanged(
+        prevGuestModeEnabled,
+        snapshot.settings.guestModeEnabled,
+      );
       const payload: AdminSettingsResponse = {
         settings: snapshot.settings,
         defaults: snapshot.defaults,
         overriddenKeys: snapshot.overriddenKeys,
+        ...(syncedBot ? { bot: syncedBot } : {}),
       };
       return jsonResponse(payload);
     }

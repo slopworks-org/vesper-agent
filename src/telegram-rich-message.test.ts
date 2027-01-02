@@ -9,7 +9,9 @@ import {
   MAX_RICH_MESSAGE_NESTING,
   MAX_RICH_MESSAGE_TABLE_COLUMNS,
   prepareRichMessageChunks,
+  prepareSingleRichMessage,
   splitPlainTextMessage,
+  truncatePlainTextMessage,
 } from "./telegram-rich-message.ts";
 
 const para = (text: RichText) => ({ type: "paragraph" as const, text });
@@ -441,5 +443,38 @@ describe("extractRichMessageText & extractRichTextsText", () => {
     expect(extractRichTextsText(richTexts)).toBe(
       "Hello world\nE = mc^2 🔥\ntomorrow",
     );
+  });
+});
+
+describe("single-message guest formatting helpers", () => {
+  test("prepareSingleRichMessage preserves normal markdown and truncates oversized output into one message", () => {
+    expect(prepareSingleRichMessage("   ")).toBeNull();
+    expect(prepareSingleRichMessage("**Hello** guest")).toBe("**Hello** guest");
+
+    const huge = Array.from(
+      { length: 60 },
+      (_, i) => `Paragraph ${i + 1}: ${"word ".repeat(150)}`,
+    ).join("\n\n");
+    const single = prepareSingleRichMessage(huge);
+    expect(single).not.toBeNull();
+    expect(single!.length).toBeLessThanOrEqual(MAX_RICH_MESSAGE_CHARS);
+    expect(single!.endsWith("…")).toBe(true);
+    expect(hasLoneSurrogate(single!)).toBe(false);
+  });
+
+  test("truncatePlainTextMessage caps plain text cleanly at UTF-16 code-point boundaries", () => {
+    expect(truncatePlainTextMessage("   ")).toBe("");
+    expect(truncatePlainTextMessage("Short reply", 100)).toBe("Short reply");
+
+    const longText = `${"😀".repeat(20)} tail`;
+    const truncated = truncatePlainTextMessage(longText, 12);
+    expect(truncated.length).toBeLessThanOrEqual(12);
+    expect(truncated.endsWith("…")).toBe(true);
+    expect(hasLoneSurrogate(truncated)).toBe(false);
+
+    const overMax = "a".repeat(MAX_PLAIN_MESSAGE_CHARS + 500);
+    const capped = truncatePlainTextMessage(overMax);
+    expect(capped.length).toBeLessThanOrEqual(MAX_PLAIN_MESSAGE_CHARS);
+    expect(capped.endsWith("…")).toBe(true);
   });
 });

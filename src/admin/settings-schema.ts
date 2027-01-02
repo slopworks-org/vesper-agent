@@ -36,6 +36,7 @@ export interface RuntimeSettings {
 
   // Bot Behavior & Access
   repliesEnabled: boolean;
+  guestModeEnabled: boolean;
   triggerAliases: string[];
   allowedChatIds: number[];
   allowedUserIds: number[];
@@ -301,6 +302,7 @@ const SETTING_SPECS: {
     default: "",
   },
   repliesEnabled: bool(),
+  guestModeEnabled: bool(false),
   triggerAliases: { kind: "aliasList", default: DEFAULT_TRIGGER_ALIASES },
   allowedChatIds: { kind: "idList", sign: "negative", default: [] },
   allowedUserIds: { kind: "idList", sign: "positive", default: [] },

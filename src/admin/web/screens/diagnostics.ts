@@ -2,6 +2,7 @@ import {
   createActionRow,
   createInfoRow,
   createSection,
+  createToggleRow,
   el,
 } from "../components.ts";
 import { formatBytes, formatUptime } from "../state.ts";
@@ -15,7 +16,7 @@ export function setReapplyingGroupSettings(value: boolean): void {
 
 export function renderDiagnosticsScreen(ctx: ScreenContext): HTMLElement {
   const container = el("div", "screen-inner");
-  const { status, overriddenKeys } = ctx.data;
+  const { status, draft, overriddenKeys } = ctx.data;
   const { bot, stats } = status;
 
   container.appendChild(
@@ -34,6 +35,12 @@ export function renderDiagnosticsScreen(ctx: ScreenContext): HTMLElement {
       : bot.canReadAllGroupMessages
         ? "Enabled"
         : "Privacy Mode Active";
+  const guestQueriesLabel =
+    bot.supportsGuestQueries === null
+      ? "Unknown"
+      : bot.supportsGuestQueries
+        ? "Enabled"
+        : "Disabled";
 
   container.appendChild(
     createSection({
@@ -66,8 +73,8 @@ export function renderDiagnosticsScreen(ctx: ScreenContext): HTMLElement {
         }),
         createActionRow({
           label: reapplying
-            ? "Applying Group Settings…"
-            : "Re-apply Telegram Group Settings",
+            ? "Applying Telegram Settings…"
+            : "Re-apply Telegram Settings",
           tone: "accent",
           disabled: reapplying,
           onClick: () => {
@@ -77,6 +84,37 @@ export function renderDiagnosticsScreen(ctx: ScreenContext): HTMLElement {
       ],
       footer:
         "Groups joined before disabling Privacy Mode need the bot re-added or made admin.",
+    }),
+  );
+
+  container.appendChild(
+    createSection({
+      header: "Telegram Guest Mode",
+      rows: [
+        createToggleRow({
+          label: "Guest Mode",
+          subtitle: "Reply when mentioned in DMs or non-member chats",
+          checked: draft.guestModeEnabled,
+          onChange: (checked) => {
+            ctx.updateDraft("guestModeEnabled", checked, { rerender: true });
+          },
+        }),
+        createInfoRow({
+          label: "Telegram Guest Queries",
+          value: guestQueriesLabel,
+          tone:
+            bot.supportsGuestQueries === true
+              ? draft.guestModeEnabled
+                ? "ok"
+                : "warn"
+              : bot.supportsGuestQueries === false && draft.guestModeEnabled
+                ? "warn"
+                : "default",
+        }),
+      ],
+      errorFooter: bot.guestSettingsWarning || undefined,
+      footer:
+        "Guest chats use isolated memory, global allowed users, and stateless tools. Enabling via Bot API requires a collectible Fragment username.",
     }),
   );
 

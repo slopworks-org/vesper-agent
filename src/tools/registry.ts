@@ -2,8 +2,9 @@ import { isClientTool, type Tool } from "@openrouter/agent";
 import { type Logger, serializeError } from "../log.ts";
 import type { McpServerStore, StoredMcpServer } from "../mcp-store.ts";
 import type { ReminderStore } from "../reminder-store.ts";
+import { isGuestThreadKey } from "../thread-store.ts";
 import { buildMcpAgentTools, discoverMcpTools } from "./mcp-client.ts";
-import { createReminderTools } from "./reminders.ts";
+import { createGetCurrentTimeTool, createReminderTools } from "./reminders.ts";
 import type { DnsLookupFn, FetchLike } from "./safe-fetch.ts";
 import { createUrlFetchTool } from "./web-fetch.ts";
 import { createWebSearchTool } from "./web-search.ts";
@@ -12,6 +13,7 @@ export interface ToolExecutionContext {
   threadKey: string;
   chatId: number;
   topicId: number | null;
+  isGuest?: boolean | undefined;
   messageId?: number | undefined;
   senderId?: number | undefined;
   senderName?: string | undefined;
@@ -144,6 +146,7 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       };
     }
 
+    const isGuest = context.isGuest ?? isGuestThreadKey(context.threadKey);
     const tools: Tool[] = [];
     const usedNames = new Set<string>();
     const capabilities = {
@@ -176,7 +179,9 @@ export function createToolRegistry(options: ToolRegistryOptions): ToolRegistry {
       capabilities.urlFetch = true;
     }
 
-    if (policy.toolRemindersEnabled && reminderStore !== undefined) {
+    if (isGuest) {
+      tools.push(createGetCurrentTimeTool(nowMs));
+    } else if (policy.toolRemindersEnabled && reminderStore !== undefined) {
       const reminderTools = createReminderTools({
         store: reminderStore,
         context,

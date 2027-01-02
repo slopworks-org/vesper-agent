@@ -9,6 +9,7 @@ import type {
 } from "grammy/types";
 import {
   isChatAllowed,
+  isGuestReplyAllowed,
   isReplyAllowed,
   resolveVerifiedSenderUserId,
 } from "./access-control.ts";
@@ -120,8 +121,11 @@ import {
 import {
   extractRichMessageText,
   extractRichTextsText,
+  MAX_PLAIN_MESSAGE_CHARS,
   prepareRichMessageChunks,
+  prepareSingleRichMessage,
   splitPlainTextMessage,
+  truncatePlainTextMessage,
 } from "./telegram-rich-message.ts";
 import {
   type BatchEntry,
@@ -136,7 +140,9 @@ import {
   type AttachmentSourceRole,
   type ChatThreadStore,
   formatVoiceDuration,
+  getGuestThreadKey,
   getThreadKey,
+  isGuestThreadKey,
   parseThreadKey,
   type StoredVoice,
   type UpdateVoiceTranscriptionInput,
@@ -692,10 +698,48 @@ function areRepliesEnabled(options: CreateBotOptions): boolean {
   return options.settingsStore?.get().repliesEnabled ?? true;
 }
 
+function isGuestModeEnabled(options: CreateBotOptions): boolean {
+  return (
+    options.settingsStore?.get().guestModeEnabled ??
+    DEFAULT_RUNTIME_SETTINGS.guestModeEnabled
+  );
+}
+
 function getChatTitle(chat: Message["chat"]): string | undefined {
   return "title" in chat && typeof chat.title === "string"
     ? chat.title
     : undefined;
+}
+
+function formatGuestParticipantName(participant: {
+  id?: number | undefined;
+  first_name?: string | undefined;
+  last_name?: string | undefined;
+  username?: string | undefined;
+}): string {
+  const fullName = sanitizePromptLabel(
+    [participant.first_name, participant.last_name].filter(Boolean).join(" "),
+  );
+  if (fullName) return fullName;
+  const username = sanitizePromptLabel(participant.username, 99);
+  if (username) return `@${username}`;
+  return participant.id !== undefined ? `User ${participant.id}` : "User";
+}
+
+function formatGuestChatTitle(message: Message): string | undefined {
+  if (message.chat.type === "private") {
+    const fromId = message.from?.id;
+    const chatId = message.chat.id;
+    const fromName = formatGuestParticipantName(message.from ?? { id: fromId });
+    const chatName = formatGuestParticipantName(message.chat);
+    if (fromId === undefined || fromId === chatId) {
+      return fromName;
+    }
+    return fromId < chatId
+      ? `${fromName} & ${chatName}`
+      : `${chatName} & ${fromName}`;
+  }
+  return getChatTitle(message.chat);
 }
 
 function getExtractMediaOptions(options: CreateBotOptions) {
@@ -778,6 +822,7 @@ function formatKarmaTriggerText(
 }
 
 const MAX_REPLY_EXCERPT_CHARS = 200;
+const MAX_GUEST_REPLY_EXCERPT_CHARS = 2_000;
 
 function formatUtcDate(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toISOString().slice(0, 10);
@@ -860,8 +905,11 @@ function formatIncomingContent(
   options?: {
     isEdited?: boolean | undefined;
     trailingColonWhenEmpty?: boolean | undefined;
+    maxReplyExcerptChars?: number | undefined;
   },
 ): string {
+  const maxReplyExcerptChars =
+    options?.maxReplyExcerptChars ?? MAX_REPLY_EXCERPT_CHARS;
   const annotations: string[] = [];
   if (options?.isEdited) annotations.push("edited");
   const forwardAnn = formatForwardAnnotation(message);
@@ -876,14 +924,22 @@ function formatIncomingContent(
           ? `@${sanitizePromptLabel(botInfo.username, 99)}`
           : "you"
         : formatSenderName(replyTo.from, replyTo.sender_chat);
+    const replyMeta: string[] = [];
     const replyForward = formatForwardAnnotation(replyTo);
-    const replyTargetName = replyForward
-      ? `${replyBaseName} (${replyForward})`
-      : replyBaseName;
+    if (replyForward) replyMeta.push(replyForward);
+    if (replyTo.guest_bot_caller_user) {
+      replyMeta.push(
+        `triggered by ${formatSenderName(replyTo.guest_bot_caller_user)}`,
+      );
+    }
+    const replyTargetName =
+      replyMeta.length > 0
+        ? `${replyBaseName} (${replyMeta.join("; ")})`
+        : replyBaseName;
     const excerpt = sanitizePromptQuote(
       (!message.external_reply ? getQuoteText(message.quote) : "") ||
         getMessageText(replyTo),
-      MAX_REPLY_EXCERPT_CHARS,
+      maxReplyExcerptChars,
     );
     const replyLabel = excerpt
       ? `${replyTargetName}: "${excerpt}"`
@@ -899,7 +955,7 @@ function formatIncomingContent(
     const extOrigin = formatMessageOrigin(message.external_reply.origin);
     const extQuote = sanitizePromptQuote(
       getQuoteText(message.quote),
-      MAX_REPLY_EXCERPT_CHARS,
+      maxReplyExcerptChars,
     );
     annotations.push(
       `external reply to ${extQuote ? `${extOrigin}: "${extQuote}"` : extOrigin}`,
@@ -1116,22 +1172,127 @@ export async function ensureOwnerAdminMenu(
   }
 }
 
-export async function ensureGroupBotSettings(bot: Bot): Promise<{
+export interface EnsureBotSettingsOptions {
+  desiredGuestQueries?: boolean | undefined;
+  allowDisableGuestQueries?: boolean | undefined;
+  logger?: Logger | undefined;
+}
+
+export interface EnsureBotSettingsResult {
   botInfo: BotFullInfo;
   updated: boolean;
+  groupUpdated: boolean;
+  guestUpdated: boolean;
+  guestSettingsWarning: string | null;
+}
+
+const FRAGMENT_USERNAME_ERROR_TOKEN =
+  "BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED";
+const GUEST_TELEGRAM_ENABLED_LOCAL_DISABLED_NOTICE =
+  "Guest Mode is enabled in Telegram for this bot, but turned off in Vesper settings. Enable Guest Mode below to start handling guest chats, or toggle it off to sync with Telegram.";
+
+function formatGuestSettingsError(error: unknown, desired: boolean): string {
+  const detail =
+    error instanceof GrammyError
+      ? error.description
+      : error instanceof Error
+        ? error.message
+        : String(error);
+  if (detail.includes(FRAGMENT_USERNAME_ERROR_TOKEN)) {
+    return "Telegram requires a collectible Fragment username assigned to this bot to enable Guest Mode via the Bot API (BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED).";
+  }
+  return `Failed to ${desired ? "enable" : "disable"} Guest Mode in Telegram: ${detail}`;
+}
+
+export async function syncGuestModeBotSetting(
+  bot: Bot,
+  desired: boolean,
+  options?: { logger?: Logger | undefined },
+): Promise<{
+  botInfo: BotFullInfo;
+  updated: boolean;
+  guestSettingsWarning: string | null;
 }> {
   const initial = await bot.api.getMe();
-  if (initial.can_join_groups && initial.can_read_all_group_messages) {
-    return { botInfo: initial, updated: false };
+  const liveGuest = Boolean(initial.supports_guest_queries);
+  if (liveGuest === desired) {
+    return { botInfo: initial, updated: false, guestSettingsWarning: null };
   }
 
-  await bot.api.setMySettings({
-    can_join_groups: true,
-    can_read_all_group_messages: true,
-  });
+  try {
+    await bot.api.setMySettings({ supports_guest_queries: desired });
+  } catch (error) {
+    const warning = formatGuestSettingsError(error, desired);
+    logErr(
+      options?.logger,
+      "warn",
+      "guest_settings_sync_failed",
+      "Failed to sync Telegram Guest Mode setting:",
+      error,
+      { desiredGuestQueries: desired, liveGuestQueries: liveGuest },
+    );
+    return {
+      botInfo: initial,
+      updated: false,
+      guestSettingsWarning: warning,
+    };
+  }
 
   const botInfo = await bot.api.getMe();
-  return { botInfo, updated: true };
+  return { botInfo, updated: true, guestSettingsWarning: null };
+}
+
+export async function ensureGroupBotSettings(
+  bot: Bot,
+  options?: EnsureBotSettingsOptions,
+): Promise<EnsureBotSettingsResult> {
+  const initial = await bot.api.getMe();
+  let groupUpdated = false;
+  let guestUpdated = false;
+  let guestSettingsWarning: string | null = null;
+
+  if (!initial.can_join_groups || !initial.can_read_all_group_messages) {
+    await bot.api.setMySettings({
+      can_join_groups: true,
+      can_read_all_group_messages: true,
+    });
+    groupUpdated = true;
+  }
+
+  const desiredGuest = options?.desiredGuestQueries;
+  if (desiredGuest !== undefined) {
+    const liveGuest = Boolean(initial.supports_guest_queries);
+    if (desiredGuest !== liveGuest) {
+      if (!desiredGuest && !options?.allowDisableGuestQueries) {
+        guestSettingsWarning = GUEST_TELEGRAM_ENABLED_LOCAL_DISABLED_NOTICE;
+      } else {
+        try {
+          await bot.api.setMySettings({ supports_guest_queries: desiredGuest });
+          guestUpdated = true;
+        } catch (error) {
+          guestSettingsWarning = formatGuestSettingsError(error, desiredGuest);
+          logErr(
+            options?.logger,
+            "warn",
+            "guest_settings_sync_failed",
+            "Failed to sync Telegram Guest Mode setting:",
+            error,
+            { desiredGuestQueries: desiredGuest, liveGuestQueries: liveGuest },
+          );
+        }
+      }
+    }
+  }
+
+  const botInfo =
+    groupUpdated || guestUpdated ? await bot.api.getMe() : initial;
+  return {
+    botInfo,
+    updated: groupUpdated || guestUpdated,
+    groupUpdated,
+    guestUpdated,
+    guestSettingsWarning,
+  };
 }
 
 type SentTelegramMessage = Message.RichMessageMessage | Message.TextMessage;
@@ -2668,7 +2829,7 @@ function persistAssistantEvent(
     replyToMessageId: params.replyToMessageId ?? undefined,
   });
   params.onPersisted?.();
-  if (event.inserted) {
+  if (event.inserted && !isGuestThreadKey(params.threadKey)) {
     const epoch = runtime.store.getThreadEpoch(params.threadKey);
     ensureProactiveWindowHydrated(runtime, params.threadKey, epoch, {
       botId: params.botId,
@@ -2858,6 +3019,7 @@ function buildToolExecutionContext(
     threadKey: string;
     chatId: number;
     topicId: number | null;
+    isGuest?: boolean | undefined;
     messageId: number;
     senderId: number | undefined;
     senderName: string | undefined;
@@ -2868,6 +3030,7 @@ function buildToolExecutionContext(
     threadKey: params.threadKey,
     chatId: params.chatId,
     topicId: params.topicId,
+    ...(params.isGuest ? { isGuest: true } : {}),
     messageId: params.messageId,
     ...(params.senderId !== undefined ? { senderId: params.senderId } : {}),
     ...(params.senderName !== undefined
@@ -3738,6 +3901,7 @@ function ingestUserMessageEvent(
     skipIfEmpty?: boolean | undefined;
     isTrigger?: boolean | undefined;
     triggerGroup?: string | undefined;
+    maxReplyExcerptChars?: number | undefined;
   },
 ) {
   const mediaCues = formatMediaCues(params.media, params.albumProgress);
@@ -3804,6 +3968,8 @@ function ingestUserMessageEvent(
   }
 
   const attachmentsToStore = [...primaryAttachments, ...ref.attachments];
+  const telegramMessageId =
+    params.message.message_id > 0 ? params.message.message_id : undefined;
   const { inserted, seq } = runtime.store.appendEvent({
     threadKey: params.threadKey,
     kind: "message",
@@ -3813,9 +3979,12 @@ function ingestUserMessageEvent(
       body,
       params.senderName,
       params.botInfo,
-      { trailingColonWhenEmpty: voices.length > 0 },
+      {
+        trailingColonWhenEmpty: voices.length > 0,
+        maxReplyExcerptChars: params.maxReplyExcerptChars,
+      },
     ),
-    telegramMessageId: params.message.message_id,
+    telegramMessageId,
     replyToMessageId: params.replyToMessageId,
     senderId: resolveVerifiedSenderUserId(params.message),
     senderName: params.senderName,
@@ -4976,6 +5145,583 @@ function extractNonAlbumMedia(
   });
 }
 
+function hasSupportedGuestContent(
+  message: Message,
+  trimmedText: string,
+  primaryVoice: ExtractedVoiceMetadata | null,
+  media: ExtractedMediaResult,
+  mediaOptions: {
+    maxImageBytes: number | undefined;
+    maxPhotoDimension: number | undefined;
+  },
+): boolean {
+  if (
+    trimmedText.length > 0 ||
+    primaryVoice !== null ||
+    media.attachments.length > 0 ||
+    media.placeholders.length > 0 ||
+    getQuoteText(message.quote).length > 0
+  ) {
+    return true;
+  }
+
+  const replyTo = getValidReplyTarget(message);
+  if (replyTo) {
+    if (
+      getMessageText(replyTo).trim().length > 0 ||
+      extractVoiceMetadata(replyTo) !== null
+    ) {
+      return true;
+    }
+    const refMedia = extractReferencedImage(replyTo, mediaOptions);
+    if (refMedia.attachments.length > 0 || refMedia.placeholders.length > 0) {
+      return true;
+    }
+  }
+
+  if (message.external_reply) {
+    if (extractVoiceMetadata(message.external_reply) !== null) {
+      return true;
+    }
+    const extMedia = extractReferencedImage(
+      message.external_reply,
+      mediaOptions,
+    );
+    if (extMedia.attachments.length > 0 || extMedia.placeholders.length > 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+interface GuestTurnInput {
+  ctx: Context;
+  message: Message;
+  threadKey: string;
+  inlineMessageId: string;
+  senderId: number | undefined;
+  senderName: string;
+  chatTitle: string | undefined;
+  text: string;
+  trimmedText: string;
+  primaryVoice: ExtractedVoiceMetadata | null;
+  media: ExtractedMediaResult;
+  replyToMessageId: number | undefined;
+  karmaTone: KarmaToneGuidance | undefined;
+}
+
+async function runGuestTurn(
+  runtime: BotRuntime,
+  input: GuestTurnInput,
+): Promise<void> {
+  const {
+    ctx,
+    message,
+    threadKey,
+    inlineMessageId,
+    senderId,
+    senderName,
+    chatTitle,
+    text,
+    trimmedText,
+    primaryVoice,
+    media,
+    replyToMessageId,
+    karmaTone,
+  } = input;
+
+  const collector = createReplyTelemetryCollector({ threadKey });
+  let currentStage: ReplyFailedStage = "unknown";
+  let turnOutcome: ReplyOutcome = "ok";
+  let turnFailure: { stage: ReplyFailedStage; error: unknown } | undefined;
+  let placeholderUpdated = false;
+
+  const measureTelegramSend = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const sendStart = collector.now();
+    try {
+      return await fn();
+    } finally {
+      collector.addTelegramSendMs(collector.now() - sendStart);
+    }
+  };
+
+  const editGuestPlainText = async (rawText: string): Promise<void> => {
+    const plain =
+      truncatePlainTextMessage(rawText, MAX_PLAIN_MESSAGE_CHARS) ||
+      EMPTY_RESPONSE_MESSAGE;
+    await measureTelegramSend(() =>
+      runtime.bot.api.editMessageTextInline(inlineMessageId, plain),
+    );
+    placeholderUpdated = true;
+  };
+
+  const prefixRollback = createPrefixRollbackGuard(runtime, threadKey);
+
+  try {
+    const mediaOptions = getExtractMediaOptions(runtime.options);
+    const triggerGroup = `guest:${crypto.randomUUID()}`;
+    const ingested = ingestUserMessageEvent(runtime, {
+      threadKey,
+      message,
+      text,
+      senderName,
+      chatTitle,
+      botInfo: ctx.me,
+      replyToMessageId,
+      media,
+      mediaOptions,
+      primaryVoice,
+      isTrigger: true,
+      triggerGroup,
+      maxReplyExcerptChars: MAX_GUEST_REPLY_EXCERPT_CHARS,
+    });
+
+    const prep = createEmptyUnpreparedBatch();
+    const resolvedDeferredVoices = new Map<number, StoredVoice>();
+    const allDeferredReplies: PendingDeferredReply[] = [];
+    const allDeferredVoiceReplies: PendingDeferredVoiceReply[] = [];
+    const allPinnedEventSeqs = new Set<number>();
+    const allPinnedReplyToMessageIds = new Set<number>();
+
+    if (ingested.inserted && ingested.seq !== null) {
+      prep.triggerEventSeqs.add(ingested.seq);
+      prep.karmaExcludedSeqs.add(ingested.seq);
+      allPinnedEventSeqs.add(ingested.seq);
+      if (replyToMessageId !== undefined) {
+        allPinnedReplyToMessageIds.add(replyToMessageId);
+        prep.replyToMessageIds.add(replyToMessageId);
+      }
+      if (ingested.deferredReply) {
+        const pending = { eventSeq: ingested.seq, ...ingested.deferredReply };
+        allDeferredReplies.push(pending);
+        prep.deferredReplies.push(pending);
+      }
+      if (ingested.deferredVoiceReply) {
+        const pending = {
+          eventSeq: ingested.seq,
+          ...ingested.deferredVoiceReply,
+        };
+        allDeferredVoiceReplies.push(pending);
+        prep.deferredVoiceReplies.push(pending);
+      }
+      prep.createdAtMs = message.date * 1000;
+      const karmaText = formatKarmaTriggerText(media, trimmedText);
+      if (karmaText.trim().length > 0) {
+        prep.rawTriggerTexts.push(karmaText);
+      }
+      prep.karmaTelegramMessageId =
+        message.message_id > 0 ? message.message_id : undefined;
+      prep.karmaSenderId = senderId;
+      prep.karmaSenderName = senderName;
+      prep.karmaBotUsername = ctx.me.username;
+
+      if (prep.deferredVoiceReplies.length > 0) {
+        snapshotActiveDeferredVoices(
+          runtime,
+          threadKey,
+          prep.deferredVoiceReplies,
+          resolvedDeferredVoices,
+        );
+      }
+    }
+
+    currentStage = "voice";
+    const voiceStartedAt = collector.now();
+    try {
+      collector.recordVoice(
+        await resolveVoicesForTrigger(runtime, {
+          threadKey,
+          prep,
+          resolvedDeferredVoices,
+          includePassiveLookback: false,
+          now: () => collector.now(),
+        }),
+      );
+    } catch (error) {
+      collector.recordVoice({
+        durationMs: Math.max(0, collector.now() - voiceStartedAt),
+        candidateCount: 0,
+        transcribedCount: 0,
+        cacheHitCount: 0,
+        failedCount: 0,
+      });
+      logErr(
+        runtime.options.logger,
+        "warn",
+        "voice_resolution_failed",
+        "Failed to resolve guest voice messages:",
+        error,
+        { threadKey },
+      );
+    }
+    snapshotActiveDeferredVoices(
+      runtime,
+      threadKey,
+      prep.deferredVoiceReplies,
+      resolvedDeferredVoices,
+    );
+    scheduleBatchKarmaEvaluation(runtime, threadKey, prep);
+
+    currentStage = "compaction";
+    const compactionStart = collector.now();
+    try {
+      const { reason } = await compactThreadIfNeeded(
+        runtime.store,
+        runtime.agent,
+        threadKey,
+        { thresholdRatio: DEFAULT_EMERGENCY_COMPACTION_THRESHOLD_RATIO },
+      );
+      collector.recordCompaction({
+        durationMs: Math.max(0, collector.now() - compactionStart),
+        ran: reason !== "within-budget",
+        outcome: reason as CompactionOutcome,
+      });
+      if (reason === "compacted") {
+        runtime.backgroundCompaction.recordSuccess(threadKey);
+      } else if (reason === "empty-summary") {
+        runtime.backgroundCompaction.recordFailure(threadKey);
+      }
+    } catch (error) {
+      collector.recordCompaction({
+        durationMs: Math.max(0, collector.now() - compactionStart),
+        ran: true,
+        outcome: "failed",
+      });
+      runtime.backgroundCompaction.recordFailure(threadKey);
+      logErr(
+        runtime.options.logger,
+        "warn",
+        "compaction_failed",
+        "Failed to compact guest thread context:",
+        error,
+        { threadKey },
+      );
+    }
+
+    reattachEvictedDeferredMedia(
+      runtime,
+      threadKey,
+      allDeferredVoiceReplies,
+      resolvedDeferredVoices,
+      allDeferredReplies,
+      new Set(),
+    );
+
+    currentStage = "media";
+    const snapshot = runtime.store.getPromptSnapshot(threadKey);
+    const snapshotMaxSeq = runtime.store.getMaxActiveEventSeq(threadKey);
+    if (snapshotMaxSeq !== null) {
+      runtime.activePromptSnapshotMaxSeq.set(threadKey, snapshotMaxSeq);
+    } else {
+      runtime.activePromptSnapshotMaxSeq.delete(threadKey);
+    }
+    let pendingPrefixCommit: (() => void) | undefined;
+    const messages = applyKarmaToneGuidance(
+      await resolveMediaWithTelemetry(runtime, collector, {
+        threadKey,
+        snapshotEpoch: snapshot.epoch,
+        messages: snapshot.messages,
+        pinnedTelegramMessageIds: allPinnedReplyToMessageIds,
+        pinnedEventSeqs: allPinnedEventSeqs,
+        onPrefixCommit: (commit) => {
+          pendingPrefixCommit = commit;
+        },
+      }),
+      karmaTone,
+    );
+    const appliedWarnGuidance = Boolean(
+      karmaTone?.coolTone &&
+      karmaTone.shouldWarnOnce &&
+      messages.at(-1)?.role === "user",
+    );
+
+    const { chatId, topicId } = parseThreadKey(threadKey);
+    const toolContext = buildToolExecutionContext(runtime, {
+      threadKey,
+      chatId,
+      topicId,
+      isGuest: true,
+      messageId: message.message_id,
+      senderId,
+      senderName,
+    });
+
+    prefixRollback.captureAndCommit(snapshot.epoch, pendingPrefixCommit);
+
+    currentStage = "llm";
+    let answer: string | undefined;
+    let replyFailed = false;
+    let agentFailedStage: "tool_resolve" | "llm" | undefined;
+    try {
+      answer = await runtime.agent.reply({
+        sessionId: `tg:${threadKey}`,
+        cacheKey: `tg:${threadKey}:e${snapshot.epoch}`,
+        messages,
+        botUsername: ctx.me.username,
+        isGuest: true,
+        toolContext,
+        onTelemetry: (telemetry) => {
+          agentFailedStage = telemetry.failedStage;
+          collector.recordAgentTelemetry(telemetry);
+        },
+      });
+    } catch (error) {
+      if (error instanceof PromptPrefixMutationError) throw error;
+      replyFailed = true;
+      turnOutcome = "failed";
+      turnFailure = { stage: agentFailedStage ?? "llm", error };
+    }
+
+    currentStage = "telegram_send";
+    if (replyFailed) {
+      await editGuestPlainText(ERROR_MESSAGE);
+      return;
+    }
+    if (!answer || !answer.trim()) {
+      turnOutcome = "empty";
+      await editGuestPlainText(EMPTY_RESPONSE_MESSAGE);
+      return;
+    }
+
+    const richMarkdown = prepareSingleRichMessage(answer);
+    if (!richMarkdown) {
+      const plain = truncatePlainTextMessage(answer, MAX_PLAIN_MESSAGE_CHARS);
+      if (!plain) {
+        turnOutcome = "empty";
+        await editGuestPlainText(EMPTY_RESPONSE_MESSAGE);
+        return;
+      }
+      await measureTelegramSend(() =>
+        runtime.bot.api.editMessageTextInline(inlineMessageId, plain),
+      );
+      placeholderUpdated = true;
+    } else {
+      try {
+        await measureTelegramSend(() =>
+          runtime.bot.api.editMessageTextInline(inlineMessageId, {
+            markdown: richMarkdown,
+          }),
+        );
+        placeholderUpdated = true;
+      } catch (error) {
+        if (!(error instanceof GrammyError && error.error_code === 400)) {
+          throw error;
+        }
+        const details: LogFields = {
+          threadKey,
+          errorCode: error.error_code,
+          description: error.description,
+        };
+        logWithFallback(
+          runtime.options.logger,
+          "warn",
+          "guest_rich_message_fallback",
+          details,
+          "Guest rich message rejected, falling back to plain text:",
+          details,
+        );
+        await editGuestPlainText(answer);
+      }
+    }
+
+    const assistantEvent = persistAssistantEvent(runtime, {
+      threadKey,
+      content: answer,
+      sentMessage: undefined,
+      botId: ctx.me.id,
+      replyToMessageId,
+      onPersisted: () => {
+        prefixRollback.markPersisted();
+      },
+    });
+
+    if (runtime.options.karmaStore && karmaTone) {
+      runtime.options.karmaStore.markReplySent(
+        karmaTone.senderId,
+        toKarmaPolicy(runtime.options.settingsStore?.get()),
+        {
+          warned: appliedWarnGuidance,
+          inCooldown: karmaTone.inCooldown,
+          senderName: karmaTone.senderName,
+        },
+        runtime.options.karmaNowMs?.(),
+      );
+    }
+
+    if (assistantEvent.inserted && assistantEvent.seq !== null) {
+      collector.recordBackgroundCompactionScheduled(
+        runtime.backgroundCompaction.schedule(threadKey, assistantEvent.seq),
+      );
+    }
+  } catch (error) {
+    if (turnFailure === undefined) {
+      turnOutcome = "failed";
+      turnFailure = { stage: currentStage, error };
+    }
+    if (!placeholderUpdated) {
+      try {
+        await editGuestPlainText(ERROR_MESSAGE);
+      } catch (editError) {
+        logErr(
+          runtime.options.logger,
+          "warn",
+          "guest_error_fallback_edit_failed",
+          "Failed to update guest placeholder after error:",
+          editError,
+          { threadKey },
+        );
+      }
+    }
+    throw error;
+  } finally {
+    runtime.activePromptSnapshotMaxSeq.delete(threadKey);
+    prefixRollback.rollbackIfNeeded();
+    const snapshot = collector.finalize({
+      outcome: turnOutcome,
+      ...(turnFailure !== undefined ? { failedStage: turnFailure.stage } : {}),
+    });
+    if (turnOutcome === "failed") {
+      logWithFallback(
+        runtime.options.logger,
+        "error",
+        "reply_failed",
+        formatReplyLogFields(snapshot, {
+          error: turnFailure?.error,
+          secrets: [runtime.botToken],
+        }),
+        "Failed to generate guest agent response:",
+        sanitizeReplyErrorMessage(turnFailure?.error, [runtime.botToken]),
+      );
+    } else {
+      runtime.options.logger?.info(
+        "reply_completed",
+        formatReplyLogFields(snapshot),
+      );
+    }
+  }
+}
+
+async function handleGuestMessage(
+  runtime: BotRuntime,
+  ctx: Context & { guestMessage: Message },
+): Promise<void> {
+  const message = ctx.guestMessage;
+  if (message.from?.id === ctx.me.id) return;
+
+  const guestQueryId = message.guest_query_id?.trim();
+  if (!guestQueryId) return;
+
+  if (!isGuestModeEnabled(runtime.options)) return;
+  if (!areRepliesEnabled(runtime.options)) return;
+  if (!isGuestReplyAllowed(runtime.options.settingsStore?.get(), message)) {
+    return;
+  }
+
+  const threadKey = getGuestThreadKey(message);
+  if (!threadKey) return;
+
+  const text = getMessageText(message);
+  const trimmedText = text.trim();
+  const primaryVoice = extractVoiceMetadata(message);
+  const media = extractNonAlbumMedia(
+    runtime.options,
+    message,
+    trimmedText,
+    primaryVoice,
+  );
+  const mediaOptions = getExtractMediaOptions(runtime.options);
+  if (
+    !hasSupportedGuestContent(
+      message,
+      trimmedText,
+      primaryVoice,
+      media,
+      mediaOptions,
+    )
+  ) {
+    return;
+  }
+
+  const senderId = resolveVerifiedSenderUserId(message);
+  const senderName = formatSenderName(message.from, message.sender_chat);
+  const karmaGate = evaluateKarmaGate(runtime, {
+    threadKey,
+    senderId,
+    senderName,
+  });
+  if (!karmaGate.allowed) return;
+
+  const queryResultId = `g_${crypto.randomUUID().replaceAll("-", "")}`;
+  let inlineMessageId: string;
+  try {
+    const sentGuest = await runtime.bot.api.answerGuestQuery(guestQueryId, {
+      type: "article",
+      id: queryResultId,
+      title: "Thinking…",
+      input_message_content: {
+        message_text: "…",
+      },
+    });
+    inlineMessageId = sentGuest.inline_message_id;
+  } catch (error) {
+    logErr(
+      runtime.options.logger,
+      "warn",
+      "guest_answer_query_failed",
+      "Failed to acknowledge guest query:",
+      error,
+      { threadKey },
+    );
+    return;
+  }
+  if (!inlineMessageId) {
+    runtime.options.logger?.warn("guest_answer_query_missing_inline_id", {
+      threadKey,
+    });
+    return;
+  }
+
+  const chatTitle = formatGuestChatTitle(message);
+  const replyToMessageId = getValidReplyTarget(message)?.message_id;
+
+  const run = runtime.trackTask(
+    runtime.withThreadLock(threadKey, () =>
+      runGuestTurn(runtime, {
+        ctx,
+        message,
+        threadKey,
+        inlineMessageId,
+        senderId,
+        senderName,
+        chatTitle,
+        text,
+        trimmedText,
+        primaryVoice,
+        media,
+        replyToMessageId,
+        karmaTone: karmaGate.karmaTone,
+      }),
+    ),
+  );
+
+  if (runtime.shouldDetachUpdates()) {
+    void run.catch((error) => {
+      logErr(
+        runtime.options.logger,
+        "error",
+        "guest_update_failed",
+        `Failed to process guest update on thread ${threadKey}:`,
+        error,
+        { threadKey },
+      );
+    });
+    return;
+  }
+
+  await run;
+}
+
 async function handleIncomingMessage(
   runtime: BotRuntime,
   ctx: Context & { message: Message },
@@ -5440,6 +6186,7 @@ export function createBot(
     ],
     (ctx) => handleEditedMessage(runtime, ctx),
   );
+  bot.on("guest_message", (ctx) => handleGuestMessage(runtime, ctx));
   bot.catch((error) => {
     logWithFallback(
       options.logger,
