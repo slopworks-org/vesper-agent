@@ -141,7 +141,8 @@ describe("ReminderStore", () => {
       expect(store.claimDue(tick(), 10)).toEqual([]);
 
       // Mark r1 sent, leave r2 stuck in sending
-      store.markSent(r1.id, tick());
+      const r1Claim = claimed[0]!;
+      store.markSent(r1.id, r1Claim.claimToken, tick());
       expect(store.getById(r1.id)).toMatchObject({
         status: "sent",
         deliveredAt: tick(),
@@ -153,31 +154,36 @@ describe("ReminderStore", () => {
       expect(store.recoverStaleSending(tick() - 30_000)).toBe(1);
       expect(store.getById(r2.id)?.status).toBe("pending");
 
-      // Re-claim and mark failed / cancelled
-      expect(store.claimDue(tick(), 10).map((r) => r.id)).toEqual([r2.id]);
-      store.markFailed(r2.id, "Telegram 403 forbidden");
+      // Re-claim and mark failed
+      const [reclaimedR2] = store.claimDue(tick(), 10);
+      expect(reclaimedR2?.id).toBe(r2.id);
+      store.markFailed(
+        r2.id,
+        reclaimedR2!.claimToken,
+        "Telegram 403 forbidden",
+      );
       expect(store.getById(r2.id)).toMatchObject({
         status: "failed",
         errorMessage: "Telegram 403 forbidden",
       });
 
-      store.markCancelled(r3.id, "Chat no longer allowed");
-      expect(store.getById(r3.id)).toMatchObject({
-        status: "cancelled",
-        errorMessage: "Chat no longer allowed",
+      // Pending reminder uses cancel()
+      expect(store.cancel(r3.id, { allowAnyUser: true })).toEqual({
+        cancelled: true,
       });
+      expect(store.getById(r3.id)?.status).toBe("cancelled");
     });
   });
 
-  test("fences sending transitions with claimToken and refuses un-fenced cancel on terminal rows", () => {
+  test("fences sending transitions with required claimToken", () => {
     withStore((store, tick, add) => {
       const chat = { threadKey: "-1:0", chatId: -1 };
       const r1 = add("Lease fenced", 10_000, chat);
 
       tick(15_000);
       const [firstClaim] = store.claimDue(tick(), 10);
-      expect(firstClaim?.claimToken).toBeString();
-      expect(firstClaim?.claimToken?.length).toBeGreaterThan(0);
+      expect(firstClaim).toBeDefined();
+      expect(firstClaim!.claimToken.length).toBeGreaterThan(0);
 
       // Simulate stale lease recovery + second worker re-claiming
       tick(60_000);
@@ -188,43 +194,45 @@ describe("ReminderStore", () => {
       });
 
       const [secondClaim] = store.claimDue(tick(), 10);
-      expect(secondClaim?.claimToken).toBeString();
-      expect(secondClaim?.claimToken).not.toBe(firstClaim?.claimToken);
+      expect(secondClaim).toBeDefined();
+      expect(secondClaim!.claimToken).not.toBe(firstClaim!.claimToken);
 
       // Stale worker cannot requeue, fail, cancel, or mark sent with the old token
-      expect(store.requeueSending(r1.id, firstClaim?.claimToken)).toBe(false);
+      expect(store.requeueSending(r1.id, firstClaim!.claimToken)).toBe(false);
       expect(
-        store.markFailed(r1.id, "stale error", firstClaim?.claimToken),
+        store.markFailed(r1.id, firstClaim!.claimToken, "stale error"),
       ).toBe(false);
       expect(
-        store.markCancelled(r1.id, "stale cancel", firstClaim?.claimToken),
+        store.markCancelled(r1.id, firstClaim!.claimToken, "stale cancel"),
       ).toBe(false);
-      expect(store.markSent(r1.id, tick(), firstClaim?.claimToken)).toBe(false);
+      expect(store.markSent(r1.id, firstClaim!.claimToken, tick())).toBe(false);
       expect(store.getById(r1.id)).toMatchObject({
         status: "sending",
-        claimToken: secondClaim?.claimToken,
+        claimToken: secondClaim!.claimToken,
       });
 
-      // Explicit null claimToken must NOT bypass lease fencing
-      expect(store.requeueSending(r1.id, null)).toBe(false);
-      expect(store.markSent(r1.id, tick(), null)).toBe(false);
-      expect(store.markFailed(r1.id, "null token error", null)).toBe(false);
-      expect(store.markCancelled(r1.id, "null token cancel", null)).toBe(false);
+      // Empty claimToken must NOT bypass lease fencing
+      expect(store.requeueSending(r1.id, "")).toBe(false);
+      expect(store.markSent(r1.id, "", tick())).toBe(false);
+      expect(store.markFailed(r1.id, "", "empty token error")).toBe(false);
+      expect(store.markCancelled(r1.id, "", "empty token cancel")).toBe(false);
       expect(store.getById(r1.id)).toMatchObject({
         status: "sending",
-        claimToken: secondClaim?.claimToken,
+        claimToken: secondClaim!.claimToken,
       });
 
       // Valid token succeeds and clears claimToken
-      expect(store.markSent(r1.id, tick(), secondClaim?.claimToken)).toBe(true);
+      expect(store.markSent(r1.id, secondClaim!.claimToken, tick())).toBe(true);
       expect(store.getById(r1.id)).toMatchObject({
         status: "sent",
         deliveredAt: tick(),
         claimToken: null,
       });
 
-      // Un-fenced markCancelled never overwrites already terminal rows
-      expect(store.markCancelled(r1.id, "too late")).toBe(false);
+      // Already terminal rows reject further fenced transitions
+      expect(
+        store.markCancelled(r1.id, secondClaim!.claimToken, "too late"),
+      ).toBe(false);
       expect(store.getById(r1.id)?.status).toBe("sent");
     });
   });

@@ -5,7 +5,7 @@ import { isChatAllowed } from "../access-control.ts";
 import { type Agent, getCoreSystemInstructions } from "../agent.ts";
 import { type ThreadLockRunner, toKarmaPolicy } from "../bot.ts";
 import { compactThreadIfNeeded } from "../compaction.ts";
-import { KarmaStore } from "../karma-store.ts";
+import type { KarmaStore } from "../karma-store.ts";
 import { type Logger, serializeError } from "../log.ts";
 import {
   type CreateMcpServerInput,
@@ -21,7 +21,7 @@ import type {
   ProactiveHealthStatus,
   ProactiveTriggerClient,
 } from "../proactive-trigger.ts";
-import { ReminderStore, type StoredReminder } from "../reminder-store.ts";
+import type { ReminderStore, StoredReminder } from "../reminder-store.ts";
 import type { ChatThreadStore } from "../thread-store.ts";
 import { discoverMcpTools, isMcpToolAllowed } from "../tools/mcp-client.ts";
 import { parseTmaAuthorizationHeader, verifyTelegramInitData } from "./auth.ts";
@@ -104,7 +104,7 @@ export interface AdminServerOptions {
   databasePath: string;
   store: ChatThreadStore;
   settingsStore: RuntimeSettingsStore;
-  karmaStore?: KarmaStore | undefined;
+  karmaStore: KarmaStore;
   mcpStore?: McpServerStore | undefined;
   reminderStore?: ReminderStore | undefined;
   proactiveStore?: ProactiveTriggerStore | undefined;
@@ -471,9 +471,7 @@ export async function createAdminServer(
   await getWebAssets();
 
   const startedAt = options.startedAt ?? Date.now();
-  const karmaStore =
-    options.karmaStore ??
-    new KarmaStore(options.store.getDatabase(), options.nowMs);
+  const karmaStore = options.karmaStore;
   const decisionModelCatalog =
     options.decisionModelCatalog ??
     createOpenRouterDecisionModelCatalog({

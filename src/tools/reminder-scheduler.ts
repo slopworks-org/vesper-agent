@@ -77,15 +77,15 @@ export function createReminderScheduler(
       if (decision === "cancel") {
         store.markCancelled(
           reminder.id,
-          "Cancelled by delivery policy",
           reminder.claimToken,
+          "Cancelled by delivery policy",
         );
         continue;
       }
 
       try {
         await deliver(reminder);
-        if (store.markSent(reminder.id, getNowMs(), reminder.claimToken)) {
+        if (store.markSent(reminder.id, reminder.claimToken, getNowMs())) {
           deliveredCount++;
         } else {
           logger?.warn("reminder_claim_lost", {
@@ -95,7 +95,7 @@ export function createReminderScheduler(
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        store.markFailed(reminder.id, message, reminder.claimToken);
+        store.markFailed(reminder.id, reminder.claimToken, message);
         logger?.warn("reminder_delivery_failed", {
           reminderId: reminder.id,
           chatId: reminder.chatId,

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { migrateDatabase } from "./db-migrations.ts";
 import {
   clampInt,
   normalizeOptionalText,
@@ -541,71 +542,8 @@ export class KarmaStore {
       DEFAULT_MAX_OTHER_EVAL_LOGS,
     );
 
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS user_karma (
-        user_id INTEGER PRIMARY KEY,
-        sender_name TEXT,
-        score REAL NOT NULL DEFAULT 100 CHECK(score >= 0 AND score <= 100),
-        score_updated_at INTEGER NOT NULL,
-        last_offense_at INTEGER,
-        strike_count INTEGER NOT NULL DEFAULT 0 CHECK(strike_count >= 0),
-        last_strike_at INTEGER,
-        blocked_until INTEGER,
-        permanently_blocked INTEGER NOT NULL DEFAULT 0 CHECK(permanently_blocked IN (0, 1)),
-        warning_sent INTEGER NOT NULL DEFAULT 0 CHECK(warning_sent IN (0, 1)),
-        last_cooldown_reply_at INTEGER,
-        updated_at INTEGER NOT NULL,
-        CHECK(NOT (permanently_blocked = 1 AND blocked_until IS NOT NULL))
-      );
-      CREATE TABLE IF NOT EXISTS karma_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        thread_key TEXT,
-        kind TEXT NOT NULL CHECK(kind IN ('offense', 'cliff', 'admin_adjust', 'admin_reset', 'admin_unblock')),
-        severity TEXT CHECK(severity IS NULL OR severity IN ('mild', 'moderate', 'severe')),
-        category TEXT CHECK(category IS NULL OR category IN ('insult', 'harassment', 'provocation')),
-        confidence REAL,
-        delta REAL NOT NULL,
-        score_after REAL NOT NULL CHECK(score_after >= 0 AND score_after <= 100),
-        multiplier REAL,
-        excerpt TEXT,
-        created_at INTEGER NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES user_karma(user_id) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS idx_karma_events_user_created
-        ON karma_events(user_id, created_at DESC, id DESC);
-      CREATE TABLE IF NOT EXISTS karma_evaluation_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        created_at INTEGER NOT NULL,
-        thread_key TEXT NOT NULL,
-        telegram_message_id INTEGER,
-        user_id INTEGER NOT NULL,
-        sender_name TEXT,
-        message_excerpt TEXT,
-        mode TEXT NOT NULL CHECK(mode IN ('remote', 'hybrid', 'local')),
-        sidecar_variant TEXT,
-        sidecar_confidence REAL,
-        sidecar_severity TEXT CHECK(sidecar_severity IS NULL OR sidecar_severity IN ('mild', 'moderate', 'severe')),
-        sidecar_category TEXT CHECK(sidecar_category IS NULL OR sidecar_category IN ('insult', 'harassment', 'provocation')),
-        sidecar_latency_ms INTEGER CHECK(sidecar_latency_ms IS NULL OR sidecar_latency_ms >= 0),
-        outcome TEXT NOT NULL CHECK(outcome IN ('gate_skipped', 'escalated', 'local_only', 'remote_only', 'sidecar_fallback')),
-        remote_toxic INTEGER CHECK(remote_toxic IS NULL OR remote_toxic IN (0, 1)),
-        remote_confidence REAL,
-        remote_severity TEXT CHECK(remote_severity IS NULL OR remote_severity IN ('mild', 'moderate', 'severe')),
-        remote_category TEXT CHECK(remote_category IS NULL OR remote_category IN ('insult', 'harassment', 'provocation'))
-      );
-      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_created
-        ON karma_evaluation_logs(created_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_thread_created
-        ON karma_evaluation_logs(thread_key, created_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_outcome_created
-        ON karma_evaluation_logs(outcome, created_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_non_skipped_created
-        ON karma_evaluation_logs(created_at DESC, id DESC)
-        WHERE outcome != 'gate_skipped';
-      CREATE INDEX IF NOT EXISTS idx_karma_eval_logs_summary
-        ON karma_evaluation_logs(outcome, remote_toxic);
-    `);
+    this.db.run("PRAGMA foreign_keys = ON;");
+    migrateDatabase(this.db);
 
     this.stmts = this.prepareStatements(db);
   }

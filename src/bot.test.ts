@@ -4115,6 +4115,7 @@ function makeReminder(overrides: Partial<StoredReminder> = {}): StoredReminder {
     createdAt: now - 10_000,
     updatedAt: now,
     deliveredAt: null,
+    claimToken: null,
     ...overrides,
   };
 }

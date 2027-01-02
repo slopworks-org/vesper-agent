@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { migrateDatabase } from "./db-migrations.ts";
 import type {
   ProactiveAction,
   ProactiveProbabilities,
@@ -213,44 +214,8 @@ export class ProactiveTriggerStore {
     );
     this.nowMs = options.nowMs ?? (() => Date.now());
 
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS proactive_trigger_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_key TEXT NOT NULL,
-        chat_id INTEGER NOT NULL,
-        topic_id INTEGER,
-        chat_title TEXT,
-        telegram_message_id INTEGER,
-        sender_id INTEGER,
-        sender_name TEXT,
-        message_excerpt TEXT NOT NULL,
-        action TEXT NOT NULL CHECK(action IN ('silent', 'react', 'reply_world', 'reply_memory', 'reply_social')),
-        outcome TEXT NOT NULL CHECK(outcome IN ('shadow', 'acted', 'vetoed', 'cooldown', 'silent', 'skipped', 'error')),
-        reason TEXT,
-        prob_react REAL NOT NULL,
-        prob_world REAL NOT NULL,
-        prob_memory REAL NOT NULL,
-        prob_social REAL NOT NULL,
-        latency_ms INTEGER CHECK(latency_ms IS NULL OR latency_ms >= 0),
-        model_variant TEXT,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_created
-        ON proactive_trigger_logs(created_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_thread_created
-        ON proactive_trigger_logs(thread_key, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_silent_created
-        ON proactive_trigger_logs(created_at DESC, id DESC)
-        WHERE action = 'silent' AND outcome != 'error';
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_triggered_created
-        ON proactive_trigger_logs(created_at DESC, id DESC)
-        WHERE action != 'silent' OR outcome = 'error';
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_summary
-        ON proactive_trigger_logs(created_at DESC, outcome, action);
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_acted_thread
-        ON proactive_trigger_logs(thread_key, action, created_at DESC)
-        WHERE outcome = 'acted';
-    `);
+    this.db.run("PRAGMA foreign_keys = ON;");
+    migrateDatabase(this.db);
 
     this.stmts = this.prepareStatements(db);
   }

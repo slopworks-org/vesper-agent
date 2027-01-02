@@ -221,8 +221,9 @@ describe("createReminderScheduler", () => {
           now += 10 * 60_000;
           expect(store.recoverStaleSending(now - 5 * 60_000)).toBe(1);
           const [reclaimed] = store.claimDue(now, 10);
-          expect(reclaimed?.claimToken).not.toBe(item.claimToken);
-          expect(store.markSent(item.id, now, reclaimed?.claimToken)).toBe(
+          expect(reclaimed).toBeDefined();
+          expect(reclaimed!.claimToken).not.toBe(item.claimToken);
+          expect(store.markSent(item.id, reclaimed!.claimToken, now)).toBe(
             true,
           );
         },

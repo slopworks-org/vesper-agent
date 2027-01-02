@@ -1,6 +1,7 @@
 import type { Database, Statement } from "bun:sqlite";
 import { DEFAULT_MODEL } from "../agent.ts";
 import { DEFAULT_TRANSCRIPTION_MODEL } from "../audio-transcriber.ts";
+import { migrateDatabase } from "../db-migrations.ts";
 import { runWriteTransaction } from "../sqlite-helpers.ts";
 import {
   DEFAULT_MAX_IMAGE_BYTES,
@@ -113,13 +114,8 @@ export class RuntimeSettingsStore {
     this.db = db;
     this.defaults = buildDefaults(defaultsInput);
 
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS bot_settings (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL CHECK(json_valid(value_json)),
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    this.db.run("PRAGMA foreign_keys = ON;");
+    migrateDatabase(this.db);
 
     this.selectAllStmt = this.db.prepare(
       "SELECT key, value_json FROM bot_settings",

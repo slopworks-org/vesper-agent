@@ -31,24 +31,6 @@ export function runReadTransaction<T>(db: Database, fn: () => T): T {
   return db.transaction(() => assertSyncTransactionResult(fn()))();
 }
 
-export function ensureColumns(
-  db: Database,
-  table: string,
-  columns: readonly { name: string; definition: string }[],
-): void {
-  const existing = new Set(
-    db
-      .prepare<{ name: string }, []>(`PRAGMA table_info(${table})`)
-      .all()
-      .map((col) => col.name),
-  );
-  for (const { name, definition } of columns) {
-    if (!existing.has(name)) {
-      db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition};`);
-    }
-  }
-}
-
 export function normalizeOptionalText(
   value: string | null | undefined,
 ): string | null {

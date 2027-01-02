@@ -4,6 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RuntimeSettingsStore } from "./admin/settings-store.ts";
+import { LATEST_SCHEMA_VERSION, migrateDatabase } from "./db-migrations.ts";
 import { DEFAULT_KARMA_POLICY, KarmaStore } from "./karma-store.ts";
 import { McpServerStore } from "./mcp-store.ts";
 import { ProactiveTriggerStore } from "./proactive-store.ts";
@@ -103,16 +104,21 @@ describe("DB invariants", () => {
     });
   });
 
-  test("every user table has a PRIMARY KEY and every FK has ON DELETE action plus non-partial covering index", () => {
+  test("every user table has a PRIMARY KEY, is STRICT, sets user_version, and every FK has ON DELETE action plus non-partial covering index", () => {
     const stores = initAllStores();
     try {
       const { db } = stores;
-      const tables = db
-        .query<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      expect(
+        db.query<{ user_version: number }, []>("PRAGMA user_version;").get()
+          ?.user_version,
+      ).toBe(LATEST_SCHEMA_VERSION);
+
+      const tableRows = db
+        .query<{ name: string; sql: string }, []>(
+          "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
         )
-        .all()
-        .map((r) => r.name);
+        .all();
+      const tables = tableRows.map((r) => r.name);
 
       expect(tables).toEqual(
         expect.arrayContaining([
@@ -130,6 +136,20 @@ describe("DB invariants", () => {
           "user_karma",
         ]),
       );
+
+      for (const row of tableRows) {
+        expect(
+          /\bSTRICT\s*$/i.test(row.sql),
+          `Table ${row.name} must be declared STRICT`,
+        ).toBe(true);
+      }
+
+      // Verify SQLite actually enforces STRICT storage typing
+      expect(() =>
+        db.run(
+          "INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at) VALUES ('strict-test', 'not-a-number', 1, 100)",
+        ),
+      ).toThrow(/cannot store TEXT value in INTEGER column/i);
 
       for (const table of tables) {
         const cols = db
@@ -260,7 +280,7 @@ describe("DB invariants", () => {
         ],
       });
 
-      stores.threadStore.appendEvent({
+      const clearEv = stores.threadStore.appendEvent({
         threadKey: "-1002",
         kind: "message",
         role: "user",
@@ -268,7 +288,27 @@ describe("DB invariants", () => {
         telegramMessageId: 1,
         createdAt: now,
       });
+      stores.threadStore.attachToEvent(clearEv.seq!, [
+        { kind: "photo", fileId: "cf1", fileUniqueId: "cu1" },
+      ]);
+      stores.threadStore.attachVoicesToEvent(clearEv.seq!, [
+        { fileId: "cv1", fileUniqueId: "cvu1", duration: 3 },
+      ]);
       expect(stores.threadStore.clearThread("-1002").cleared).toBe(true);
+      expect(
+        stores.db
+          .query<{ count: number }, [number]>(
+            "SELECT COUNT(*) AS count FROM chat_event_attachments WHERE event_seq = ?",
+          )
+          .get(clearEv.seq!)?.count,
+      ).toBe(0);
+      expect(
+        stores.db
+          .query<{ count: number }, []>(
+            "SELECT COUNT(*) AS count FROM chat_event_voices WHERE thread_key = '-1002'",
+          )
+          .get()?.count,
+      ).toBe(0);
 
       const r1 = stores.reminderStore.create({
         threadKey: "-1001",
@@ -279,7 +319,7 @@ describe("DB invariants", () => {
       const claimed = stores.reminderStore.claimDue(now, 10);
       expect(claimed).toHaveLength(1);
       expect(
-        stores.reminderStore.markSent(r1.id, now, claimed[0]!.claimToken),
+        stores.reminderStore.markSent(r1.id, claimed[0]!.claimToken, now),
       ).toBe(true);
       const r2 = stores.reminderStore.create({
         threadKey: "-1001",
@@ -530,7 +570,7 @@ describe("DB invariants", () => {
     });
   });
 
-  test("source hygiene: zero INSERT OR REPLACE / REPLACE INTO and zero raw .transaction( outside sqlite-helpers.ts", () => {
+  test("source hygiene: zero INSERT OR REPLACE / REPLACE INTO, zero raw .transaction( outside sqlite-helpers.ts, zero CREATE TABLE outside db-migrations.ts, zero ensureColumns", () => {
     const srcDir = join(import.meta.dir);
     const files = collectSourceFiles(srcDir);
     expect(files.length).toBeGreaterThan(10);
@@ -538,6 +578,7 @@ describe("DB invariants", () => {
     for (const filePath of files) {
       const content = readFileSync(filePath, "utf8");
       const isSqliteHelpers = filePath === join(srcDir, "sqlite-helpers.ts");
+      const isDbMigrations = filePath === join(srcDir, "db-migrations.ts");
 
       expect(
         /\bINSERT\s+OR\s+REPLACE\b/i.test(content),
@@ -547,10 +588,20 @@ describe("DB invariants", () => {
         /\bREPLACE\s+INTO\b/i.test(content),
         `Forbidden REPLACE INTO in ${filePath}`,
       ).toBe(false);
+      expect(
+        /\bensureColumns\b/.test(content),
+        `Forbidden legacy ensureColumns in ${filePath}`,
+      ).toBe(false);
       if (!isSqliteHelpers) {
         expect(
           /\.transaction\s*\(/.test(content),
           `Raw .transaction( call found outside src/sqlite-helpers.ts in ${filePath}`,
+        ).toBe(false);
+      }
+      if (!isDbMigrations) {
+        expect(
+          /\bCREATE\s+TABLE\b/i.test(content),
+          `Scattered CREATE TABLE DDL found outside src/db-migrations.ts in ${filePath}`,
         ).toBe(false);
       }
     }
@@ -891,12 +942,12 @@ describe("DB invariants", () => {
     }
   });
 
-  test("upgrades a legacy pre-constraint SQLite database seamlessly without data loss", () => {
+  test("upgrades a messy v0 SQLite database to STRICT v1 schema without data loss and enforces live constraints", () => {
     withTempDir((dir) => {
       const dbPath = join(dir, "legacy.sqlite");
       const now = 1_750_000_000_000;
 
-      // Seed legacy schema without claim_token or new CHECKs/FKs
+      // Seed legacy v0 schema (user_version = 0, non-STRICT, missing legacy columns, no CHECKs/FKs)
       const legacyDb = new Database(dbPath);
       legacyDb.run(`
         CREATE TABLE chat_threads (
@@ -915,7 +966,22 @@ describe("DB invariants", () => {
           reply_to_message_id INTEGER,
           sender_id INTEGER,
           sender_name TEXT,
-          created_at INTEGER NOT NULL
+          created_at INTEGER
+        );
+        CREATE TABLE chat_event_attachments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_seq INTEGER NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          kind TEXT NOT NULL,
+          file_id TEXT NOT NULL,
+          file_unique_id TEXT NOT NULL,
+          mime_type TEXT,
+          file_name TEXT,
+          width INTEGER,
+          height INTEGER,
+          file_size INTEGER,
+          has_spoiler INTEGER NOT NULL DEFAULT 0,
+          media_group_id TEXT
         );
         CREATE TABLE reminders (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -981,6 +1047,17 @@ describe("DB invariants", () => {
           remote_severity TEXT,
           remote_category TEXT
         );
+        CREATE TABLE chat_compactions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          thread_key TEXT NOT NULL,
+          tier INTEGER NOT NULL,
+          seq_from INTEGER NOT NULL,
+          seq_to INTEGER NOT NULL,
+          content TEXT NOT NULL,
+          created_epoch INTEGER NOT NULL,
+          superseded_epoch INTEGER,
+          created_at INTEGER NOT NULL
+        );
         CREATE TABLE proactive_trigger_logs (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           thread_key TEXT NOT NULL,
@@ -1029,9 +1106,61 @@ describe("DB invariants", () => {
         "INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at) VALUES ('-1001', 1, 1, ?)",
         [now],
       );
+      // Dirty TEXT values in integer columns ('abc', '-5')
+      legacyDb.run(
+        "INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at) VALUES ('-dirty', 'abc', '-5', ?)",
+        [now],
+      );
       legacyDb.run(
         "INSERT INTO chat_events (thread_key, kind, role, content, created_at) VALUES ('-1001', 'message', 'user', 'legacy msg', ?)",
         [now],
+      );
+      // Duplicate (thread_key, telegram_message_id) message rows (keep earliest seq)
+      legacyDb.run(
+        "INSERT INTO chat_events (thread_key, kind, role, content, telegram_message_id, created_at) VALUES ('-1001', 'message', 'user', 'dup first', 77, ?)",
+        [now],
+      );
+      legacyDb.run(
+        "INSERT INTO chat_events (thread_key, kind, role, content, telegram_message_id, created_at) VALUES ('-1001', 'message', 'user', 'dup second', 77, ?)",
+        [now + 1],
+      );
+      // Valid orphan event with NULL created_at -> backfills thread with updated_at = 0
+      legacyDb.run(
+        "INSERT INTO chat_events (thread_key, kind, role, content, created_at) VALUES ('-orphan-ok', 'message', 'user', 'orphan msg', NULL)",
+      );
+      // Invalid kind orphan event -> must NOT create a phantom thread
+      legacyDb.run(
+        "INSERT INTO chat_events (thread_key, kind, role, content, created_at) VALUES ('-phantom-bad', 'bogus_kind', 'user', 'drop me', ?)",
+        [now],
+      );
+      // Duplicate active tier-2 chat_compactions rows (keep earliest seq_from active)
+      legacyDb.run(
+        "INSERT INTO chat_compactions (thread_key, tier, seq_from, seq_to, content, created_epoch, superseded_epoch, created_at) VALUES ('-1001', 2, 1, 2, 'archive first', 2, NULL, ?)",
+        [now],
+      );
+      legacyDb.run(
+        "INSERT INTO chat_compactions (thread_key, tier, seq_from, seq_to, content, created_epoch, superseded_epoch, created_at) VALUES ('-1001', 2, 5, 3, 'archive dup', 'abc', NULL, ?)",
+        [now + 1],
+      );
+      // Simulate high-water mark after prior cleared threads
+      legacyDb.run(
+        "UPDATE sqlite_sequence SET seq = 50 WHERE name = 'chat_events'",
+      );
+      // Orphan attachment row whose event_seq does not exist
+      legacyDb.run(
+        "INSERT INTO chat_event_attachments (event_seq, kind, file_id, file_unique_id) VALUES (9999, 'photo', 'orphan', 'orphan-u')",
+      );
+      // Valid attachment on existing event seq=1 with dirty negative text sort_order
+      legacyDb.run(
+        "INSERT INTO chat_event_attachments (event_seq, sort_order, kind, file_id, file_unique_id) VALUES (1, '-5', 'photo', 'valid', 'valid-u')",
+      );
+      legacyDb.run(
+        "INSERT INTO proactive_trigger_logs (thread_key, chat_id, message_excerpt, action, outcome, prob_react, prob_world, prob_memory, prob_social, latency_ms, created_at) VALUES ('-1001', -1001, 'dirty lat', 'silent', 'silent', 0, 0, 0, 0, '-5', ?)",
+        [now],
+      );
+      legacyDb.run(
+        "INSERT INTO mcp_servers (id, name, url, timeout_ms, created_at, updated_at) VALUES ('dirty-mcp', 'Dirty', 'https://example.com/mcp', 'abc', ?, ?)",
+        [now, now],
       );
       legacyDb.run(
         "INSERT INTO reminders (thread_key, chat_id, message, due_at, status, created_at, updated_at) VALUES ('-1001', -1001, 'legacy reminder', ?, 'pending', ?, ?)",
@@ -1041,15 +1170,166 @@ describe("DB invariants", () => {
         "INSERT INTO reminders (thread_key, chat_id, message, due_at, status, created_at, updated_at) VALUES ('-1001', -1001, 'legacy sending', ?, 'sending', ?, ?)",
         [now - 600_000, now - 600_000, now - 600_000],
       );
+      // Legacy 'sent' reminder missing delivered_at
+      legacyDb.run(
+        "INSERT INTO reminders (thread_key, chat_id, message, due_at, status, created_at, updated_at, delivered_at) VALUES ('-1001', -1001, 'legacy sent', ?, 'sent', ?, ?, NULL)",
+        [now - 1000, now - 1000, now - 500],
+      );
+      // Permanently blocked user with stray non-null blocked_until and dirty strike_count text
+      legacyDb.run(
+        "INSERT INTO user_karma (user_id, score, score_updated_at, strike_count, blocked_until, permanently_blocked, updated_at) VALUES (99, 0, ?, 'abc', ?, 1, ?)",
+        [now, now + 86_400_000, now],
+      );
       legacyDb.close();
 
       // Initialize all 6 stores against the legacy DB
       const stores = initAllStores(dbPath, now);
       try {
+        expect(
+          stores.db
+            .query<{ user_version: number }, []>("PRAGMA user_version;")
+            .get()?.user_version,
+        ).toBe(LATEST_SCHEMA_VERSION);
+
+        // Every table in sqlite_master is now STRICT
+        const upgradedTables = stores.db
+          .query<{ name: string; sql: string }, []>(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+          )
+          .all();
+        expect(upgradedTables.length).toBe(12);
+        for (const table of upgradedTables) {
+          expect(
+            /\bSTRICT\s*$/i.test(table.sql),
+            `Upgraded table ${table.name} must be STRICT`,
+          ).toBe(true);
+        }
+
+        // Orphan attachment removed, valid attachment preserved with clamped sort_order
+        expect(
+          stores.db
+            .query<{ file_id: string; sort_order: number }, []>(
+              "SELECT file_id, sort_order FROM chat_event_attachments",
+            )
+            .all(),
+        ).toEqual([{ file_id: "valid", sort_order: 0 }]);
+
+        // Duplicate (thread_key, telegram_message_id) deduplicated to earliest row
+        expect(
+          stores.db
+            .query<{ content: string }, []>(
+              "SELECT content FROM chat_events WHERE thread_key = '-1001' AND telegram_message_id = 77",
+            )
+            .all(),
+        ).toEqual([{ content: "dup first" }]);
+
+        // Orphan thread with NULL created_at backfilled cleanly; invalid kind row did not create phantom thread
+        expect(
+          stores.db
+            .query<{ thread_key: string; updated_at: number }, []>(
+              "SELECT thread_key, updated_at FROM chat_threads WHERE thread_key IN ('-orphan-ok', '-phantom-bad')",
+            )
+            .all(),
+        ).toEqual([{ thread_key: "-orphan-ok", updated_at: 0 }]);
+
+        // Dirty TEXT values in integer columns clamped safely after CAST
+        expect(
+          stores.db
+            .query<{ epoch: number; start_seq: number }, []>(
+              "SELECT epoch, start_seq FROM chat_threads WHERE thread_key = '-dirty'",
+            )
+            .get(),
+        ).toEqual({ epoch: 1, start_seq: 1 });
+        expect(
+          stores.db
+            .query<{ timeout_ms: number }, []>(
+              "SELECT timeout_ms FROM mcp_servers WHERE id = 'dirty-mcp'",
+            )
+            .get(),
+        ).toEqual({ timeout_ms: 1000 });
+        expect(
+          stores.db
+            .query<{ latency_ms: number | null }, []>(
+              "SELECT latency_ms FROM proactive_trigger_logs WHERE message_excerpt = 'dirty lat'",
+            )
+            .get(),
+        ).toEqual({ latency_ms: 0 });
+
+        // Duplicate active tier-2 compactions kept earliest seq_from active and superseded the duplicate
+        expect(
+          stores.db
+            .query<
+              {
+                content: string;
+                seq_from: number;
+                seq_to: number;
+                created_epoch: number;
+                superseded_epoch: number | null;
+              },
+              []
+            >(
+              "SELECT content, seq_from, seq_to, created_epoch, superseded_epoch FROM chat_compactions ORDER BY seq_from ASC",
+            )
+            .all(),
+        ).toEqual([
+          {
+            content: "archive first",
+            seq_from: 1,
+            seq_to: 2,
+            created_epoch: 2,
+            superseded_epoch: null,
+          },
+          {
+            content: "archive dup",
+            seq_from: 5,
+            seq_to: 5,
+            created_epoch: 1,
+            superseded_epoch: 1,
+          },
+        ]);
+
+        // Legacy 'sent' reminder backfilled delivered_at = updated_at
+        expect(stores.reminderStore.getById(3)).toMatchObject({
+          status: "sent",
+          deliveredAt: now - 500,
+          claimToken: null,
+        });
+
+        // Permanently blocked user normalized blocked_until = NULL and strike_count clamped to 0
+        expect(
+          stores.db
+            .query<
+              {
+                blocked_until: number | null;
+                permanently_blocked: number;
+                strike_count: number;
+              },
+              []
+            >(
+              "SELECT blocked_until, permanently_blocked, strike_count FROM user_karma WHERE user_id = 99",
+            )
+            .get(),
+        ).toEqual({
+          blocked_until: null,
+          permanently_blocked: 1,
+          strike_count: 0,
+        });
+
+        // sqlite_sequence did not regress below 50
+        const insertedEv = stores.threadStore.appendEvent({
+          threadKey: "-1001",
+          kind: "assistant",
+          role: "assistant",
+          content: "reply",
+          createdAt: now + 1,
+        });
+        expect(insertedEv.inserted).toBe(true);
+        expect(insertedEv.seq).toBeGreaterThan(50);
+
         // Legacy 'sending' reminder has claim_token = NULL and recovers cleanly via recoverStaleSending
         expect(stores.reminderStore.recoverStaleSending(now - 300_000)).toBe(1);
 
-        // Both legacy reminders can now be claimed with generated claimTokens and completed
+        // Both legacy pending/recovered reminders can now be claimed with generated claimTokens and completed
         const claimed = stores.reminderStore.claimDue(now, 10);
         expect(claimed).toHaveLength(2);
         expect(claimed.map((r) => r.message)).toEqual([
@@ -1060,21 +1340,30 @@ describe("DB invariants", () => {
           true,
         );
         for (const r of claimed) {
-          expect(stores.reminderStore.markSent(r.id, now, r.claimToken)).toBe(
+          expect(stores.reminderStore.markSent(r.id, r.claimToken, now)).toBe(
             true,
           );
         }
 
+        // New STRICT, CHECK, and FOREIGN KEY constraints are LIVE on the upgraded DB
+        expect(() =>
+          stores.db.run(
+            "INSERT INTO chat_threads (thread_key, epoch, start_seq, updated_at) VALUES ('bad-type', 'oops', 1, 1)",
+          ),
+        ).toThrow(/cannot store TEXT value in INTEGER column/i);
+        expect(() =>
+          stores.db.run(
+            "INSERT INTO reminders (thread_key, chat_id, message, due_at, status, created_at, updated_at, delivered_at) VALUES ('-1001', -1001, 'bad', ?, 'sent', ?, ?, NULL)",
+            [now, now, now],
+          ),
+        ).toThrow();
+        expect(() =>
+          stores.db.run(
+            "INSERT INTO chat_event_attachments (event_seq, kind, file_id, file_unique_id) VALUES (999999, 'photo', 'f', 'u')",
+          ),
+        ).toThrow();
+
         // Other stores work cleanly against the upgraded DB
-        expect(
-          stores.threadStore.appendEvent({
-            threadKey: "-1001",
-            kind: "assistant",
-            role: "assistant",
-            content: "reply",
-            createdAt: now + 1,
-          }).inserted,
-        ).toBe(true);
         stores.karmaStore.recordOffense(
           {
             userId: 7,
@@ -1119,9 +1408,65 @@ describe("DB invariants", () => {
             .query<{ integrity_check: string }, []>("PRAGMA integrity_check;")
             .get()?.integrity_check,
         ).toBe("ok");
+
+        // Re-running migrateDatabase is idempotent
+        migrateDatabase(stores.db);
+        expect(
+          stores.db
+            .query<{ user_version: number }, []>("PRAGMA user_version;")
+            .get()?.user_version,
+        ).toBe(LATEST_SCHEMA_VERSION);
+
+        // Future schema version throws cleanly
+        stores.db.run("PRAGMA user_version = 999;");
+        expect(() => migrateDatabase(stores.db)).toThrow(
+          "Unsupported database schema version 999",
+        );
       } finally {
         stores.threadStore.close();
       }
     });
+  });
+
+  test("upgrades a legacy reminders table missing delivered_at and claim_token columns", () => {
+    const db = new Database(":memory:");
+    const now = 1_750_000_000_000;
+    try {
+      db.run(`
+        CREATE TABLE reminders (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          thread_key TEXT NOT NULL,
+          chat_id INTEGER NOT NULL,
+          topic_id INTEGER,
+          reply_to_message_id INTEGER,
+          created_by_user_id INTEGER,
+          created_by_name TEXT,
+          message TEXT NOT NULL,
+          due_at INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          error_message TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      db.run(
+        "INSERT INTO reminders (thread_key, chat_id, message, due_at, status, created_at, updated_at) VALUES ('-1001', -1001, 'old sent', ?, 'sent', ?, ?)",
+        [now - 1000, now - 1000, now - 250],
+      );
+      const reminderStore = new ReminderStore(db, () => now);
+      expect(reminderStore.getById(1)).toMatchObject({
+        status: "sent",
+        deliveredAt: now - 250,
+        claimToken: null,
+      });
+      expect(db.query("PRAGMA foreign_key_check;").all()).toEqual([]);
+      expect(
+        db
+          .query<{ integrity_check: string }, []>("PRAGMA integrity_check;")
+          .get()?.integrity_check,
+      ).toBe("ok");
+    } finally {
+      db.close();
+    }
   });
 });

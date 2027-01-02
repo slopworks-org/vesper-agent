@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { migrateDatabase } from "./db-migrations.ts";
 import {
   isPlainRecord,
   normalizeOptionalText,
@@ -80,6 +81,14 @@ interface McpServerRow {
   last_checked_at: number | null;
   created_at: number;
   updated_at: number;
+}
+
+interface McpServerSummaryRow {
+  total_count: number;
+  enabled_count: number;
+  healthy_count: number;
+  error_count: number;
+  cached_tool_count: number;
 }
 
 type InsertMcpParams = [
@@ -339,25 +348,8 @@ export class McpServerStore {
     this.db = db;
     this.getNowMs = getNowMs;
 
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS mcp_servers (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        url TEXT NOT NULL,
-        auth_header_name TEXT,
-        auth_header_value TEXT,
-        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1)),
-        timeout_ms INTEGER NOT NULL DEFAULT 15000 CHECK(timeout_ms BETWEEN 1000 AND 60000),
-        tool_access_mode TEXT NOT NULL DEFAULT 'all' CHECK(tool_access_mode IN ('all', 'allowlist', 'blocklist')),
-        tool_list_json TEXT NOT NULL DEFAULT '[]',
-        cached_tools_json TEXT NOT NULL DEFAULT '[]',
-        last_status TEXT NOT NULL DEFAULT 'unknown' CHECK(last_status IN ('unknown', 'ok', 'error')),
-        last_error TEXT,
-        last_checked_at INTEGER,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-    `);
+    this.db.run("PRAGMA foreign_keys = ON;");
+    migrateDatabase(this.db);
 
     this.stmts = this.prepareStatements(db);
   }
@@ -406,6 +398,27 @@ export class McpServerStore {
         SET last_status = 'error', last_error = ?1,
             last_checked_at = ?2, updated_at = ?2
         WHERE id = ?3 RETURNING *
+      `),
+      selectSummary: db.prepare<McpServerSummaryRow, []>(`
+        SELECT
+          COUNT(*) AS total_count,
+          COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_count,
+          COALESCE(SUM(CASE WHEN last_status = 'ok' THEN 1 ELSE 0 END), 0) AS healthy_count,
+          COALESCE(SUM(CASE WHEN last_status = 'error' THEN 1 ELSE 0 END), 0) AS error_count,
+          COALESCE(SUM(
+            CASE
+              WHEN json_valid(cached_tools_json) AND json_type(cached_tools_json) = 'array'
+              THEN (
+                SELECT COUNT(*)
+                FROM json_each(mcp_servers.cached_tools_json)
+                WHERE CASE
+                  WHEN json_each.type = 'object' THEN json_type(json_each.value, '$.name')
+                END = 'text'
+              )
+              ELSE 0
+            END
+          ), 0) AS cached_tool_count
+        FROM mcp_servers
       `),
     };
   }
@@ -514,23 +527,13 @@ export class McpServerStore {
   }
 
   getSummary(): McpServerSummary {
-    const servers = this.list();
-    let enabledCount = 0;
-    let healthyCount = 0;
-    let errorCount = 0;
-    let cachedToolCount = 0;
-    for (const s of servers) {
-      if (s.enabled) enabledCount++;
-      if (s.lastStatus === "ok") healthyCount++;
-      else if (s.lastStatus === "error") errorCount++;
-      cachedToolCount += s.cachedTools.length;
-    }
+    const row = this.stmts.selectSummary.get();
     return {
-      totalCount: servers.length,
-      enabledCount,
-      healthyCount,
-      errorCount,
-      cachedToolCount,
+      totalCount: row?.total_count ?? 0,
+      enabledCount: row?.enabled_count ?? 0,
+      healthyCount: row?.healthy_count ?? 0,
+      errorCount: row?.error_count ?? 0,
+      cachedToolCount: row?.cached_tool_count ?? 0,
     };
   }
 }

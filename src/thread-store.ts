@@ -6,10 +6,10 @@ import {
   sanitizeSectionContent,
   sanitizeVoiceTranscript,
 } from "./prompt-sanitize.ts";
+import { migrateDatabase } from "./db-migrations.ts";
 import {
   clampInt,
   configureSqliteConnection,
-  ensureColumns,
   groupBy,
   normalizeOptionalText,
   runReadTransaction,
@@ -728,135 +728,7 @@ export class ChatThreadStore {
 
     this.db = new Database(databasePath);
     configureSqliteConnection(this.db);
-
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS chat_threads (
-        thread_key TEXT PRIMARY KEY,
-        epoch INTEGER NOT NULL DEFAULT 1 CHECK(epoch >= 1),
-        start_seq INTEGER NOT NULL DEFAULT 1 CHECK(start_seq >= 1),
-        updated_at INTEGER NOT NULL,
-        chat_title TEXT
-      );
-      CREATE TABLE IF NOT EXISTS chat_events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_key TEXT NOT NULL,
-        kind TEXT NOT NULL CHECK(kind IN ('message', 'edit', 'assistant')),
-        role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-        content TEXT NOT NULL,
-        telegram_message_id INTEGER,
-        reply_to_message_id INTEGER,
-        sender_id INTEGER,
-        sender_name TEXT,
-        created_at INTEGER NOT NULL,
-        is_trigger INTEGER NOT NULL DEFAULT 0 CHECK(is_trigger IN (0, 1)),
-        trigger_group TEXT,
-        FOREIGN KEY (thread_key) REFERENCES chat_threads(thread_key) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS idx_chat_events_thread_seq
-        ON chat_events (thread_key, seq);
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_events_dedup_message
-        ON chat_events (thread_key, telegram_message_id)
-        WHERE kind = 'message' AND telegram_message_id IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_chat_events_known_users
-        ON chat_events (sender_id, created_at DESC)
-        WHERE role = 'user' AND sender_id IS NOT NULL;
-      CREATE TABLE IF NOT EXISTS chat_event_attachments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_seq INTEGER NOT NULL,
-        sort_order INTEGER NOT NULL DEFAULT 0 CHECK(sort_order >= 0),
-        kind TEXT NOT NULL CHECK(kind IN ('photo', 'document', 'document_thumbnail', 'sticker')),
-        file_id TEXT NOT NULL,
-        file_unique_id TEXT NOT NULL,
-        mime_type TEXT,
-        file_name TEXT,
-        width INTEGER,
-        height INTEGER,
-        file_size INTEGER,
-        has_spoiler INTEGER NOT NULL DEFAULT 0 CHECK(has_spoiler IN (0, 1)),
-        media_group_id TEXT,
-        superseded_by_seq INTEGER,
-        prefix_preserved_epoch INTEGER,
-        origin_telegram_message_id INTEGER,
-        source_role TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply')),
-        FOREIGN KEY (event_seq) REFERENCES chat_events(seq) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS idx_chat_event_attachments_event_seq
-        ON chat_event_attachments (event_seq, sort_order);
-      CREATE TABLE IF NOT EXISTS chat_event_voices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_seq INTEGER NOT NULL,
-        thread_key TEXT NOT NULL,
-        file_id TEXT NOT NULL,
-        file_unique_id TEXT NOT NULL,
-        duration INTEGER NOT NULL CHECK(duration >= 0),
-        file_size INTEGER,
-        mime_type TEXT,
-        origin_telegram_message_id INTEGER,
-        source_role TEXT NOT NULL DEFAULT 'primary' CHECK(source_role IN ('primary', 'reply', 'external_reply')),
-        superseded_by_seq INTEGER,
-        prefix_preserved_epoch INTEGER,
-        transcript_text TEXT,
-        transcript_status TEXT NOT NULL DEFAULT 'pending' CHECK(transcript_status IN ('pending', 'done', 'skipped', 'failed_permanent', 'failed_transient')),
-        transcript_error TEXT,
-        transcript_attempts INTEGER NOT NULL DEFAULT 0 CHECK(transcript_attempts >= 0),
-        prefix_rendered_line TEXT,
-        prefix_rendered_epoch INTEGER,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        FOREIGN KEY (event_seq) REFERENCES chat_events(seq) ON DELETE CASCADE,
-        FOREIGN KEY (thread_key) REFERENCES chat_threads(thread_key) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS idx_chat_event_voices_event_seq
-        ON chat_event_voices (event_seq, id);
-      CREATE INDEX IF NOT EXISTS idx_chat_event_voices_thread_status_seq
-        ON chat_event_voices (thread_key, transcript_status, event_seq);
-      CREATE INDEX IF NOT EXISTS idx_chat_event_voices_thread_unique
-        ON chat_event_voices (thread_key, file_unique_id);
-      CREATE TABLE IF NOT EXISTS chat_compactions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_key TEXT NOT NULL,
-        tier INTEGER NOT NULL CHECK(tier IN (1, 2)),
-        seq_from INTEGER NOT NULL,
-        seq_to INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        created_epoch INTEGER NOT NULL CHECK(created_epoch >= 1),
-        superseded_epoch INTEGER,
-        created_at INTEGER NOT NULL,
-        CHECK(seq_to >= seq_from),
-        FOREIGN KEY (thread_key) REFERENCES chat_threads(thread_key) ON DELETE CASCADE
-      );
-      CREATE INDEX IF NOT EXISTS idx_chat_compactions_thread
-        ON chat_compactions (thread_key);
-      CREATE INDEX IF NOT EXISTS idx_chat_compactions_active
-        ON chat_compactions (thread_key, tier, seq_from)
-        WHERE superseded_epoch IS NULL;
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_compactions_active_archive
-        ON chat_compactions (thread_key)
-        WHERE tier = 2 AND superseded_epoch IS NULL;
-    `);
-
-    ensureColumns(this.db, "chat_threads", [
-      { name: "chat_title", definition: "TEXT" },
-    ]);
-    ensureColumns(this.db, "chat_events", [
-      { name: "is_trigger", definition: "INTEGER NOT NULL DEFAULT 0" },
-      { name: "trigger_group", definition: "TEXT" },
-    ]);
-    ensureColumns(this.db, "chat_event_attachments", [
-      { name: "superseded_by_seq", definition: "INTEGER" },
-      { name: "origin_telegram_message_id", definition: "INTEGER" },
-      {
-        name: "source_role",
-        definition:
-          "TEXT CHECK(source_role IN ('primary', 'reply', 'external_reply'))",
-      },
-      { name: "prefix_preserved_epoch", definition: "INTEGER" },
-    ]);
-    ensureColumns(this.db, "chat_event_voices", [
-      { name: "prefix_preserved_epoch", definition: "INTEGER" },
-      { name: "prefix_rendered_line", definition: "TEXT" },
-      { name: "prefix_rendered_epoch", definition: "INTEGER" },
-    ]);
+    migrateDatabase(this.db);
 
     this.stmts = this.prepareStatements(this.db);
   }
@@ -1087,9 +959,6 @@ export class ChatThreadStore {
           prefix_rendered_epoch = COALESCE(?7, prefix_rendered_epoch)
         WHERE id = ?9
       `),
-      deleteThreadVoices: db.prepare<never, [string]>(
-        "DELETE FROM chat_event_voices WHERE thread_key = ?",
-      ),
       selectActiveCompactions: db.prepare<CompactionRow, [string]>(`
         SELECT id, tier, seq_from, seq_to, content, created_epoch
         FROM chat_compactions
@@ -1114,9 +983,6 @@ export class ChatThreadStore {
           created_epoch, superseded_epoch, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
       `),
-      deleteThreadAttachments: db.prepare<never, [string]>(
-        "DELETE FROM chat_event_attachments WHERE event_seq IN (SELECT seq FROM chat_events WHERE thread_key = ?)",
-      ),
       deleteThreadEvents: db.prepare<never, [string]>(
         "DELETE FROM chat_events WHERE thread_key = ?",
       ),
@@ -1453,8 +1319,6 @@ export class ChatThreadStore {
       const thread = this.stmts.selectThread.get(threadKey);
       if (!thread) return { cleared: false, epoch: 1 };
 
-      this.stmts.deleteThreadVoices.run(threadKey);
-      this.stmts.deleteThreadAttachments.run(threadKey);
       this.stmts.deleteThreadEvents.run(threadKey);
       this.stmts.deleteThreadCompactions.run(threadKey);
 
