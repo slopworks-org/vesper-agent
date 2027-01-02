@@ -1189,7 +1189,7 @@ export interface EnsureBotSettingsResult {
 const FRAGMENT_USERNAME_ERROR_TOKEN =
   "BOT_GUESTCHAT_FRAGMENT_USERNAME_REQUIRED";
 const GUEST_TELEGRAM_ENABLED_LOCAL_DISABLED_NOTICE =
-  "Guest Mode is enabled in Telegram for this bot, but turned off in Vesper settings. Enable Guest Mode below to start handling guest chats, or toggle it off to sync with Telegram.";
+  "Guest Mode is enabled in Telegram for this bot, but turned off in Vesper settings. Enable Guest Mode below to start handling guest chats, or tap Re-apply Telegram Settings above to disable it in Telegram.";
 
 function formatGuestSettingsError(error: unknown, desired: boolean): string {
   const detail =
@@ -1207,13 +1207,35 @@ function formatGuestSettingsError(error: unknown, desired: boolean): string {
 export async function syncGuestModeBotSetting(
   bot: Bot,
   desired: boolean,
-  options?: { logger?: Logger | undefined },
+  options?: {
+    logger?: Logger | undefined;
+    fallbackBotInfo?: BotFullInfo | undefined;
+  },
 ): Promise<{
-  botInfo: BotFullInfo;
+  botInfo: BotFullInfo | undefined;
   updated: boolean;
   guestSettingsWarning: string | null;
 }> {
-  const initial = await bot.api.getMe();
+  let initial: BotFullInfo;
+  try {
+    initial = await bot.api.getMe();
+  } catch (error) {
+    const warning = formatGuestSettingsError(error, desired);
+    logErr(
+      options?.logger,
+      "warn",
+      "guest_settings_sync_failed",
+      "Failed to read Telegram bot settings before Guest Mode sync:",
+      error,
+      { desiredGuestQueries: desired },
+    );
+    return {
+      botInfo: options?.fallbackBotInfo,
+      updated: false,
+      guestSettingsWarning: warning,
+    };
+  }
+
   const liveGuest = Boolean(initial.supports_guest_queries);
   if (liveGuest === desired) {
     return { botInfo: initial, updated: false, guestSettingsWarning: null };
@@ -1238,8 +1260,24 @@ export async function syncGuestModeBotSetting(
     };
   }
 
-  const botInfo = await bot.api.getMe();
-  return { botInfo, updated: true, guestSettingsWarning: null };
+  try {
+    const botInfo = await bot.api.getMe();
+    return { botInfo, updated: true, guestSettingsWarning: null };
+  } catch (error) {
+    logErr(
+      options?.logger,
+      "warn",
+      "guest_settings_refresh_failed",
+      "Guest Mode updated in Telegram, but refreshing getMe failed:",
+      error,
+      { desiredGuestQueries: desired },
+    );
+    return {
+      botInfo: { ...initial, supports_guest_queries: desired },
+      updated: true,
+      guestSettingsWarning: null,
+    };
+  }
 }
 
 export async function ensureGroupBotSettings(
@@ -2484,6 +2522,7 @@ function collectReferencedAttachments(
   message: Message,
   replyToMessageId: number | undefined,
   seenRefKeys?: Set<string>,
+  skipMessageIdDedup = false,
 ): {
   cues: string[];
   attachments: ExtractedImageAttachment[];
@@ -2494,16 +2533,23 @@ function collectReferencedAttachments(
   let deferredReply: DeferredReplyAttachment | undefined;
 
   const replyTo = getValidReplyTarget(message);
-  const replyKey =
-    replyToMessageId !== undefined ? `reply:${replyToMessageId}` : "";
+  const replyKey = skipMessageIdDedup
+    ? "reply:inline"
+    : replyToMessageId !== undefined
+      ? `reply:${replyToMessageId}`
+      : "";
   if (
     replyTo &&
-    replyToMessageId !== undefined &&
+    (skipMessageIdDedup || replyToMessageId !== undefined) &&
     !seenRefKeys?.has(replyKey)
   ) {
     const refMedia = extractReferencedImage(replyTo, mediaOptions);
     if (refMedia.attachments.length > 0 || refMedia.placeholders.length > 0) {
-      if (store.hasActiveEventWithAttachments(threadKey, replyToMessageId)) {
+      if (
+        !skipMessageIdDedup &&
+        replyToMessageId !== undefined &&
+        store.hasActiveEventWithAttachments(threadKey, replyToMessageId)
+      ) {
         if (refMedia.attachments.length > 0) {
           seenRefKeys?.add(replyKey);
           deferredReply = {
@@ -2520,7 +2566,11 @@ function collectReferencedAttachments(
         const formatted = formatReferencedMediaCues("replied", refMedia);
         cues.push(...formatted.cues);
         attachments.push(
-          ...tagAttachments(formatted.attachments, "reply", replyToMessageId),
+          ...tagAttachments(
+            formatted.attachments,
+            "reply",
+            skipMessageIdDedup ? undefined : replyToMessageId,
+          ),
         );
       }
     }
@@ -2562,6 +2612,7 @@ function collectReferencedVoices(
   replyToMessageId: number | undefined,
   botInfo: BotIdentity,
   seenRefKeys?: Set<string>,
+  skipMessageIdDedup = false,
 ): {
   voices: AppendChatVoiceInput[];
   deferredVoiceReply?: DeferredVoiceReply | undefined;
@@ -2570,11 +2621,14 @@ function collectReferencedVoices(
   let deferredVoiceReply: DeferredVoiceReply | undefined;
 
   const replyTo = getValidReplyTarget(message);
-  const replyKey =
-    replyToMessageId !== undefined ? `voice_reply:${replyToMessageId}` : "";
+  const replyKey = skipMessageIdDedup
+    ? "voice_reply:inline"
+    : replyToMessageId !== undefined
+      ? `voice_reply:${replyToMessageId}`
+      : "";
   if (
     replyTo &&
-    replyToMessageId !== undefined &&
+    (skipMessageIdDedup || replyToMessageId !== undefined) &&
     !seenRefKeys?.has(replyKey)
   ) {
     const replyVoice = extractVoiceMetadata(replyTo);
@@ -2584,7 +2638,11 @@ function collectReferencedVoices(
         replyTo,
         botInfo,
       );
-      if (runtime.store.hasActiveEventWithVoice(threadKey, replyToMessageId)) {
+      if (
+        !skipMessageIdDedup &&
+        replyToMessageId !== undefined &&
+        runtime.store.hasActiveEventWithVoice(threadKey, replyToMessageId)
+      ) {
         deferredVoiceReply = {
           replyToMessageId,
           voice: replyVoice,
@@ -2600,7 +2658,7 @@ function collectReferencedVoices(
             epoch,
             replyVoice,
             "reply",
-            replyToMessageId,
+            skipMessageIdDedup ? undefined : replyToMessageId,
             replyCaptionTranscript,
           ),
         );
@@ -3902,8 +3960,10 @@ function ingestUserMessageEvent(
     isTrigger?: boolean | undefined;
     triggerGroup?: string | undefined;
     maxReplyExcerptChars?: number | undefined;
+    disableMessageIdDedup?: boolean | undefined;
   },
 ) {
+  const disableMessageIdDedup = params.disableMessageIdDedup === true;
   const mediaCues = formatMediaCues(params.media, params.albumProgress);
   const ref = collectReferencedAttachments(
     runtime.store,
@@ -3912,6 +3972,7 @@ function ingestUserMessageEvent(
     params.message,
     params.replyToMessageId,
     params.seenRefKeys,
+    disableMessageIdDedup,
   );
 
   const voices: AppendChatVoiceInput[] = [];
@@ -3927,6 +3988,7 @@ function ingestUserMessageEvent(
       params.replyToMessageId,
       params.botInfo,
       params.seenRefKeys,
+      disableMessageIdDedup,
     );
     if (params.primaryVoice) {
       voices.push(
@@ -3936,7 +3998,7 @@ function ingestUserMessageEvent(
           epoch,
           params.primaryVoice,
           "primary",
-          params.message.message_id,
+          disableMessageIdDedup ? undefined : params.message.message_id,
           extractVoiceCaptionTranscript(params.message, params.botInfo),
         ),
       );
@@ -3949,7 +4011,7 @@ function ingestUserMessageEvent(
   const primaryAttachments = tagAttachments(
     params.media.attachments,
     "primary",
-    params.message.message_id,
+    disableMessageIdDedup ? undefined : params.message.message_id,
   );
   if (
     params.skipIfEmpty &&
@@ -3969,7 +4031,9 @@ function ingestUserMessageEvent(
 
   const attachmentsToStore = [...primaryAttachments, ...ref.attachments];
   const telegramMessageId =
-    params.message.message_id > 0 ? params.message.message_id : undefined;
+    !disableMessageIdDedup && params.message.message_id > 0
+      ? params.message.message_id
+      : undefined;
   const { inserted, seq } = runtime.store.appendEvent({
     threadKey: params.threadKey,
     kind: "message",
@@ -3985,7 +4049,9 @@ function ingestUserMessageEvent(
       },
     ),
     telegramMessageId,
-    replyToMessageId: params.replyToMessageId,
+    replyToMessageId: disableMessageIdDedup
+      ? undefined
+      : params.replyToMessageId,
     senderId: resolveVerifiedSenderUserId(params.message),
     senderName: params.senderName,
     chatTitle: params.chatTitle,
@@ -5256,6 +5322,11 @@ async function runGuestTurn(
     placeholderUpdated = true;
   };
 
+  const isPrivateGuestDm = message.chat.type === "private";
+  const effectiveReplyToMessageId = isPrivateGuestDm
+    ? undefined
+    : replyToMessageId;
+
   const prefixRollback = createPrefixRollbackGuard(runtime, threadKey);
 
   try {
@@ -5268,62 +5339,72 @@ async function runGuestTurn(
       senderName,
       chatTitle,
       botInfo: ctx.me,
-      replyToMessageId,
+      replyToMessageId: effectiveReplyToMessageId,
       media,
       mediaOptions,
       primaryVoice,
       isTrigger: true,
       triggerGroup,
       maxReplyExcerptChars: MAX_GUEST_REPLY_EXCERPT_CHARS,
+      disableMessageIdDedup: isPrivateGuestDm,
     });
+
+    if (!ingested.inserted || ingested.seq === null) {
+      runtime.options.logger?.info("guest_duplicate_message_skipped", {
+        threadKey,
+        telegramMessageId: message.message_id,
+      });
+      turnOutcome = "empty";
+      await editGuestPlainText(EMPTY_RESPONSE_MESSAGE);
+      return;
+    }
 
     const prep = createEmptyUnpreparedBatch();
     const resolvedDeferredVoices = new Map<number, StoredVoice>();
     const allDeferredReplies: PendingDeferredReply[] = [];
     const allDeferredVoiceReplies: PendingDeferredVoiceReply[] = [];
-    const allPinnedEventSeqs = new Set<number>();
+    const allPinnedEventSeqs = new Set<number>([ingested.seq]);
     const allPinnedReplyToMessageIds = new Set<number>();
 
-    if (ingested.inserted && ingested.seq !== null) {
-      prep.triggerEventSeqs.add(ingested.seq);
-      prep.karmaExcludedSeqs.add(ingested.seq);
-      allPinnedEventSeqs.add(ingested.seq);
-      if (replyToMessageId !== undefined) {
-        allPinnedReplyToMessageIds.add(replyToMessageId);
-        prep.replyToMessageIds.add(replyToMessageId);
-      }
-      if (ingested.deferredReply) {
-        const pending = { eventSeq: ingested.seq, ...ingested.deferredReply };
-        allDeferredReplies.push(pending);
-        prep.deferredReplies.push(pending);
-      }
-      if (ingested.deferredVoiceReply) {
-        const pending = {
-          eventSeq: ingested.seq,
-          ...ingested.deferredVoiceReply,
-        };
-        allDeferredVoiceReplies.push(pending);
-        prep.deferredVoiceReplies.push(pending);
-      }
-      prep.createdAtMs = message.date * 1000;
-      const karmaText = formatKarmaTriggerText(media, trimmedText);
-      if (karmaText.trim().length > 0) {
-        prep.rawTriggerTexts.push(karmaText);
-      }
-      prep.karmaTelegramMessageId =
-        message.message_id > 0 ? message.message_id : undefined;
-      prep.karmaSenderId = senderId;
-      prep.karmaSenderName = senderName;
-      prep.karmaBotUsername = ctx.me.username;
+    prep.triggerEventSeqs.add(ingested.seq);
+    prep.karmaExcludedSeqs.add(ingested.seq);
+    if (effectiveReplyToMessageId !== undefined) {
+      allPinnedReplyToMessageIds.add(effectiveReplyToMessageId);
+      prep.replyToMessageIds.add(effectiveReplyToMessageId);
+    }
+    if (ingested.deferredReply) {
+      const pending = { eventSeq: ingested.seq, ...ingested.deferredReply };
+      allDeferredReplies.push(pending);
+      prep.deferredReplies.push(pending);
+    }
+    if (ingested.deferredVoiceReply) {
+      const pending = {
+        eventSeq: ingested.seq,
+        ...ingested.deferredVoiceReply,
+      };
+      allDeferredVoiceReplies.push(pending);
+      prep.deferredVoiceReplies.push(pending);
+    }
+    prep.createdAtMs = message.date * 1000;
+    const karmaText = formatKarmaTriggerText(media, trimmedText);
+    if (karmaText.trim().length > 0) {
+      prep.rawTriggerTexts.push(karmaText);
+    }
+    prep.karmaTelegramMessageId =
+      !isPrivateGuestDm && message.message_id > 0
+        ? message.message_id
+        : undefined;
+    prep.karmaSenderId = senderId;
+    prep.karmaSenderName = senderName;
+    prep.karmaBotUsername = ctx.me.username;
 
-      if (prep.deferredVoiceReplies.length > 0) {
-        snapshotActiveDeferredVoices(
-          runtime,
-          threadKey,
-          prep.deferredVoiceReplies,
-          resolvedDeferredVoices,
-        );
-      }
+    if (prep.deferredVoiceReplies.length > 0) {
+      snapshotActiveDeferredVoices(
+        runtime,
+        threadKey,
+        prep.deferredVoiceReplies,
+        resolvedDeferredVoices,
+      );
     }
 
     currentStage = "voice";
@@ -5530,7 +5611,7 @@ async function runGuestTurn(
       content: answer,
       sentMessage: undefined,
       botId: ctx.me.id,
-      replyToMessageId,
+      replyToMessageId: effectiveReplyToMessageId,
       onPersisted: () => {
         prefixRollback.markPersisted();
       },

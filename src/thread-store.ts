@@ -584,6 +584,7 @@ export function isGuestThreadKey(threadKey: string): boolean {
 export function getGuestThreadKey(message: {
   chat: { id: number; type: string };
   from?: { id?: number | undefined } | undefined;
+  is_topic_message?: boolean | undefined;
   message_thread_id?: number | undefined;
 }): string | null {
   const { chat } = message;
@@ -610,7 +611,7 @@ export function getGuestThreadKey(message: {
       return null;
     }
     const topicId = message.message_thread_id;
-    if (topicId !== undefined) {
+    if (message.is_topic_message && topicId !== undefined) {
       if (
         typeof topicId !== "number" ||
         !Number.isSafeInteger(topicId) ||

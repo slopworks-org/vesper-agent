@@ -366,12 +366,15 @@ async function main(): Promise<void> {
         syncGuestModeSetting: async (enabled: boolean) => {
           const result = await syncGuestModeBotSetting(bot, enabled, {
             logger,
+            fallbackBotInfo: latestBotInfo,
           });
-          latestBotInfo = result.botInfo;
+          if (result.botInfo !== undefined) {
+            latestBotInfo = result.botInfo;
+          }
           latestGuestSettingsWarning = result.guestSettingsWarning;
           return {
             updated: result.updated,
-            bot: toAdminBotInfo(result.botInfo, result.guestSettingsWarning),
+            bot: toAdminBotInfo(latestBotInfo, latestGuestSettingsWarning),
           };
         },
       });

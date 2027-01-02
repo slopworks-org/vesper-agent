@@ -10855,6 +10855,7 @@ describe("Telegram Guest Mode", () => {
         guestUpdate(3, {
           chat: { id: -100888, type: "supergroup", title: "External Forum" },
           from: u(303, "Cara"),
+          is_topic_message: true,
           message_thread_id: 42,
           text: "@vesper_agent_bot question in forum topic",
         }),
@@ -11344,6 +11345,10 @@ describe("Telegram Guest Mode", () => {
           expect(res.updated).toBe(false);
           expect(res.botInfo.supports_guest_queries).toBe(true);
           expect(res.guestSettingsWarning).toContain("enabled in Telegram");
+          expect(res.guestSettingsWarning).toContain(
+            "Re-apply Telegram Settings",
+          );
+          expect(res.guestSettingsWarning).not.toContain("toggle it off");
           expect(calls).toEqual([{ method: "getMe", payload: {} }]);
 
           // Explicit disable (allowDisableGuestQueries: true) turns it off
@@ -11358,8 +11363,221 @@ describe("Telegram Guest Mode", () => {
           store.close();
         }
       }
+
+      // 4. syncGuestModeBotSetting catches getMe() errors cleanly and returns fallbackBotInfo + persistent warning
+      {
+        const { bot, store } = setupTestBot("unused", {
+          summarize: "unused",
+          onApiCall(method) {
+            if (method === "getMe") {
+              throw new Error("Network timeout talking to Telegram");
+            }
+            return undefined;
+          },
+        });
+        try {
+          const fallback = { ...BOT_INFO, supports_guest_queries: false };
+          const res = await syncGuestModeBotSetting(bot, true, {
+            fallbackBotInfo: fallback,
+          });
+          expect(res.updated).toBe(false);
+          expect(res.botInfo).toEqual(fallback);
+          expect(res.guestSettingsWarning).toContain(
+            "Network timeout talking to Telegram",
+          );
+        } finally {
+          store.close();
+        }
+      }
     } finally {
       warnSpy.mockRestore();
+    }
+  });
+
+  test("avoids private Guest DM message_id collisions across Alice and Bob mailboxes and skips duplicate guest group messages without calling agent", async () => {
+    const store = new ChatThreadStore(":memory:");
+    const settingsStore = new RuntimeSettingsStore(store.getDatabase());
+    settingsStore.update({ guestModeEnabled: true });
+
+    const requests: AgentReplyRequest[] = [];
+    const bot = createBot(
+      "test-token",
+      {
+        async reply(req) {
+          requests.push(req);
+          return `Reply ${requests.length}`;
+        },
+        async summarize() {
+          return "- Summary";
+        },
+      },
+      store,
+      { botInfo: { ...BOT_INFO, supports_guest_queries: true } },
+      {
+        settingsStore,
+        downloadImage: async (att) => ({
+          ok: true,
+          dataUrl: `data:image/jpeg;base64,${att.fileUniqueId}`,
+          mimeType: "image/jpeg",
+          byteLength: 100,
+        }),
+        downloadAudio: async (voice) => ({
+          ok: true,
+          bytes: new Uint8Array([1, 2, 3]),
+          format: "ogg",
+          mimeType: "audio/ogg",
+          fileName: `${voice.fileUniqueId}.ogg`,
+          byteLength: 3,
+        }),
+        audioTranscriber: mockTranscriber(
+          async (req) => `transcript:${req.fileName}`,
+        ),
+      },
+    );
+
+    const edits: Array<Record<string, unknown>> = [];
+    let seq = 0;
+    bot.api.config.use(async (_prev, method, payload) => {
+      const p = payload as Record<string, unknown>;
+      if (method === "answerGuestQuery") {
+        seq += 1;
+        return {
+          ok: true,
+          result: { inline_message_id: `in_dm_${seq}` },
+        } as never;
+      }
+      if (method === "editMessageText") {
+        edits.push(p);
+        return { ok: true, result: true } as never;
+      }
+      return { ok: true, result: true } as never;
+    });
+
+    try {
+      // 1. Alice sends a photo with message_id = 500 in DM with Bob
+      await bot.handleUpdate(
+        guestUpdate(1, {
+          message_id: 500,
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          photo: [
+            {
+              file_id: "alice-photo",
+              file_unique_id: "u-alice-photo",
+              width: 400,
+              height: 300,
+            },
+          ],
+          caption: "@vesper_agent_bot Alice photo msg 500",
+        }),
+      );
+
+      // 2. Bob sends a message ALSO with message_id = 500, replying to a DIFFERENT photo whose message_id = 500!
+      await bot.handleUpdate(
+        guestUpdate(2, {
+          message_id: 500,
+          chat: { id: 101, type: "private", first_name: "Alice" },
+          from: u(202, "Bob"),
+          text: "@vesper_agent_bot Bob colliding msg 500 with replied photo",
+          reply_to_message: {
+            message_id: 500,
+            date: 1_750_000_001,
+            chat: { id: 101, type: "private", first_name: "Alice" },
+            from: u(101, "Alice"),
+            photo: [
+              {
+                file_id: "bob-replied-photo",
+                file_unique_id: "u-bob-replied-photo",
+                width: 400,
+                height: 300,
+              },
+            ],
+            caption: "Different photo in Bob mailbox",
+          },
+        }),
+      );
+
+      // 3. Alice sends a voice note with message_id = 501
+      await bot.handleUpdate(
+        guestUpdate(3, {
+          message_id: 501,
+          chat: { id: 202, type: "private", first_name: "Bob" },
+          from: u(101, "Alice"),
+          voice: {
+            file_id: "alice-voice",
+            file_unique_id: "u-alice-voice",
+            duration: 5,
+            mime_type: "audio/ogg",
+            file_size: 2048,
+          },
+        }),
+      );
+
+      // 4. Bob sends message_id = 501 replying to a DIFFERENT voice whose message_id = 501!
+      await bot.handleUpdate(
+        guestUpdate(4, {
+          message_id: 501,
+          chat: { id: 101, type: "private", first_name: "Alice" },
+          from: u(202, "Bob"),
+          text: "@vesper_agent_bot Bob colliding msg 501 with replied voice",
+          reply_to_message: {
+            message_id: 501,
+            date: 1_750_000_002,
+            chat: { id: 101, type: "private", first_name: "Alice" },
+            from: u(101, "Alice"),
+            voice: {
+              file_id: "bob-replied-voice",
+              file_unique_id: "u-bob-replied-voice",
+              duration: 7,
+              mime_type: "audio/ogg",
+              file_size: 3072,
+            },
+          },
+        }),
+      );
+
+      // All 4 private DM turns ingested and answered with Bob's text + replied photo + replied voice intact
+      expect(requests).toHaveLength(4);
+      const turn2Json = JSON.stringify(requests[1]!.messages);
+      expect(turn2Json).toContain("Bob colliding msg 500 with replied photo");
+      expect(turn2Json).toContain("data:image/jpeg;base64,u-bob-replied-photo");
+      const turn4Json = JSON.stringify(requests[3]!.messages);
+      expect(turn4Json).toContain("Bob colliding msg 501 with replied voice");
+      expect(turn4Json).toContain("transcript:u-bob-replied-voice.ogg");
+
+      // 5. Non-forum guest group with message_thread_id (is_topic_message unset) stays on guest:group:-100777
+      //    and a genuine duplicate message_id skips calling agent.reply
+      await bot.handleUpdate(
+        guestUpdate(5, {
+          message_id: 777,
+          chat: { id: -100777, type: "supergroup", title: "Discussion Group" },
+          from: u(101, "Alice"),
+          message_thread_id: 99,
+          text: "@vesper_agent_bot first delivery",
+        }),
+      );
+      expect(requests).toHaveLength(5);
+      expect(requests[4]!.sessionId).toBe("tg:guest:group:-100777");
+
+      await bot.handleUpdate(
+        guestUpdate(6, {
+          message_id: 777,
+          chat: { id: -100777, type: "supergroup", title: "Discussion Group" },
+          from: u(101, "Alice"),
+          message_thread_id: 99,
+          text: "@vesper_agent_bot duplicate delivery",
+        }),
+      );
+      // Agent MUST NOT be invoked for duplicate group message, and placeholder is cleanly replaced
+      expect(requests).toHaveLength(5);
+      expect(edits.at(-1)).toEqual({
+        inline_message_id: "in_dm_6",
+        text: EMPTY_RESPONSE_MESSAGE,
+      });
+
+      await bot.stop();
+    } finally {
+      store.close();
     }
   });
 });

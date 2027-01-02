@@ -2207,16 +2207,31 @@ describe("ChatThreadStore", () => {
       }),
     ).toBeNull();
 
-    // Non-member groups and forum topics
+    // Non-member groups and forum topics (topic suffix requires is_topic_message: true)
     expect(getGuestThreadKey({ chat: { id: -100555, type: "group" } })).toBe(
       "guest:group:-100555",
     );
     expect(
       getGuestThreadKey({
         chat: { id: -100555, type: "supergroup" },
+        is_topic_message: true,
         message_thread_id: 77,
       }),
     ).toBe("guest:group:-100555:77");
+    // Non-forum discussion / General-topic replies carry message_thread_id without is_topic_message: true
+    expect(
+      getGuestThreadKey({
+        chat: { id: -100555, type: "supergroup" },
+        message_thread_id: 77,
+      }),
+    ).toBe("guest:group:-100555");
+    expect(
+      getGuestThreadKey({
+        chat: { id: -100555, type: "supergroup" },
+        is_topic_message: false,
+        message_thread_id: 77,
+      }),
+    ).toBe("guest:group:-100555");
     expect(
       getGuestThreadKey({ chat: { id: -100999, type: "channel" } }),
     ).toBeNull();
