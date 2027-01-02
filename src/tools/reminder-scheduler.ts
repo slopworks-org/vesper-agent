@@ -64,28 +64,38 @@ export function createReminderScheduler(
             reminderId: reminder.id,
             ...serializeError(error),
           });
-          store.requeueSending(reminder.id);
+          store.requeueSending(reminder.id, reminder.claimToken);
           continue;
         }
       }
 
       if (decision === "defer") {
-        store.requeueSending(reminder.id);
+        store.requeueSending(reminder.id, reminder.claimToken);
         continue;
       }
 
       if (decision === "cancel") {
-        store.markCancelled(reminder.id, "Cancelled by delivery policy");
+        store.markCancelled(
+          reminder.id,
+          reminder.claimToken,
+          "Cancelled by delivery policy",
+        );
         continue;
       }
 
       try {
         await deliver(reminder);
-        store.markSent(reminder.id, getNowMs());
-        deliveredCount++;
+        if (store.markSent(reminder.id, reminder.claimToken, getNowMs())) {
+          deliveredCount++;
+        } else {
+          logger?.warn("reminder_claim_lost", {
+            reminderId: reminder.id,
+            chatId: reminder.chatId,
+          });
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        store.markFailed(reminder.id, message);
+        store.markFailed(reminder.id, reminder.claimToken, message);
         logger?.warn("reminder_delivery_failed", {
           reminderId: reminder.id,
           chatId: reminder.chatId,

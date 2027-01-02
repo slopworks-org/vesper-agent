@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
-import { clampInt, normalizeOptionalText } from "./sqlite-helpers.ts";
+import { randomBytes } from "node:crypto";
+import { migrateDatabase } from "./db-migrations.ts";
+import {
+  clampInt,
+  normalizeOptionalText,
+  runWriteTransaction,
+} from "./sqlite-helpers.ts";
 
 type ReminderStatus = "pending" | "sending" | "sent" | "cancelled" | "failed";
 
@@ -18,7 +24,12 @@ export interface StoredReminder {
   createdAt: number;
   updatedAt: number;
   deliveredAt: number | null;
+  claimToken: string | null;
 }
+
+export type ClaimedReminder = Omit<StoredReminder, "claimToken"> & {
+  claimToken: string;
+};
 
 export interface CreateReminderInput {
   threadKey: string;
@@ -56,6 +67,7 @@ interface ReminderRow {
   created_at: number;
   updated_at: number;
   delivered_at: number | null;
+  claim_token: string | null;
 }
 
 type InsertReminderParams = [
@@ -86,6 +98,7 @@ function mapReminderRow(row: ReminderRow): StoredReminder {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     deliveredAt: row.delivered_at,
+    claimToken: row.claim_token,
   };
 }
 
@@ -98,28 +111,8 @@ export class ReminderStore {
     this.db = db;
     this.getNowMs = getNowMs;
 
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS reminders (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_key TEXT NOT NULL,
-        chat_id INTEGER NOT NULL,
-        topic_id INTEGER,
-        reply_to_message_id INTEGER,
-        created_by_user_id INTEGER,
-        created_by_name TEXT,
-        message TEXT NOT NULL,
-        due_at INTEGER NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('pending', 'sending', 'sent', 'cancelled', 'failed')),
-        error_message TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        delivered_at INTEGER
-      );
-      CREATE INDEX IF NOT EXISTS idx_reminders_status_due
-        ON reminders(status, due_at);
-      CREATE INDEX IF NOT EXISTS idx_reminders_thread_status_due
-        ON reminders(thread_key, status, due_at);
-    `);
+    this.db.run("PRAGMA foreign_keys = ON;");
+    migrateDatabase(this.db);
 
     this.stmts = this.prepareStatements(db);
   }
@@ -146,28 +139,35 @@ export class ReminderStore {
         "SELECT COUNT(*) AS count FROM reminders WHERE (?1 IS NULL OR chat_id = ?1) AND status = 'pending'",
       ),
       recoverStaleSending: db.prepare<never, [number, number]>(
-        "UPDATE reminders SET status = 'pending', updated_at = ? WHERE status = 'sending' AND updated_at < ?",
+        "UPDATE reminders SET status = 'pending', claim_token = NULL, updated_at = ? WHERE status = 'sending' AND updated_at < ?",
       ),
-      selectDue: db.prepare<ReminderRow, [number, number]>(`
-        SELECT * FROM reminders
-        WHERE status = 'pending' AND due_at <= ?
-        ORDER BY due_at ASC, id ASC LIMIT ?
-      `),
-      transitionStatus: db.prepare<
-        never,
-        [ReminderStatus, number, number, ReminderStatus]
-      >(
-        "UPDATE reminders SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
-      ),
-      setTerminalStatus: db.prepare<
-        never,
-        [ReminderStatus, string | null, number | null, number, number]
-      >(`
+      claimDue: db.prepare<ReminderRow, [string, number, number]>(`
         UPDATE reminders
-        SET status = ?, error_message = ?,
-            delivered_at = COALESCE(?, delivered_at), updated_at = ?
-        WHERE id = ?
+        SET status = 'sending', claim_token = ?1, updated_at = ?2
+        WHERE id IN (
+          SELECT id FROM reminders
+          WHERE status = 'pending' AND due_at <= ?2
+          ORDER BY due_at ASC, id ASC
+          LIMIT ?3
+        )
+        AND status = 'pending'
+        RETURNING *
       `),
+      cancelPending: db.prepare<never, [number, number]>(
+        "UPDATE reminders SET status = 'cancelled', claim_token = NULL, updated_at = ? WHERE id = ? AND status = 'pending'",
+      ),
+      requeueSending: db.prepare<never, [number, number, string]>(
+        "UPDATE reminders SET status = 'pending', claim_token = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'sending' AND claim_token = ?3",
+      ),
+      markSent: db.prepare<never, [number, number, string]>(
+        "UPDATE reminders SET status = 'sent', error_message = NULL, delivered_at = ?1, claim_token = NULL, updated_at = ?1 WHERE id = ?2 AND status = 'sending' AND claim_token = ?3",
+      ),
+      markFailed: db.prepare<never, [string, number, number, string]>(
+        "UPDATE reminders SET status = 'failed', error_message = ?1, delivered_at = NULL, claim_token = NULL, updated_at = ?2 WHERE id = ?3 AND status = 'sending' AND claim_token = ?4",
+      ),
+      markCancelled: db.prepare<never, [string | null, number, number, string]>(
+        "UPDATE reminders SET status = 'cancelled', error_message = ?1, delivered_at = NULL, claim_token = NULL, updated_at = ?2 WHERE id = ?3 AND status = 'sending' AND claim_token = ?4",
+      ),
     };
   }
 
@@ -186,7 +186,7 @@ export class ReminderStore {
     const now = this.getNowMs();
     const dueAt = Math.trunc(input.dueAt);
 
-    return this.db.transaction(() => {
+    return runWriteTransaction(this.db, () => {
       if (
         maxPendingPerChat !== undefined &&
         this.countPendingForChat(input.chatId) >= maxPendingPerChat
@@ -209,7 +209,7 @@ export class ReminderStore {
       );
       if (!row) throw new Error("Failed to insert reminder.");
       return mapReminderRow(row);
-    })();
+    });
   }
 
   getById(id: number): StoredReminder | null {
@@ -239,7 +239,7 @@ export class ReminderStore {
 
   cancel(id: number, options?: CancelReminderOptions): CancelReminderResult {
     const now = this.getNowMs();
-    return this.db.transaction((): CancelReminderResult => {
+    return runWriteTransaction(this.db, (): CancelReminderResult => {
       const row = this.stmts.selectById.get(id);
       if (
         !row ||
@@ -259,9 +259,9 @@ export class ReminderStore {
         return { cancelled: false, reason: "forbidden" };
       }
 
-      this.stmts.transitionStatus.run("cancelled", now, id, "pending");
+      this.stmts.cancelPending.run(now, id);
       return { cancelled: true };
-    })();
+    });
   }
 
   recoverStaleSending(staleBeforeMs: number): number {
@@ -269,48 +269,51 @@ export class ReminderStore {
       .changes;
   }
 
-  claimDue(nowMs: number = this.getNowMs(), limit = 10): StoredReminder[] {
+  claimDue(nowMs: number = this.getNowMs(), limit = 10): ClaimedReminder[] {
     const safeLimit = clampInt(limit, 0, Number.MAX_SAFE_INTEGER, 10);
     if (safeLimit === 0) return [];
-    return this.db.transaction(() =>
-      this.stmts.selectDue.all(nowMs, safeLimit).map((row) => {
-        this.stmts.transitionStatus.run("sending", nowMs, row.id, "pending");
-        return mapReminderRow({ ...row, status: "sending", updated_at: nowMs });
-      }),
-    )();
-  }
-
-  requeueSending(id: number): void {
-    this.stmts.transitionStatus.run("pending", this.getNowMs(), id, "sending");
-  }
-
-  markSent(id: number, deliveredAt: number = this.getNowMs()): void {
-    this.stmts.setTerminalStatus.run(
-      "sent",
-      null,
-      deliveredAt,
-      deliveredAt,
-      id,
+    const claimToken = randomBytes(8).toString("hex");
+    return runWriteTransaction(this.db, () =>
+      this.stmts.claimDue
+        .all(claimToken, nowMs, safeLimit)
+        .toSorted((a, b) => a.due_at - b.due_at || a.id - b.id)
+        .map((row) => ({ ...mapReminderRow(row), claimToken })),
     );
   }
 
-  markFailed(id: number, errorMessage: string): void {
-    this.stmts.setTerminalStatus.run(
-      "failed",
-      errorMessage,
-      null,
-      this.getNowMs(),
-      id,
+  requeueSending(id: number, claimToken: string): boolean {
+    if (!claimToken) return false;
+    return (
+      this.stmts.requeueSending.run(this.getNowMs(), id, claimToken).changes > 0
     );
   }
 
-  markCancelled(id: number, reason?: string): void {
-    this.stmts.setTerminalStatus.run(
-      "cancelled",
-      reason ?? null,
-      null,
-      this.getNowMs(),
-      id,
+  markSent(
+    id: number,
+    claimToken: string,
+    deliveredAt: number = this.getNowMs(),
+  ): boolean {
+    if (!claimToken) return false;
+    return this.stmts.markSent.run(deliveredAt, id, claimToken).changes > 0;
+  }
+
+  markFailed(id: number, claimToken: string, errorMessage: string): boolean {
+    if (!claimToken) return false;
+    return (
+      this.stmts.markFailed.run(errorMessage, this.getNowMs(), id, claimToken)
+        .changes > 0
+    );
+  }
+
+  markCancelled(id: number, claimToken: string, reason?: string): boolean {
+    if (!claimToken) return false;
+    return (
+      this.stmts.markCancelled.run(
+        reason ?? null,
+        this.getNowMs(),
+        id,
+        claimToken,
+      ).changes > 0
     );
   }
 }

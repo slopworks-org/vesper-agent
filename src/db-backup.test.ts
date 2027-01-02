@@ -96,4 +96,24 @@ describe("backupSqliteDatabase", () => {
       }
     }
   });
+
+  test("rejects and deletes a backup with broken foreign keys", () => {
+    const dir = mkdtempSync(join(tmpdir(), "vesper-backup-fk-"));
+    tempDir = dir;
+    const dbPath = join(dir, "broken-fk.sqlite");
+    const backupPath = join(dir, "should-be-deleted.sqlite");
+
+    const store = new ChatThreadStore(dbPath);
+    const db = store.getDatabase();
+    db.run("PRAGMA foreign_keys = OFF;");
+    db.run(
+      "INSERT INTO chat_event_attachments (event_seq, kind, file_id, file_unique_id) VALUES (999999, 'photo', 'f', 'u');",
+    );
+    store.close();
+
+    expect(() => backupSqliteDatabase(dbPath, backupPath)).toThrow(
+      "foreign key check failed",
+    );
+    expect(existsSync(backupPath)).toBe(false);
+  });
 });

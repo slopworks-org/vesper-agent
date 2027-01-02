@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { migrateDatabase } from "./db-migrations.ts";
 import type {
   ProactiveAction,
   ProactiveProbabilities,
@@ -6,6 +7,7 @@ import type {
 import {
   clampInt,
   normalizeOptionalText,
+  runWriteTransaction,
   truncateCodePoints,
 } from "./sqlite-helpers.ts";
 
@@ -187,6 +189,11 @@ export class ProactiveTriggerStore {
   private readonly maxSilentEntries: number;
   private readonly maxNonSilentEntries: number;
   private readonly nowMs: () => number;
+  // In-memory bucket counts assume a single ProactiveTriggerStore instance owns this Database handle.
+  // Cross-connection writes are detected via PRAGMA data_version and force a COUNT(*) re-seed.
+  private silentEntryCount: number | null = null;
+  private nonSilentEntryCount: number | null = null;
+  private lastDataVersion: number | null = null;
   private readonly stmts: ReturnType<
     ProactiveTriggerStore["prepareStatements"]
   >;
@@ -207,44 +214,8 @@ export class ProactiveTriggerStore {
     );
     this.nowMs = options.nowMs ?? (() => Date.now());
 
-    this.db.run(`
-      CREATE TABLE IF NOT EXISTS proactive_trigger_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        thread_key TEXT NOT NULL,
-        chat_id INTEGER NOT NULL,
-        topic_id INTEGER,
-        chat_title TEXT,
-        telegram_message_id INTEGER,
-        sender_id INTEGER,
-        sender_name TEXT,
-        message_excerpt TEXT NOT NULL,
-        action TEXT NOT NULL,
-        outcome TEXT NOT NULL,
-        reason TEXT,
-        prob_react REAL NOT NULL,
-        prob_world REAL NOT NULL,
-        prob_memory REAL NOT NULL,
-        prob_social REAL NOT NULL,
-        latency_ms INTEGER,
-        model_variant TEXT,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_created
-        ON proactive_trigger_logs(created_at DESC, id DESC);
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_thread_created
-        ON proactive_trigger_logs(thread_key, created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_silent_created
-        ON proactive_trigger_logs(created_at DESC, id DESC)
-        WHERE action = 'silent' AND outcome != 'error';
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_triggered_created
-        ON proactive_trigger_logs(created_at DESC, id DESC)
-        WHERE action != 'silent' OR outcome = 'error';
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_summary
-        ON proactive_trigger_logs(created_at DESC, outcome, action);
-      CREATE INDEX IF NOT EXISTS idx_proactive_trigger_logs_acted_thread
-        ON proactive_trigger_logs(thread_key, action, created_at DESC)
-        WHERE outcome = 'acted';
-    `);
+    this.db.run("PRAGMA foreign_keys = ON;");
+    migrateDatabase(this.db);
 
     this.stmts = this.prepareStatements(db);
   }
@@ -260,13 +231,25 @@ export class ProactiveTriggerStore {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         RETURNING *
       `),
+      selectDataVersion: db.prepare<{ data_version: number }, []>(
+        "PRAGMA data_version",
+      ),
+      countSilent: db.prepare<{ count: number }, []>(`
+        SELECT COUNT(*) AS count FROM proactive_trigger_logs
+        WHERE action = 'silent' AND outcome != 'error'
+      `),
+      countNonSilent: db.prepare<{ count: number }, []>(`
+        SELECT COUNT(*) AS count FROM proactive_trigger_logs
+        WHERE action != 'silent' OR outcome = 'error'
+      `),
       pruneSilent: db.prepare<never, [number]>(`
         DELETE FROM proactive_trigger_logs
         WHERE id IN (
           SELECT id FROM proactive_trigger_logs
+          INDEXED BY idx_proactive_trigger_logs_silent_created
           WHERE action = 'silent' AND outcome != 'error'
-          ORDER BY created_at DESC, id DESC
-          LIMIT -1 OFFSET ?
+          ORDER BY created_at ASC, id ASC
+          LIMIT ?
         )
       `),
       pruneNonSilent: db.prepare<never, [number]>(`
@@ -274,8 +257,8 @@ export class ProactiveTriggerStore {
         WHERE id IN (
           SELECT id FROM proactive_trigger_logs
           WHERE action != 'silent' OR outcome = 'error'
-          ORDER BY created_at DESC, id DESC
-          LIMIT -1 OFFSET ?
+          ORDER BY created_at ASC, id ASC
+          LIMIT ?
         )
       `),
       listAll: db.prepare<ProactiveTriggerRow, [number]>(`
@@ -333,6 +316,15 @@ export class ProactiveTriggerStore {
     };
   }
 
+  private syncBucketCountsWithDataVersion(): void {
+    const version = this.stmts.selectDataVersion.get()?.data_version ?? null;
+    if (this.lastDataVersion !== null && version !== this.lastDataVersion) {
+      this.silentEntryCount = null;
+      this.nonSilentEntryCount = null;
+    }
+    this.lastDataVersion = version;
+  }
+
   record(input: RecordProactiveTriggerInput): ProactiveTriggerRecord {
     const createdAt = input.createdAt ?? this.nowMs();
     const reason =
@@ -340,39 +332,71 @@ export class ProactiveTriggerStore {
         ? normalizeOptionalText(sanitizeExcerpt(input.reason, MAX_REASON_CHARS))
         : null;
 
-    const row = this.db.transaction(() => {
-      const inserted = this.stmts.insert.get(
-        input.threadKey,
-        input.chatId,
-        input.topicId ?? null,
-        normalizeOptionalText(input.chatTitle),
-        input.telegramMessageId ?? null,
-        input.senderId ?? null,
-        normalizeOptionalText(input.senderName),
-        sanitizeExcerpt(input.messageExcerpt, MAX_EXCERPT_CHARS),
-        input.action,
-        input.outcome,
-        reason,
-        normalizeProb(input.probabilities.react),
-        normalizeProb(input.probabilities.reply_world),
-        normalizeProb(input.probabilities.reply_memory),
-        normalizeProb(input.probabilities.reply_social),
-        normalizeLatencyMs(input.latencyMs),
-        normalizeOptionalText(input.modelVariant),
-        createdAt,
-      );
-      if (!inserted) {
-        throw new Error("Failed to insert proactive trigger log record.");
-      }
-      const isSilentEntry =
-        input.action === "silent" && input.outcome !== "error";
+    const isSilentEntry =
+      input.action === "silent" && input.outcome !== "error";
+    let row: ProactiveTriggerRow;
+    try {
+      row = runWriteTransaction(this.db, () => {
+        this.syncBucketCountsWithDataVersion();
+        const inserted = this.stmts.insert.get(
+          input.threadKey,
+          input.chatId,
+          input.topicId ?? null,
+          normalizeOptionalText(input.chatTitle),
+          input.telegramMessageId ?? null,
+          input.senderId ?? null,
+          normalizeOptionalText(input.senderName),
+          sanitizeExcerpt(input.messageExcerpt, MAX_EXCERPT_CHARS),
+          input.action,
+          input.outcome,
+          reason,
+          normalizeProb(input.probabilities.react),
+          normalizeProb(input.probabilities.reply_world),
+          normalizeProb(input.probabilities.reply_memory),
+          normalizeProb(input.probabilities.reply_social),
+          normalizeLatencyMs(input.latencyMs),
+          normalizeOptionalText(input.modelVariant),
+          createdAt,
+        );
+        if (!inserted) {
+          throw new Error("Failed to insert proactive trigger log record.");
+        }
+        if (isSilentEntry) {
+          if (this.silentEntryCount === null) {
+            this.silentEntryCount = this.stmts.countSilent.get()?.count ?? 0;
+          } else {
+            this.silentEntryCount += 1;
+          }
+          const excess = this.silentEntryCount - this.maxSilentEntries;
+          if (excess > 0) {
+            const deleted = this.stmts.pruneSilent.run(excess).changes;
+            this.silentEntryCount =
+              deleted < excess ? null : this.silentEntryCount - deleted;
+          }
+        } else {
+          if (this.nonSilentEntryCount === null) {
+            this.nonSilentEntryCount =
+              this.stmts.countNonSilent.get()?.count ?? 0;
+          } else {
+            this.nonSilentEntryCount += 1;
+          }
+          const excess = this.nonSilentEntryCount - this.maxNonSilentEntries;
+          if (excess > 0) {
+            const deleted = this.stmts.pruneNonSilent.run(excess).changes;
+            this.nonSilentEntryCount =
+              deleted < excess ? null : this.nonSilentEntryCount - deleted;
+          }
+        }
+        return inserted;
+      });
+    } catch (error) {
       if (isSilentEntry) {
-        this.stmts.pruneSilent.run(this.maxSilentEntries);
+        this.silentEntryCount = null;
       } else {
-        this.stmts.pruneNonSilent.run(this.maxNonSilentEntries);
+        this.nonSilentEntryCount = null;
       }
-      return inserted;
-    })();
+      throw error;
+    }
 
     return mapRow(row);
   }
@@ -429,6 +453,13 @@ export class ProactiveTriggerStore {
   }
 
   clear(): number {
-    return this.stmts.deleteAll.run().changes;
+    const { changes, dataVersion } = runWriteTransaction(this.db, () => ({
+      changes: this.stmts.deleteAll.run().changes,
+      dataVersion: this.stmts.selectDataVersion.get()?.data_version ?? null,
+    }));
+    this.silentEntryCount = 0;
+    this.nonSilentEntryCount = 0;
+    this.lastDataVersion = dataVersion;
+    return changes;
   }
 }

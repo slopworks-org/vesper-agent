@@ -1,21 +1,34 @@
 import type { Database } from "bun:sqlite";
 
-export function ensureColumns(
-  db: Database,
-  table: string,
-  columns: readonly { name: string; definition: string }[],
-): void {
-  const existing = new Set(
-    db
-      .prepare<{ name: string }, []>(`PRAGMA table_info(${table})`)
-      .all()
-      .map((col) => col.name),
+export function configureSqliteConnection(db: Database): void {
+  db.run(
+    "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
   );
-  for (const { name, definition } of columns) {
-    if (!existing.has(name)) {
-      db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition};`);
-    }
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
+function assertSyncTransactionResult<T>(result: T): T {
+  if (isThenable(result)) {
+    throw new Error(
+      "Async or thenable callbacks are not allowed inside a SQLite transaction.",
+    );
   }
+  return result;
+}
+
+export function runWriteTransaction<T>(db: Database, fn: () => T): T {
+  return db.transaction(() => assertSyncTransactionResult(fn())).immediate();
+}
+
+export function runReadTransaction<T>(db: Database, fn: () => T): T {
+  return db.transaction(() => assertSyncTransactionResult(fn()))();
 }
 
 export function normalizeOptionalText(

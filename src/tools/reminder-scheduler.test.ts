@@ -189,4 +189,58 @@ describe("createReminderScheduler", () => {
       db.close();
     }
   });
+
+  test("does not count delivery or overwrite state when a stale worker loses its claim", async () => {
+    let now = BASE_NOW;
+    const db = new Database(":memory:");
+    try {
+      const store = new ReminderStore(db, () => now);
+      const reminder = store.create({
+        threadKey: "-1:0",
+        chatId: -1,
+        message: "Contended reminder",
+        dueAt: BASE_NOW,
+      });
+
+      const warnings: Array<{
+        event: string;
+        fields?: Record<string, unknown> | undefined;
+      }> = [];
+      const scheduler = createReminderScheduler({
+        store,
+        nowMs: () => now,
+        staleSendingMs: 5 * 60_000,
+        logger: {
+          debug: () => {},
+          info: () => {},
+          warn: (event, fields) => warnings.push({ event, fields }),
+          error: () => {},
+        },
+        deliver: async (item) => {
+          // Simulate lease expiry, recovery, and another worker claiming & completing it mid-flight
+          now += 10 * 60_000;
+          expect(store.recoverStaleSending(now - 5 * 60_000)).toBe(1);
+          const [reclaimed] = store.claimDue(now, 10);
+          expect(reclaimed).toBeDefined();
+          expect(reclaimed!.claimToken).not.toBe(item.claimToken);
+          expect(store.markSent(item.id, reclaimed!.claimToken, now)).toBe(
+            true,
+          );
+        },
+      });
+
+      const deliveredCount = await scheduler.runTick();
+      expect(deliveredCount).toBe(0);
+      expect(store.getById(reminder.id)).toMatchObject({
+        status: "sent",
+        deliveredAt: now,
+        claimToken: null,
+      });
+      expect(warnings.some((w) => w.event === "reminder_claim_lost")).toBe(
+        true,
+      );
+    } finally {
+      db.close();
+    }
+  });
 });

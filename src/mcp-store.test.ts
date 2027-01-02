@@ -219,4 +219,34 @@ describe("McpServerStore", () => {
       });
     });
   });
+
+  test("getSummary cachedToolCount matches list() when cached_tools_json contains malformed entries", () => {
+    const db = new Database(":memory:");
+    try {
+      const store = new McpServerStore(db, () => BASE_NOW);
+      const server = store.create({ name: "Dirty Cache", url: EXAMPLE_URL });
+      db.run("UPDATE mcp_servers SET cached_tools_json = ? WHERE id = ?", [
+        JSON.stringify([
+          { name: "valid_tool" },
+          { name: 123 },
+          { description: "missing name" },
+          "not-an-object",
+          null,
+          { name: "second_valid", description: "ok" },
+        ]),
+        server.id,
+      ]);
+
+      const listed = store.list();
+      expect(listed[0]?.cachedTools.map((t) => t.name)).toEqual([
+        "valid_tool",
+        "second_valid",
+      ]);
+      expect(store.getSummary().cachedToolCount).toBe(
+        listed[0]!.cachedTools.length,
+      );
+    } finally {
+      db.close();
+    }
+  });
 });

@@ -73,6 +73,12 @@ export function backupSqliteDatabase(
         `Backup integrity check failed: ${row?.integrity_check ?? "unknown"}`,
       );
     }
+    const fkViolations = verifyDb.query("PRAGMA foreign_key_check;").all();
+    if (fkViolations.length > 0) {
+      throw new Error(
+        `Backup foreign key check failed with ${fkViolations.length} violation(s).`,
+      );
+    }
   } catch (error) {
     verifyDb.close();
     rmSync(resolvedDestination, { force: true });
